@@ -31,8 +31,13 @@ plutil -create xml1 "$W1/Library/LaunchAgents/com.overclaude.autoswap.plist"
 plutil -insert ProgramArguments -json '["/x/swap-guard","auto","tick","--threshold","95"]' "$W1/Library/LaunchAgents/com.overclaude.autoswap.plist"
 printf '#!/bin/bash\n[ "$1 $2" = "list --json" ] && printf %%s %q\n' "$LIVE" > "$W1/.local/bin/cswap"
 printf '#!/bin/bash\ncase "$1" in sessions) echo %q;; keepalive) echo %q;; esac\n' \
-  "[{\"pid\":1,\"sessionId\":\"s1\",\"cwd\":\"$W1/proj\",\"status\":\"busy\"},{\"pid\":2,\"sessionId\":\"s2\",\"cwd\":\"/elsewhere\",\"status\":\"idle\"}]" '{"loaded":true}' > "$W1/.local/bin/swap-guard"
+  "[{\"pid\":1,\"sessionId\":\"s1\",\"cwd\":\"$W1/proj\",\"name\":null,\"status\":\"busy\"},{\"pid\":2,\"sessionId\":\"s2\",\"cwd\":\"/elsewhere\",\"name\":null,\"status\":\"idle\"},{\"pid\":3,\"sessionId\":\"s3\",\"cwd\":\"/x\",\"name\":\"Live one\",\"status\":\"idle\"}]" '{"loaded":true}' > "$W1/.local/bin/swap-guard"
 chmod +x "$W1/.local/bin/"*
+# Session names: s1 renamed twice (last wins), s2 has only Claude Code's title.
+mkdir -p "$W1/.claude/projects/-p"
+printf '%s\n' '{"type":"custom-title","customTitle":"first","sessionId":"s1"}' '{"type":"ai-title","aiTitle":"Auto","sessionId":"s1"}' \
+  '{"type":"custom-title","customTitle":"Billing fix","sessionId":"s1"}' > "$W1/.claude/projects/-p/s1.jsonl"
+printf '%s\n' '{"type":"ai-title","aiTitle":"Docs pass","sessionId":"s2"}' > "$W1/.claude/projects/-p/s2.jsonl"
 
 # worker2: an older kit — no self report, no login cache: the live read stands as is.
 W2="$HOME/hosts/worker2"; mkdir -p "$W2/.local/bin" "$W2/.claude-swap-backup"
@@ -91,7 +96,8 @@ da="$(printf '%s' "$w" | jq -r .dataAgeSec)"
 [ "$da" -ge 120 ] && [ "$da" -lt 170 ] && pass || fail "dataAgeSec is the report's age" "$da"
 assert_le "$(( $(date +%s) - $(printf '%s' "$w" | jq -r .readAt) ))" 30 "readAt: when the SSH read ran"
 assert_eq "$(printf '%s' "$w" | jq -r '[.deferred.since, .deferred.busySessions, .deferred.to] | join(",")')" "$(iso 1200),1,2" "a waiting swap: since its first deferral, other sources ignored"
-assert_eq "$(printf '%s' "$w" | jq -c '[.sessionList[] | [.sessionId, .cwd, .status, .ctxPct]]')" '[["s1","~/proj","busy",71],["s2","/elsewhere","idle",null]]' "sessions with context %"
+assert_eq "$(printf '%s' "$w" | jq -c '[.sessionList[] | [.sessionId, .cwd, .status, .ctxPct]]')" '[["s1","~/proj","busy",71],["s2","/elsewhere","idle",null],["s3","/x","idle",null]]' "sessions with context %"
+assert_eq "$(printf '%s' "$w" | jq -c '[.sessionList[] | .name]')" '["Billing fix","Docs pass","Live one"]' "sessions carry their names (live name, else /rename, else the title)"
 
 w2="$(printf '%s' "$st" | jq -c '.macs[] | select(.name == "worker2")')"
 assert_eq "$(printf '%s' "$w2" | jq -r '[.accounts[0].source, .accounts[0].sevenDay.pct, .selfReportedAt, .autoThreshold, .deferred, .source] | map(tostring) | join(",")')" "live,41,null,null,null,ssh" "an older kit: the live read, nothing invented, source ssh"
@@ -119,13 +125,18 @@ assert_eq "$(printf '%s' "$st2" | jq -r '[.usage[] | select(.best)] | length')" 
 assert_eq "$(printf '%s' "$st2" | jq -r '[.macs[] | select(.online) | "\(.name)=\(.bestTarget)"] | join(",")')" "this Mac=null,worker1=work,worker2=work" "each Mac's bestTarget uses its own login dates"
 assert_eq "$(printf '%s' "$st" | jq -r '.macs[0].bestTarget')" "work" "with a long login here, work is this Mac's bestTarget"
 mv "$STUB/cswap.keep" "$STUB/cswap"
+# No projection yet (cswap leaves willLastToReset out at low use): still a target.
+cp "$STUB/cswap" "$STUB/cswap.keep"
+sed -i '' 's/"willLastToReset":true/"willLastToReset":null/g' "$STUB/cswap"
+assert_eq "$(SWAP_FLEET_DEADLINE=10 "$SG" fleet status | jq -r '.macs[0].bestTarget')" "work" "an account with no projection counts as lasting"
+mv "$STUB/cswap.keep" "$STUB/cswap"
 
 # A failure in the per-account part never blanks the answer or the cache: the old
 # (schema 1) object stands.
 cp "$B/cache/codex-usage.json" "$HOME/codex.keep"
 printf '[{"name":"primary","windows":"broken"}]\n' > "$B/cache/codex-usage.json"
 st3="$(SWAP_FLEET_DEADLINE=10 "$SG" fleet status)"; rc=$?
-assert_eq "$rc,$(printf '%s' "$st3" | jq -r '[(.macs | length), (.schema // "none"), (.macs[] | select(.name == "worker1") | .sessions)] | map(tostring) | join(",")')" "0,4,none,2" "a broken usage part falls back to the old shape"
+assert_eq "$rc,$(printf '%s' "$st3" | jq -r '[(.macs | length), (.schema // "none"), (.macs[] | select(.name == "worker1") | .sessions)] | map(tostring) | join(",")')" "0,4,none,3" "a broken usage part falls back to the old shape"
 assert_eq "$(jq -r '.macs | length' "$B/cache/fleet.json")" "4" "and the cache is never emptied"
 mv "$HOME/codex.keep" "$B/cache/codex-usage.json"
 
@@ -142,6 +153,23 @@ mv "$STUB/cswap.keep" "$STUB/cswap"
 jq -c --argjson t "$(( NOW - 11000 ))" '.reportedAt = $t' "$WB/cache/self.json" > "$WB/s.tmp" && mv "$WB/s.tmp" "$WB/cache/self.json"
 w="$(SWAP_FLEET_DEADLINE=10 "$SG" fleet status | jq -c '.macs[] | select(.name == "worker1")')"
 assert_eq "$(printf '%s' "$w" | jq -r '[(.accounts[] | select(.alias == "work") | .status, .source), .source] | join(",")')" "token_expired,live,ssh" "a stale self report is not used"
+
+# worker2 names "work" but its live login reads another account (it carries
+# personal's exact reset): flagged, and this Mac's reading still wins even when
+# worker2's is fresher.
+PRESET="$(iso -200000)"
+sed -i '' "s/\"pct\":90,\"resetsAt\":\"[^\"]*\"/\"pct\":90,\"resetsAt\":\"$PRESET\"/" "$STUB/cswap"
+printf '#!/bin/bash\n[ "$1 $2" = "list --json" ] && printf %%s %q\n' \
+  "{\"accounts\":[{\"number\":1,\"email\":\"work@example.com\",\"alias\":\"work\",\"active\":true,\"usageStatus\":\"ok\",\"usage\":{\"sevenDay\":{\"pct\":97,\"resetsAt\":\"$PRESET\"}},\"usageFetchedAt\":\"$(iso 1)\"}]}" > "$W2/.local/bin/cswap"
+u="$(SWAP_FLEET_DEADLINE=10 "$SG" fleet status | jq -c '.usage[] | select(.email == "work@example.com")')"
+assert_eq "$(printf '%s' "$u" | jq -c .suspectOn)" '["worker2"]' "a Mac whose reading resets far from this Mac's is flagged"
+assert_eq "$(printf '%s' "$u" | jq -r '[.sevenDay.pct, .usageFrom] | join(",")')" "50,this Mac" "this Mac's own reading wins over a fresher one elsewhere"
+# A stale reading from before a weekly reset (days off, matching no other account): not flagged.
+PRESET="$(iso 600000)"
+printf '#!/bin/bash\n[ "$1 $2" = "list --json" ] && printf %%s %q\n' \
+  "{\"accounts\":[{\"number\":1,\"email\":\"work@example.com\",\"alias\":\"work\",\"active\":true,\"usageStatus\":\"ok\",\"usage\":{\"sevenDay\":{\"pct\":97,\"resetsAt\":\"$PRESET\"}},\"usageFetchedAt\":\"$(iso 1)\"}]}" > "$W2/.local/bin/cswap"
+u="$(SWAP_FLEET_DEADLINE=10 "$SG" fleet status | jq -c '.usage[] | select(.email == "work@example.com")')"
+assert_eq "$(printf '%s' "$u" | jq -c .suspectOn)" '[]' "an old reading from before a reset is not a wrong login"
 
 rm -rf "$HOME"
 finish

@@ -44,6 +44,15 @@ assert_eq "$([ -f "$B/keepalive-alerted-2" ] && echo yes || echo no)" "no" "a fi
 STUB_LIST="$DEAD" "$SG" keepalive tick --no-notify >/dev/null
 assert_eq "$(wc -l < "$HOME/notified" | tr -d ' ')" "2" "--no-notify stays quiet"
 assert_eq "$(wc -l < "$B/keepalive.log" | tr -d ' ')" "6" "every tick is logged"
+# The menu bar app shows login alerts itself: while its heartbeat is fresh, keepalive
+# stays quiet; a stale one (app quit or stuck) and keepalive alerts again.
+mkdir -p "$B/cache"; touch "$B/cache/menubar-app.alive"
+STUB_LIST="$DEAD" "$SG" keepalive tick >/dev/null
+assert_eq "$(wc -l < "$HOME/notified" | tr -d ' ')" "2" "a fresh menu bar app heartbeat silences keepalive's pop-up"
+touch -t "$(date -v-20M +%Y%m%d%H%M)" "$B/cache/menubar-app.alive"
+STUB_LIST="$DEAD" "$SG" keepalive tick >/dev/null
+assert_eq "$(wc -l < "$HOME/notified" | tr -d ' ')" "3" "a stale heartbeat does not"
+rm -f "$B/cache/menubar-app.alive"
 
 out="$(STUB_LIST='not json' "$SG" keepalive tick)"; rc=$?
 assert_eq "$(printf '%s' "$out" | jq -r .action)" "error" "unusable cswap output → error"

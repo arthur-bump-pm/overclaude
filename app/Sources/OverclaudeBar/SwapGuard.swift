@@ -1,0 +1,159 @@
+import Foundation
+
+/// Runs swap-guard. A GUI app gets a bare PATH, so the tools' homes are added and
+/// swap-guard is called by its full path.
+enum SwapGuard {
+    static var home: String { FileManager.default.homeDirectoryForCurrentUser.path }
+    static var binary: String { "\(home)/.local/bin/swap-guard" }
+    static var stateRoot: String { "\(home)/.claude-swap-backup" }
+
+    struct Failure: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    /// Runs swap-guard and returns its stdout. Never hangs: stderr goes to /dev/null
+    /// (nothing can fill a pipe nobody reads), stdout is read as it arrives, and on
+    /// timeout the process and every process under it (ssh, cswap, jq) are stopped
+    /// by PID and the call returns what it has.
+    static func run(_ args: [String], timeout: TimeInterval = 60) async throws -> Data {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: binary)
+            p.arguments = args
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+            env["HOME"] = home
+            p.environment = env
+            let out = Pipe()
+            p.standardOutput = out
+            p.standardError = FileHandle.nullDevice
+            p.standardInput = FileHandle.nullDevice
+
+            let st = RunState()
+            let finish: @Sendable (Result<Data, Error>) -> Void = { result in
+                guard st.markDone() else { return }
+                out.fileHandleForReading.readabilityHandler = nil
+                cont.resume(with: result)
+            }
+            out.fileHandleForReading.readabilityHandler = { h in st.append(h.availableData) }
+            p.terminationHandler = { _ in
+                // Whatever is still in the pipe, then hand it over.
+                out.fileHandleForReading.readabilityHandler = nil
+                if let rest = try? out.fileHandleForReading.readToEnd() { st.append(rest) }
+                finish(.success(st.data))
+            }
+            do { try p.run() } catch {
+                finish(.failure(Failure(description: "swap-guard not found at \(binary)")))
+                return
+            }
+            let pid = p.processIdentifier
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                guard !st.isDone else { return }
+                let data = st.data
+                killTree(pid)
+                finish(data.isEmpty ? .failure(Failure(description: "swap-guard timed out after \(Int(timeout)) s")) : .success(data))
+            }
+        }
+    }
+
+    /// The output gathered so far and whether the call has returned, under a lock.
+    final class RunState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var buffer = Data()
+        private var done = false
+        func append(_ d: Data) { lock.lock(); buffer.append(d); lock.unlock() }
+        var data: Data { lock.lock(); defer { lock.unlock() }; return buffer }
+        var isDone: Bool { lock.lock(); defer { lock.unlock() }; return done }
+        /// True the first time only.
+        func markDone() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
+    }
+
+    /// Stops a process and everything under it, by PID (children first).
+    static func killTree(_ root: pid_t) {
+        let ps = Process()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-A", "-o", "pid=,ppid="]
+        let pipe = Pipe()
+        ps.standardOutput = pipe
+        ps.standardError = FileHandle.nullDevice
+        var children: [pid_t: [pid_t]] = [:]
+        if (try? ps.run()) != nil {
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            ps.waitUntilExit()
+            for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+                let f = line.split(separator: " ").compactMap { pid_t($0) }
+                if f.count == 2 { children[f[1], default: []].append(f[0]) }
+            }
+        }
+        var order: [pid_t] = []
+        func walk(_ p: pid_t) { for c in children[p] ?? [] { walk(c) }; order.append(p) }
+        walk(root)
+        for p in order { kill(p, SIGTERM) }
+    }
+
+    /// `fleet move <mac> --to <account> [--expect <email>] --by panel|undo`
+    struct MoveResult: Decodable {
+        let switched: Bool?
+        let reason: String?
+        let detail: String?
+        let from: String?
+        let to: String?
+    }
+
+    static func move(mac: String, to: String, expect: String?, by: String) async -> MoveResult {
+        var args = ["fleet", "move", mac, "--to", to, "--by", by]
+        if let expect { args += ["--expect", expect] }
+        do {
+            // The other Mac may wait up to 45 s for its swap lock inside a 75 s wait
+            // for its take agent, plus the SSH connect: give it all of that.
+            let data = try await run(args, timeout: 130)
+            return (try? JSONDecoder().decode(MoveResult.self, from: data))
+                ?? MoveResult(switched: false, reason: "no-answer", detail: String(data: data, encoding: .utf8), from: nil, to: nil)
+        } catch {
+            return MoveResult(switched: false, reason: "\(error)", detail: nil, from: nil, to: nil)
+        }
+    }
+
+    /// Swap rows from the history log since `since`, as "mini: a → b 05:38".
+    static func swaps(since: Date) async -> [String] {
+        guard let data = try? await run(["usage-history", "--days", "1"], timeout: 30),
+              let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+        let f = DateFormatter(); f.dateFormat = "HH:mm"
+        return rows.compactMap { r in
+            guard (r["ev"] as? String) == "swap", let ts = r["ts"] as? String,
+                  let d = FlexDateParse(ts), d >= since else { return nil }
+            return "\(r["mac"] as? String ?? "?") \(r["from"] as? String ?? "?") → \(r["to"] as? String ?? "?") \(f.string(from: d))"
+        }
+    }
+
+    /// The usage history of the last `days` days (for the dashboard).
+    static func history(days: Int) async -> History? {
+        guard let data = try? await run(["usage-history", "--days", "\(days)"], timeout: 30) else { return nil }
+        return try? History.decode(data)
+    }
+
+    /// History across every Mac (`insights`); `cached` returns the last result at once.
+    static func insights(days: Int, cached: Bool, fresh: Bool = false) async -> Insights? {
+        var args = ["insights", "--days", "\(days)"]
+        if cached { args.append("--cached") } else if fresh { args.append("--fresh") }
+        guard let data = try? await run(args, timeout: cached ? 20 : 420) else { return nil }
+        return try? Insights.decode(data)
+    }
+
+    /// Tells keepalive the app is showing login alerts, so its own pop-ups stay off.
+    static func heartbeat() {
+        let dir = "\(stateRoot)/cache"
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let path = "\(dir)/menubar-app.alive"
+        if !FileManager.default.createFile(atPath: path, contents: Data("\(Int(Date().timeIntervalSince1970))\n".utf8)) {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: path)
+        }
+    }
+
+    static func clearHeartbeat() {
+        try? FileManager.default.removeItem(atPath: "\(stateRoot)/cache/menubar-app.alive")
+    }
+}
+
+import OverclaudeCore
+func FlexDateParse(_ s: String) -> Date? { FlexDate.parse(s) }

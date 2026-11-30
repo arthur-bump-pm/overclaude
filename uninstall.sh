@@ -66,6 +66,13 @@ if [ -f "$MW_PLIST" ] || $LCTL print "gui/$(id -u)/com.overclaude.memwatch" >/de
   rm -f "$MW_PLIST" && note_did "removed memory watcher LaunchAgent" || note_warn "could not remove $MW_PLIST"
 fi
 
+TA_PLIST="$HOME/Library/LaunchAgents/com.overclaude.take.plist"
+if [ -f "$TA_PLIST" ] || $LCTL print "gui/$(id -u)/com.overclaude.take" >/dev/null 2>&1; then
+  echo "-- take agent --"
+  $LCTL bootout "gui/$(id -u)/com.overclaude.take" >/dev/null 2>&1
+  rm -f "$TA_PLIST" && note_did "removed take agent LaunchAgent" || note_warn "could not remove $TA_PLIST"
+fi
+
 # ---------------------------------------------------------------------------
 # 1. Remove copied files.
 # ---------------------------------------------------------------------------

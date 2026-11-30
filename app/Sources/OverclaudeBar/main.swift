@@ -1,0 +1,347 @@
+import AppKit
+import OverclaudeCore
+import SwiftUI
+
+/// Menu bar item + its panel. `--preview <fleet.json>` opens the panel in a window
+/// with that data (for screenshots); `--replay-alerts <fleet.json>` posts every alert
+/// rule from it once.
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var item: NSStatusItem!
+    let panel = FloatingPanel()
+    var host: NSHostingController<PanelView>!
+    var outsideClick: Any?
+    var model: AppModel!
+    var settingsWindow: NSWindow?
+    var previewWindow: NSWindow?
+    var dashboardWindow: NSWindow?
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--glyph"), i + 2 < args.count {
+            renderGlyph(fixture: args[i + 1], out: args[i + 2])
+            NSApp.terminate(nil)
+            return
+        }
+        if let i = args.firstIndex(of: "--preview"), i + 1 < args.count {
+            showPreview(path: args[i + 1])
+            return
+        }
+        model = AppModel()
+        Notifier.shared.model = model
+        Notifier.shared.onOpen = { [weak self] in self?.showPopover() }
+        Notifier.shared.setUp()
+        if let i = args.firstIndex(of: "--replay-alerts"), i + 1 < args.count,
+           let d = FileManager.default.contents(atPath: args[i + 1]), let s = try? FleetStatus.decode(d) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.model.replayAlerts(s) }
+        }
+
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.target = self
+        item.button?.action = #selector(toggle)
+        host = NSHostingController(rootView: PanelView(model: model, openSettings: { [weak self] in self?.openSettings() },
+                                                        openDashboard: { [weak self] in self?.openDashboard() }))
+        host.sizingOptions = []          // the panel's frame is set in layoutPanel()
+        panel.contentViewController = host
+        panel.onCancel = { [weak self] in self?.closePanel() }
+        panel.onResignKey = { [weak self] in self?.closePanel() }
+        model.onChange = { [weak self] in
+            self?.updateItem()
+            if self?.panel.isVisible == true { self?.layoutPanel() }
+        }
+        updateItem()
+        model.start()
+        // Debug: open the panel or Settings once the first reading is in.
+        if args.contains("--open-panel") { DispatchQueue.main.asyncAfter(deadline: .now() + 6) { self.showPopover() } }
+        if args.contains("--open-settings") { DispatchQueue.main.asyncAfter(deadline: .now() + 6) { self.openSettings() } }
+        if let i = args.firstIndex(of: "--dashboard-png"), i + 1 < args.count {
+            // Debug: the whole dashboard, unscrolled, to a PNG once the data is in.
+            model.dashboardOpen = true
+            Task { @MainActor in
+                let hist = args.contains("--dashboard-history")
+                if hist { model.loadInsights() }
+                for _ in 0..<420 where model.status == nil || model.history == nil || model.loading || (hist && model.insights == nil) {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    if !model.loading && model.history == nil { model.dashboardOpened() }
+                }
+                var width = DashboardView.size.width
+                if let j = args.firstIndex(of: "--dashboard-width"), j + 1 < args.count, let v = Double(args[j + 1]) { width = v }
+                let r = ImageRenderer(content: DashboardView(model: model, scrolls: false, fixedWidth: width).environment(\.motionOff, true))
+                r.scale = 2
+                if let img = r.nsImage, let t = img.tiffRepresentation, let rep = NSBitmapImageRep(data: t) {
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1]))
+                }
+                NSApp.terminate(nil)
+            }
+        }
+        if args.contains("--open-dashboard") { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.openDashboard() } }
+    }
+
+    /// Opening the app again (Finder, Spotlight, `open`) shows the dashboard, since the
+    /// menu bar icon may be hidden.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if model != nil { openDashboard() }
+        return false
+    }
+
+    func openDashboard() {
+        closePanel()
+        if dashboardWindow == nil {
+            let host = NSHostingController(rootView: DashboardView(model: model))
+            host.sizingOptions = []
+            let w = NSWindow(contentViewController: host)
+            w.title = "overclaude"
+            w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            w.titlebarAppearsTransparent = true
+            w.titleVisibility = .hidden
+            w.appearance = NSAppearance(named: .aqua)
+            w.backgroundColor = .white
+            w.setContentSize(DashboardView.size)
+            w.isReleasedWhenClosed = false
+            w.center()
+            dashboardWindow = w
+            // Closing drops the window and the history, so nothing is kept while it's shut.
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.model.dashboardOpen = false
+                    self?.dashboardWindow?.contentViewController = nil
+                    self?.dashboardWindow = nil
+                }
+            }
+            model.dashboardOpened()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        dashboardWindow?.makeKeyAndOrderFront(nil)
+        dashboardWindow?.orderFrontRegardless()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        SwapGuard.clearHeartbeat()
+    }
+
+    @objc func toggle() {
+        panel.isVisible ? closePanel() : showPopover()
+    }
+
+    /// Where the panel hangs from: the menu bar icon when it is on a screen; when a
+    /// menu bar manager keeps it off-screen, the right end of the menu bar of the
+    /// screen under the pointer.
+    private func anchor() -> (rect: NSRect, screen: NSScreen?) {
+        if let b = item?.button, let w = b.window {
+            let r = w.convertToScreen(b.convert(b.bounds, to: nil))
+            if let sc = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: r.midX, y: r.midY)) }) {
+                return (r, sc)
+            }
+        }
+        let mouse = NSEvent.mouseLocation
+        let sc = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
+        let f = sc?.frame ?? .zero, v = sc?.visibleFrame ?? .zero
+        return (NSRect(x: f.maxX - 200, y: v.maxY, width: 1, height: f.maxY - v.maxY), sc)
+    }
+
+    /// Sizes the panel to its content and hangs it under the icon, kept on screen;
+    /// content taller than the room below the menu bar scrolls.
+    func layoutPanel() {
+        let (a, sc) = anchor()
+        let visible = sc?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let room = a.minY - 6 - visible.minY - 8
+        let natural = NSHostingView(rootView: PanelView(model: model)).fittingSize.height
+        let open: () -> Void = { [weak self] in self?.openSettings() }
+        let dash: () -> Void = { [weak self] in self?.openDashboard() }
+        var maxH: CGFloat? = nil
+        if natural > room {
+            // Everything but the account list stays; the list scrolls in what's left.
+            let chrome = NSHostingView(rootView: PanelView(model: model, maxHeight: 0)).fittingSize.height
+            maxH = max(120, room - chrome)
+        }
+        if host.rootView.maxHeight != maxH { host.rootView = PanelView(model: model, openSettings: open, openDashboard: dash, maxHeight: maxH) }
+        let size = NSSize(width: PanelView.width, height: min(natural, room))
+        var x = a.midX - size.width / 2
+        x = min(max(x, visible.minX + 8), visible.maxX - size.width - 8)
+        panel.setFrame(NSRect(x: x, y: a.minY - size.height - 6, width: size.width, height: size.height), display: true)
+    }
+
+    func showPopover() {
+        guard !panel.isVisible else { panel.makeKeyAndOrderFront(nil); return }
+        model.panelOpened()
+        layoutPanel()
+        panel.makeKeyAndOrderFront(nil)
+        item?.button?.highlight(true)
+        if outsideClick == nil {
+            outsideClick = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                Task { @MainActor in self?.closePanel() }
+            }
+        }
+    }
+
+    func closePanel() {
+        panel.orderOut(nil)
+        item?.button?.highlight(false)
+        if let m = outsideClick { NSEvent.removeMonitor(m); outsideClick = nil }
+    }
+
+    func openSettings() {
+        closePanel()
+        if settingsWindow == nil {
+            let host = NSHostingController(rootView: SettingsView(model: model))
+            let w = NSWindow(contentViewController: host)
+            w.title = "overclaude Settings"
+            w.styleMask = [.titled, .closable, .fullSizeContentView]
+            w.titlebarAppearsTransparent = true
+            w.titleVisibility = .hidden
+            w.appearance = NSAppearance(named: .aqua)
+            w.backgroundColor = .white
+            w.setContentSize(NSSize(width: 420, height: 470))
+            w.isReleasedWhenClosed = false
+            settingsWindow = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        if let w = settingsWindow, let sc = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
+            let v = sc.visibleFrame
+            w.setFrameOrigin(NSPoint(x: v.midX - w.frame.width / 2, y: v.midY - w.frame.height / 2))
+        }
+        settingsWindow?.makeKeyAndOrderFront(nil)
+        settingsWindow?.orderFrontRegardless()
+    }
+
+    /// The menu bar item: the active account's silhouette and its % used, an arrow to
+    /// the suggested account when there is a move to make, a red dot when something
+    /// needs you.
+    func updateItem() {
+        guard let b = item?.button else { return }
+        let a = model.activeHere
+        let c = a.map { model.character($0.alias) }
+        let used = a.flatMap { $0.sevenDay?.pct }
+        let sug = model.suggestion
+        // The arrow is for this Mac's own move; a move elsewhere shows as the red dot.
+        let target = sug.flatMap { $0.moveTarget == "local" ? model.character($0.to) : nil }
+        b.image = MenuGlyph.image(active: c, text: used.map { "\(Int($0.rounded()))%" } ?? (model.error != nil ? "!" : "…"),
+                                  target: target, dot: model.needsYou)
+        b.toolTip = a.map { "\($0.alias): \(used.map { "\(Int($0.rounded()))%" } ?? "–") of the week used" + (sug.map { " · move \($0.mac) → \($0.to)" } ?? "") } ?? "overclaude"
+    }
+
+    /// Writes the menu bar item, light and dark, to a PNG (for checking the glyph).
+    func renderGlyph(fixture: String, out: String) {
+        model = AppModel(preview: true)
+        guard let d = FileManager.default.contents(atPath: fixture), let s = try? FleetStatus.decode(d) else { return }
+        model.load(fixture: s)
+        let a = model.activeHere
+        let sug = model.suggestion
+        let img = MenuGlyph.image(active: a.map { model.character($0.alias) }, text: a.flatMap { $0.sevenDay?.pct }.map { "\(Int($0.rounded()))%" } ?? "…",
+                                  target: sug.flatMap { $0.moveTarget == "local" ? model.character($0.to) : nil }, dot: model.needsYou)
+        let scale: CGFloat = 4
+        let w = Int((img.size.width + 16) * scale), h = Int((img.size.height + 8) * scale)
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h * 2, bitsPerSample: 8, samplesPerPixel: 4,
+                                         hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        for (i, name) in [NSAppearance.Name.darkAqua, .aqua].enumerated() {
+            NSAppearance(named: name)!.performAsCurrentDrawingAppearance {
+                (i == 0 ? NSColor.black : NSColor(white: 0.93, alpha: 1)).setFill()
+                NSRect(x: 0, y: CGFloat(i * h), width: CGFloat(w), height: CGFloat(h)).fill()
+                img.draw(in: NSRect(x: 8 * scale, y: CGFloat(i * h) + 4 * scale, width: img.size.width * scale, height: img.size.height * scale))
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+    }
+
+    func showPreview(path: String) {
+        model = AppModel(preview: true)
+        if let d = FileManager.default.contents(atPath: path), let s = try? FleetStatus.decode(d) {
+            model.load(fixture: s)
+        } else {
+            model.error = "Couldn't read \(path)"
+        }
+        let host = NSHostingController(rootView: PanelView(model: model))
+        let w = NSWindow(contentViewController: host)
+        w.title = "overclaude preview"
+        w.styleMask = [.titled, .closable, .resizable]
+        w.setContentSize(host.view.fittingSize)
+        w.center()
+        w.makeKeyAndOrderFront(nil)
+        previewWindow = w
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+/// A borderless panel with rounded corners that can take the keyboard without
+/// making the app active.
+final class FloatingPanel: NSPanel {
+    var onCancel: (() -> Void)?
+    var onResignKey: (() -> Void)?
+
+    init() {
+        super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        isFloatingPanel = true
+        level = .statusBar
+        backgroundColor = .clear
+        isOpaque = false
+        hasShadow = true
+        isMovable = false
+        hidesOnDeactivate = false
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+    }
+
+    override var canBecomeKey: Bool { true }
+    override func cancelOperation(_ sender: Any?) { onCancel?() }
+    override func resignKey() { super.resignKey(); onResignKey?() }
+}
+
+enum MenuGlyph {
+    static func image(active: OverclaudeCore.Character?, text: String, target: OverclaudeCore.Character?, dot: Bool) -> NSImage {
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+        let textSize = (text as NSString).size(withAttributes: [.font: font])
+        let g: CGFloat = 16
+        var w: CGFloat = g + 4 + ceil(textSize.width)
+        if target != nil { w += 4 + 10 + 3 + g }
+        let size = NSSize(width: w, height: 18)
+        return NSImage(size: size, flipped: false) { _ in
+            let ink = NSColor.labelColor
+            var x: CGFloat = 0
+            func glyph(_ c: OverclaudeCore.Character?, at x: CGFloat) {
+                let r = NSRect(x: x, y: 1, width: g, height: g)
+                if let c, let img = Art.silhouette(c) {
+                    let tinted = NSImage(size: r.size, flipped: false) { rr in
+                        img.draw(in: rr)
+                        ink.set()
+                        rr.fill(using: .sourceAtop)
+                        return true
+                    }
+                    tinted.draw(in: r)
+                } else {
+                    ink.setFill()
+                    NSBezierPath(ovalIn: r.insetBy(dx: 2, dy: 2)).fill()
+                }
+            }
+            glyph(active, at: x)
+            if dot {
+                NSColor.systemRed.setFill()
+                NSBezierPath(ovalIn: NSRect(x: g - 6, y: g - 5, width: 6.5, height: 6.5)).fill()
+            }
+            x += g + 4
+            (text as NSString).draw(at: NSPoint(x: x, y: (18 - textSize.height) / 2), withAttributes: [.font: font, .foregroundColor: ink])
+            x += ceil(textSize.width)
+            if let target {
+                x += 4
+                let arrow = NSBezierPath()
+                arrow.move(to: NSPoint(x: x, y: 9)); arrow.line(to: NSPoint(x: x + 9, y: 9))
+                arrow.move(to: NSPoint(x: x + 5.5, y: 12.5)); arrow.line(to: NSPoint(x: x + 9, y: 9)); arrow.line(to: NSPoint(x: x + 5.5, y: 5.5))
+                arrow.lineWidth = 1.6; arrow.lineCapStyle = .round; arrow.lineJoinStyle = .round
+                ink.setStroke(); arrow.stroke()
+                x += 10 + 3
+                glyph(target, at: x)
+            }
+            return true
+        }
+    }
+}
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.setActivationPolicy(.accessory)
+    withExtendedLifetime(delegate) { app.run() }
+}

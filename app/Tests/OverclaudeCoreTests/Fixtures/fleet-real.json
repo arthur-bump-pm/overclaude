@@ -1,0 +1,530 @@
+{
+ "checkedAt": 1795663824,
+ "macs": [
+  {
+   "name": "this Mac",
+   "online": true,
+   "host": "h",
+   "kit": "1.11.0",
+   "claude": "2.1.332",
+   "overclaude": true,
+   "sessions": 2,
+   "busy": 0,
+   "accounts": [
+    {
+     "email": "personal@example.com",
+     "active": true,
+     "status": "ok",
+     "alias": "personal",
+     "number": 1,
+     "loginExpiresAt": "2026-12-16T23:17:23Z",
+     "sevenDay": {
+      "pct": 46.0,
+      "resetsAt": "2026-12-02T09:00:00.056949+00:00"
+     },
+     "fable": {
+      "pct": 54.0,
+      "resetsAt": "2026-12-02T09:00:00.057088+00:00"
+     },
+     "usageFetchedAt": "2026-11-26T03:26:58Z",
+     "usageAgeSeconds": 205,
+     "source": "live"
+    },
+    {
+     "email": "spare@example.com",
+     "active": false,
+     "status": "ok",
+     "alias": "spare",
+     "number": 2,
+     "loginExpiresAt": "2026-12-17T03:40:23Z",
+     "sevenDay": {
+      "pct": 93.0,
+      "resetsAt": "2026-11-27T15:00:00.046483+00:00",
+      "expectedPct": 78.8,
+      "aheadOfPace": false,
+      "projectedExhaustionAt": "2026-11-26T13:23:41Z",
+      "willLastToReset": false
+     },
+     "fable": {
+      "pct": 36.0,
+      "resetsAt": "2026-11-27T15:00:00.046609+00:00",
+      "expectedPct": 78.8,
+      "aheadOfPace": false,
+      "projectedExhaustionAt": "2026-12-05T22:51:12Z",
+      "willLastToReset": true
+     },
+     "usageFetchedAt": "2026-11-26T03:25:38Z",
+     "usageAgeSeconds": 285,
+     "source": "live"
+    },
+    {
+     "email": "extra@example.com",
+     "active": false,
+     "status": "ok",
+     "alias": "extra",
+     "number": 3,
+     "loginExpiresAt": "2026-12-06T14:34:05Z",
+     "sevenDay": {
+      "pct": 97.0,
+      "resetsAt": "2026-11-27T00:00:00.102851+00:00",
+      "expectedPct": 87.7,
+      "aheadOfPace": false,
+      "projectedExhaustionAt": "2026-11-26T07:58:31Z",
+      "willLastToReset": false
+     },
+     "fable": {
+      "pct": 85.0,
+      "resetsAt": "2026-11-27T00:00:00.103032+00:00",
+      "expectedPct": 87.7,
+      "aheadOfPace": false,
+      "projectedExhaustionAt": "2026-11-27T05:25:50Z",
+      "willLastToReset": true
+     },
+     "usageFetchedAt": "2026-11-26T03:24:58Z",
+     "usageAgeSeconds": 325,
+     "source": "live"
+    },
+    {
+     "email": "work@example.com",
+     "active": false,
+     "status": "ok",
+     "alias": "work",
+     "number": 4,
+     "loginExpiresAt": "2026-12-08T20:32:27Z",
+     "sevenDay": {
+      "pct": 97.0,
+      "resetsAt": "2026-11-28T14:00:00.073042+00:00",
+      "expectedPct": 65.1,
+      "aheadOfPace": true,
+      "projectedExhaustionAt": "2026-11-26T06:49:02Z",
+      "willLastToReset": false
+     },
+     "fable": {
+      "pct": 64.0,
+      "resetsAt": "2026-11-28T14:00:00.073175+00:00",
+      "expectedPct": 65.1,
+      "aheadOfPace": false,
+      "projectedExhaustionAt": "2026-11-28T16:59:19Z",
+      "willLastToReset": true
+     },
+     "usageFetchedAt": "2026-11-26T03:25:58Z",
+     "usageAgeSeconds": 265,
+     "source": "live"
+    }
+   ],
+   "dead": [],
+   "keepalive": true,
+   "load": 2.83,
+   "memGB": 24,
+   "cpus": 8,
+   "activeAlias": "personal",
+   "source": "self",
+   "readAt": 1795663823,
+   "reportedAt": 1795663823,
+   "dataAgeSec": 0,
+   "clockSkewSec": 1,
+   "selfReportedAt": 1795663651,
+   "selfReportAgeSec": 172,
+   "autoThreshold": 98,
+   "instantSwap": false,
+   "deferred": null,
+   "sessionList": [
+    {
+     "sessionId": "ac115360-db27-4307-90a5-283b4a87f056",
+     "cwd": "~",
+     "status": "idle",
+     "ctxPct": 0,
+     "ctxAt": 1795663818
+    },
+    {
+     "sessionId": "9146a071-b100-4ce5-9ac3-f6fd202c80c3",
+     "cwd": "~",
+     "status": "idle",
+     "ctxPct": 66,
+     "ctxAt": 1795663822
+    }
+   ],
+   "self": true,
+   "macName": "laptop",
+   "bestTarget": null
+  },
+  {
+   "name": "mini",
+   "online": true,
+   "host": "h",
+   "kit": "1.11.0",
+   "claude": "2.1.332",
+   "overclaude": true,
+   "sessions": 6,
+   "busy": 3,
+   "accounts": [
+    {
+     "email": "personal@example.com",
+     "active": true,
+     "status": "ok",
+     "alias": "personal",
+     "number": 1,
+     "loginExpiresAt": "2026-12-03T21:44:07Z",
+     "sevenDay": {
+      "pct": 46.0,
+      "resetsAt": "2026-12-02T09:00:00.893555+00:00"
+     },
+     "fable": {
+      "pct": 54.0,
+      "resetsAt": "2026-12-02T09:00:00.893679+00:00"
+     },
+     "usageFetchedAt": "2026-11-26T03:25:18Z",
+     "usageAgeSeconds": 308,
+     "source": "self-report",
+     "liveStatus": "token_expired"
+    },
+    {
+     "email": "spare@example.com",
+     "active": false,
+     "status": "ok",
+     "alias": "spare",
+     "number": 2,
+     "loginExpiresAt": "2026-12-04T07:22:42Z",
+     "sevenDay": {
+      "pct": 93.0,
+      "resetsAt": "2026-11-27T15:00:00.783119+00:00",
+      "expectedPct": 78.8,
+      "aheadOfPace": false,
+      "projectedExhaustionAt": "2026-11-26T13:19:00Z",
+      "willLastToReset": false
+     },
+     "fable": {
+      "pct": 36.0,
+      "resetsAt": "2026-11-27T14:59:59.783281+00:00",
+      "expectedPct": 78.8,
+      "aheadOfPace": false,
+      "projectedExhaustionAt": "2026-12-05T22:39:07Z",
+      "willLastToReset": true
+     },
+     "usageFetchedAt": "2026-11-26T03:21:16Z",
+     "usageAgeSeconds": 550,
+     "source": "self-report",
+     "liveStatus": "keychain_unavailable"
+    },
+    {
+     "email": "extra@example.com",
+     "active": false,
+     "status": "ok",
+     "alias": "extra",
+     "number": 3,
+     "loginExpiresAt": "2026-12-08T06:16:32Z",
+     "sevenDay": {
+      "pct": 97.0,
+      "resetsAt": "2026-11-27T00:00:00.198603+00:00",
+      "expectedPct": 87.7,
+      "aheadOfPace": false,
+      "projectedExhaustionAt": "2026-11-26T07:51:17Z",
+      "willLastToReset": false
+     },
+     "fable": {
+      "pct": 85.0,
+      "resetsAt": "2026-11-27T00:00:00.198776+00:00",
+      "expectedPct": 87.7,
+      "aheadOfPace": false,
+      "projectedExhaustionAt": "2026-11-27T05:17:35Z",
+      "willLastToReset": true
+     },
+     "usageFetchedAt": "2026-11-26T03:17:57Z",
+     "usageAgeSeconds": 749,
+     "source": "self-report",
+     "liveStatus": "keychain_unavailable"
+    },
+    {
+     "email": "work@example.com",
+     "active": false,
+     "status": "ok",
+     "alias": "work",
+     "number": 4,
+     "loginExpiresAt": "2026-12-09T12:30:34Z",
+     "sevenDay": {
+      "pct": 97.0,
+      "resetsAt": "2026-11-28T14:00:00.305777+00:00",
+      "expectedPct": 65.1,
+      "aheadOfPace": true,
+      "projectedExhaustionAt": "2026-11-26T06:45:15Z",
+      "willLastToReset": false
+     },
+     "fable": {
+      "pct": 64.0,
+      "resetsAt": "2026-11-28T14:00:00.305908+00:00",
+      "expectedPct": 65.1,
+      "aheadOfPace": false,
+      "projectedExhaustionAt": "2026-11-28T16:53:34Z",
+      "willLastToReset": true
+     },
+     "usageFetchedAt": "2026-11-26T03:22:17Z",
+     "usageAgeSeconds": 489,
+     "source": "self-report",
+     "liveStatus": "keychain_unavailable"
+    }
+   ],
+   "dead": [],
+   "keepalive": true,
+   "load": 10.3,
+   "memGB": 64,
+   "cpus": 12,
+   "activeAlias": "personal",
+   "source": "self",
+   "readAt": 1795663826,
+   "reportedAt": 1795663518,
+   "dataAgeSec": 308,
+   "clockSkewSec": -2,
+   "selfReportedAt": 1795663518,
+   "selfReportAgeSec": 308,
+   "autoThreshold": 97,
+   "instantSwap": true,
+   "deferred": null,
+   "sessionList": [
+    {
+     "sessionId": "4b0e1b10-0f26-4336-b83c-7457eb25af50",
+     "cwd": "~/myproject",
+     "status": "busy",
+     "ctxPct": 35,
+     "ctxAt": 1795663819
+    },
+    {
+     "sessionId": "62809604-e23d-4568-9e94-f99e609b1545",
+     "cwd": "~/myproject",
+     "status": "busy",
+     "ctxPct": 33,
+     "ctxAt": 1795663825
+    },
+    {
+     "sessionId": "7643748c-2d63-4da6-a554-fc498f74581d",
+     "cwd": "~",
+     "status": "idle",
+     "ctxPct": null,
+     "ctxAt": null
+    },
+    {
+     "sessionId": "07a0d4cf-2f9f-4eb6-a8a1-ba797f5e8032",
+     "cwd": "~",
+     "status": "busy",
+     "ctxPct": 32,
+     "ctxAt": 1795663826
+    },
+    {
+     "sessionId": "72a4c888-2dca-428d-8e36-65a1a995b75b",
+     "cwd": "~/myproject",
+     "status": "idle",
+     "ctxPct": 17,
+     "ctxAt": 1795663817
+    },
+    {
+     "sessionId": "c77b2295-4838-4d41-ad02-5db9d502c820",
+     "cwd": "~",
+     "status": "idle",
+     "ctxPct": null,
+     "ctxAt": 1795611557
+    }
+   ],
+   "bestTarget": null
+  },
+  {
+   "name": "hub",
+   "online": true,
+   "host": "h",
+   "kit": "1.11.0",
+   "claude": "2.1.332",
+   "overclaude": true,
+   "sessions": 1,
+   "busy": 1,
+   "accounts": [
+    {
+     "email": "spare@example.com",
+     "active": true,
+     "status": "ok",
+     "alias": "spare",
+     "number": 1,
+     "loginExpiresAt": "2026-12-24T12:01:42Z",
+     "sevenDay": {
+      "pct": 93.0,
+      "resetsAt": "2026-11-27T15:00:00.128696+00:00",
+      "expectedPct": 78.5,
+      "aheadOfPace": false,
+      "projectedExhaustionAt": "2026-11-26T12:45:12Z",
+      "willLastToReset": false
+     },
+     "fable": {
+      "pct": 36.0,
+      "resetsAt": "2026-11-27T15:00:00.128828+00:00",
+      "expectedPct": 78.5,
+      "aheadOfPace": false,
+      "projectedExhaustionAt": "2026-12-05T21:11:46Z",
+      "willLastToReset": true
+     },
+     "usageFetchedAt": "2026-11-26T02:49:50Z",
+     "usageAgeSeconds": 2436,
+     "source": "self-report",
+     "liveStatus": "token_expired"
+    },
+    {
+     "email": "personal@example.com",
+     "active": false,
+     "status": "ok",
+     "alias": "personal",
+     "number": 2,
+     "loginExpiresAt": "2026-12-14T14:17:49Z",
+     "sevenDay": {
+      "pct": 40.0,
+      "resetsAt": "2026-12-02T09:00:00.047255+00:00"
+     },
+     "fable": {
+      "pct": 46.0,
+      "resetsAt": "2026-12-02T09:00:00.047412+00:00"
+     },
+     "usageFetchedAt": "2026-11-26T02:48:30Z",
+     "usageAgeSeconds": 2516,
+     "source": "self-report",
+     "liveStatus": "keychain_unavailable"
+    }
+   ],
+   "dead": [],
+   "keepalive": true,
+   "load": 1.64,
+   "memGB": 16,
+   "cpus": 12,
+   "activeAlias": "spare",
+   "source": "self",
+   "readAt": 1795663826,
+   "reportedAt": 1795661435,
+   "dataAgeSec": 2391,
+   "clockSkewSec": -2,
+   "selfReportedAt": 1795661435,
+   "selfReportAgeSec": 2391,
+   "autoThreshold": null,
+   "instantSwap": true,
+   "deferred": null,
+   "sessionList": [
+    {
+     "sessionId": "1f3a9d26-e5fb-4ed9-82cd-8b12cbebadf6",
+     "cwd": "~/myproject",
+     "status": "busy",
+     "ctxPct": 18,
+     "ctxAt": 1795663819
+    }
+   ],
+   "bestTarget": null
+  }
+ ],
+ "schema": 2,
+ "usage": [
+  {
+   "alias": "work",
+   "email": "work@example.com",
+   "sevenDay": {
+    "pct": 97.0,
+    "resetsAt": "2026-11-28T14:00:00.073042+00:00",
+    "expectedPct": 65.1,
+    "aheadOfPace": true,
+    "projectedExhaustionAt": "2026-11-26T06:49:02Z",
+    "willLastToReset": false
+   },
+   "fable": {
+    "pct": 64.0,
+    "resetsAt": "2026-11-28T14:00:00.073175+00:00",
+    "expectedPct": 65.1,
+    "aheadOfPace": false,
+    "projectedExhaustionAt": "2026-11-28T16:59:19Z",
+    "willLastToReset": true
+   },
+   "usageFetchedAt": "2026-11-26T03:25:58Z",
+   "usageAgeSeconds": 265,
+   "usageFrom": "this Mac",
+   "room": 3,
+   "activeOn": []
+  },
+  {
+   "alias": "personal",
+   "email": "personal@example.com",
+   "sevenDay": {
+    "pct": 46.0,
+    "resetsAt": "2026-12-02T09:00:00.056949+00:00"
+   },
+   "fable": {
+    "pct": 54.0,
+    "resetsAt": "2026-12-02T09:00:00.057088+00:00"
+   },
+   "usageFetchedAt": "2026-11-26T03:26:58Z",
+   "usageAgeSeconds": 205,
+   "usageFrom": "this Mac",
+   "room": 54,
+   "activeOn": [
+    "this Mac",
+    "mini"
+   ]
+  },
+  {
+   "alias": "extra",
+   "email": "extra@example.com",
+   "sevenDay": {
+    "pct": 97.0,
+    "resetsAt": "2026-11-27T00:00:00.102851+00:00",
+    "expectedPct": 87.7,
+    "aheadOfPace": false,
+    "projectedExhaustionAt": "2026-11-26T07:58:31Z",
+    "willLastToReset": false
+   },
+   "fable": {
+    "pct": 85.0,
+    "resetsAt": "2026-11-27T00:00:00.103032+00:00",
+    "expectedPct": 87.7,
+    "aheadOfPace": false,
+    "projectedExhaustionAt": "2026-11-27T05:25:50Z",
+    "willLastToReset": true
+   },
+   "usageFetchedAt": "2026-11-26T03:24:58Z",
+   "usageAgeSeconds": 325,
+   "usageFrom": "this Mac",
+   "room": 3,
+   "activeOn": []
+  },
+  {
+   "alias": "spare",
+   "email": "spare@example.com",
+   "sevenDay": {
+    "pct": 93.0,
+    "resetsAt": "2026-11-27T15:00:00.046483+00:00",
+    "expectedPct": 78.8,
+    "aheadOfPace": false,
+    "projectedExhaustionAt": "2026-11-26T13:23:41Z",
+    "willLastToReset": false
+   },
+   "fable": {
+    "pct": 36.0,
+    "resetsAt": "2026-11-27T15:00:00.046609+00:00",
+    "expectedPct": 78.8,
+    "aheadOfPace": false,
+    "projectedExhaustionAt": "2026-12-05T22:51:12Z",
+    "willLastToReset": true
+   },
+   "usageFetchedAt": "2026-11-26T03:25:38Z",
+   "usageAgeSeconds": 285,
+   "usageFrom": "this Mac",
+   "room": 7,
+   "activeOn": [
+    "hub"
+   ]
+  },
+  {
+   "alias": "codex",
+   "kind": "codex",
+   "windows": [
+    {
+     "pct": 32,
+     "resetsAt": 1796191583,
+     "label": "week"
+    }
+   ],
+   "asOf": 1795663748,
+   "limitReached": null,
+   "usageAgeSeconds": 76,
+   "room": 68
+  }
+ ]
+}

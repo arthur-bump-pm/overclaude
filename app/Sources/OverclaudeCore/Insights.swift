@@ -1,0 +1,152 @@
+import Foundation
+
+/// `swap-guard insights`: history across every Mac (work value from the session logs,
+/// time on each account, week % over time, sessions, swaps).
+public struct Insights: Decodable, Sendable {
+    public struct MacSummary: Decodable, Sendable, Identifiable {
+        public var id: String { name }
+        public let name: String
+        @Lenient public var answered: Bool?
+        /// When this Mac's numbers were read (older than the rest when it didn't answer).
+        @Lenient public var readAt: Double?
+        @Lenient public var usd: Double?
+        @Lenient public var activeHours: Int?
+        @Lenient public var byAccount: [Share]?
+    }
+    public struct Share: Decodable, Sendable {
+        @Lenient public var acct: String?
+        @Lenient public var mac: String?
+        @Lenient public var model: String?
+        @Lenient public var usd: Double?
+        @Lenient public var hours: Int?
+    }
+    public struct Point: Decodable, Sendable {
+        public let t: Double
+        @Lenient public var w: Double?
+        @Lenient public var fable: Double?
+        /// When the week this reading belongs to resets.
+        @Lenient public var r: Double?
+        public var date: Date { Date(timeIntervalSince1970: t) }
+    }
+
+    public struct Drop: Sendable {
+        public let at: Date
+        public let from: Double
+        public let to: Double
+        /// True when the reset date stayed the same: the week was reset early.
+        public let early: Bool
+    }
+    public struct MacHours: Decodable, Sendable {
+        public let mac: String
+        @Lenient public var hours: Int?
+    }
+    public struct Account: Decodable, Sendable, Identifiable {
+        public var id: String { alias }
+        public let alias: String
+        @Lenient public var usd: Double?
+        @Lenient public var activeHours: Int?
+        @Lenient public var byMac: [Share]?
+        @Lenient public var byModel: [Share]?
+        @Lenient public var series: [Point]?
+        @Lenient public var activeOn: [MacHours]?
+    }
+    public struct Day: Decodable, Sendable, Identifiable {
+        public var id: String { day }
+        public let day: String
+        @Lenient public var usd: Double?
+        @Lenient public var byAccount: [String: Double]?
+        @Lenient public var byMac: [String: Double]?
+        public var date: Date? {
+            // The day was named in local time (jq), so read it back the same way.
+            let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; f.timeZone = .current
+            return f.date(from: day)
+        }
+    }
+    public struct Cell: Decodable, Sendable {
+        public let k: Int
+        @Lenient public var usd: Double?
+    }
+    public struct HourGrid: Decodable, Sendable {
+        public let mac: String
+        @Lenient public var cells: [Cell]?
+    }
+    public struct Session: Decodable, Sendable, Identifiable {
+        public var id: String { "\(mac)|\(session)" }
+        public let mac: String
+        public let session: String
+        @Lenient public var folder: String?
+        @Lenient public var title: String?
+        @Lenient public var usd: Double?
+        @Lenient public var fableUsd: Double?
+        @Lenient public var accounts: [Share]?
+        @Lenient public var first: Double?
+        @Lenient public var last: Double?
+        @Lenient public var hours: Int?
+        @Lenient public var messages: Int?
+
+        public var name: String {
+            if let t = title, !t.isEmpty { return t }
+            let f = folder ?? ""
+            if f.isEmpty || f == "~" { return "Session \(session.prefix(8))" }
+            return String(f.split(separator: "/").last ?? Substring(f))
+        }
+    }
+    public struct Folder: Decodable, Sendable, Identifiable {
+        public var id: String { "\(mac)|\(folder)" }
+        public let mac: String
+        public let folder: String
+        @Lenient public var usd: Double?
+        @Lenient public var sessions: Int?
+    }
+    public struct Swap: Decodable, Sendable, Identifiable {
+        public var id: String { "\(t ?? 0)|\(mac ?? "")|\(from ?? "")|\(to ?? "")" }
+        @Lenient public var t: Double?
+        @Lenient public var mac: String?
+        @Lenient public var from: String?
+        @Lenient public var to: String?
+        @Lenient public var by: String?
+    }
+
+    public let days: Int
+    @Lenient public var generatedAt: Double?
+    @Lenient public var totalUsd: Double?
+    @Lenient public var macs: [MacSummary]?
+    @Lenient public var accounts: [Account]?
+    @Lenient public var daily: [Day]?
+    @Lenient public var hours: [HourGrid]?
+    @Lenient public var sessions: [Session]?
+    @Lenient public var folders: [Folder]?
+    @Lenient public var swaps: [Swap]?
+
+    /// Points where an account's week % fell by 10 points or more: a weekly reset
+    /// (the reset date moved on) or an early reset (same reset date).
+    public static func drops(_ series: [Point]) -> [Drop] {
+        var out: [Drop] = []
+        var prev: Point?
+        for p in series {
+            if let q = prev, let a = q.w, let b = p.w, a - b >= 10 {
+                let early = q.r != nil && p.r != nil && abs((q.r ?? 0) - (p.r ?? 0)) < 86_400
+                out.append(Drop(at: p.date, from: a, to: b, early: early))
+            }
+            if p.w != nil { prev = p }
+        }
+        return out
+    }
+
+    public static func decode(_ data: Data) throws -> Insights {
+        try JSONDecoder().decode(Insights.self, from: data)
+    }
+
+    /// Busy value by local weekday (0 = Monday) and hour for one Mac or all; the keys
+    /// count hours from Thursday 1 Jan 1970 00:00 local, so day 0 of `k / 24` is Thursday.
+    public func hourGrid(mac: String?) -> [[Double]] {
+        var g = Array(repeating: Array(repeating: 0.0, count: 24), count: 7)
+        for h in hours ?? [] where mac == nil || h.mac == mac {
+            for c in h.cells ?? [] {
+                let day = ((c.k / 24) + 3) % 7       // Thursday → 3
+                g[day][c.k % 24] += c.usd ?? 0
+            }
+        }
+        return g
+    }
+}

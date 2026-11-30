@@ -1,0 +1,337 @@
+import AppKit
+import Foundation
+import OverclaudeCore
+import ServiceManagement
+import UserNotifications
+
+/// The last move, so it can be undone for 10 minutes.
+struct UndoRecord: Equatable {
+    let mac: String          // display name
+    let moveTarget: String
+    let from: String         // alias it was on
+    let to: String           // alias it moved to
+    let fromEmail: String    // as the switch itself reported them
+    let toEmail: String
+    let sessions: Int
+    let until: Date
+}
+
+@MainActor
+final class AppModel: ObservableObject {
+    @Published var status: FleetStatus?
+    @Published var lastRead: Date?
+    @Published var error: String?
+    @Published var loading = false
+    @Published var moving: String?            // "mac→to" while a move runs
+    @Published var undo: UndoRecord?
+    @Published var toast: String?
+    @Published var expandedMac: String?
+    @Published var settings: AlertSettings { didSet { save() } }
+    @Published var crewChoices: [String: Character] { didSet { save() } }
+    @Published var pollMinutes: Double { didSet { save(); schedule() } }
+    @Published var now = Date()
+    /// The usage history; read only while the dashboard is open, dropped when it closes.
+    @Published var history: History?
+    var dashboardOpen = false { didSet { if !dashboardOpen { history = nil; insights = nil } } }
+    /// History across every Mac, for the dashboard's History tab (read on demand).
+    @Published var insights: Insights?
+    @Published var loadingInsights = false
+    @Published var insightsDays = 14 { didSet { if insightsDays != oldValue { insights = nil; loadInsights() } } }
+
+    /// Shows the last result at once, then reads fresh (each Mac's logs; the first
+    /// read of a Mac can take minutes, later ones reuse its cache).
+    func loadInsights(force: Bool = false) {
+        guard !loadingInsights else { return }
+        if !force, let i = insights, i.days == insightsDays,
+           let g = i.generatedAt, Date().timeIntervalSince1970 - g < 600 { return }
+        loadingInsights = true
+        let days = insightsDays
+        Task {
+            if insights == nil, let c = await SwapGuard.insights(days: days, cached: true),
+               c.days == days, days == insightsDays { insights = c }
+            if days == insightsDays, let fresh = await SwapGuard.insights(days: days, cached: false, fresh: force),
+               days == insightsDays { insights = fresh }
+            loadingInsights = false
+            // The range changed while this read ran: read the one now picked.
+            if days != insightsDays { insightsRetries = 0; loadInsights(); return }
+            // A Mac that hasn't answered yet is usually still reading its logs for the
+            // first time (it keeps going there): ask again in a while, a few times.
+            if let i = insights, (i.macs ?? []).contains(where: { $0.answered == false }),
+               insightsRetries < 6, dashboardOpen {
+                insightsRetries += 1
+                try? await Task.sleep(nanoseconds: 90_000_000_000)
+                if dashboardOpen, days == insightsDays { loadInsights(force: true) }
+            } else if let i = insights, !(i.macs ?? []).contains(where: { $0.answered == false }) {
+                insightsRetries = 0
+            }
+        }
+    }
+    private var insightsRetries = 0
+
+    var alertState: AlertState
+    let preview: Bool
+    private var timer: Timer?
+    private var tick: Timer?
+    private(set) var awakeSince = Date()
+    var onChange: (() -> Void)?
+
+    private let defaults = UserDefaults.standard
+    private static let stateURL: URL = {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("overclaude-bar", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("alert-state.json")
+    }()
+
+    init(preview: Bool = false) {
+        self.preview = preview
+        settings = (defaults.data(forKey: "alertSettings")).flatMap { try? JSONDecoder().decode(AlertSettings.self, from: $0) } ?? AlertSettings()
+        crewChoices = (defaults.data(forKey: "crew")).flatMap { try? JSONDecoder().decode([String: Character].self, from: $0) } ?? [:]
+        let p = defaults.double(forKey: "pollMinutes")
+        pollMinutes = p > 0 ? p : 2
+        alertState = (try? Data(contentsOf: Self.stateURL)).flatMap { try? JSONDecoder().decode(AlertState.self, from: $0) } ?? AlertState()
+    }
+
+    private func save() {
+        defaults.set(try? JSONEncoder().encode(settings), forKey: "alertSettings")
+        defaults.set(try? JSONEncoder().encode(crewChoices), forKey: "crew")
+        defaults.set(pollMinutes, forKey: "pollMinutes")
+        onChange?()
+    }
+
+    private func saveState() {
+        guard !preview else { return }
+        try? JSONEncoder().encode(alertState).write(to: Self.stateURL, options: .atomic)
+    }
+
+    // MARK: polling
+
+    func start() {
+        guard !preview else { return }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.awakeSince = Date()
+                await self?.refresh()
+            }
+        }
+        // Open at login is a saved choice (on by default). Reinstalling the app drops
+        // macOS's registration, so it is put back at every launch while the choice is on.
+        if wantsLogin, SMAppService.mainApp.status != .enabled { try? SMAppService.mainApp.register() }
+        schedule()
+        tick = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.secondTick() }
+        }
+        Task { await refresh() }
+    }
+
+    private func schedule() {
+        guard !preview else { return }
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: max(1, pollMinutes) * 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.refresh() }
+        }
+    }
+
+    private var ticks = 0
+    private func secondTick() {
+        ticks += 1
+        // Every second only while the Undo countdown shows; else every 15 s.
+        guard undo != nil || ticks % 15 == 0 else { return }
+        now = Date()
+        if let u = undo, u.until < now { undo = nil; onChange?() }
+    }
+
+    /// Called when the panel opens: refresh if the data is over 30 s old.
+    func panelOpened() {
+        now = Date()
+        if let l = lastRead, now.timeIntervalSince(l) < 30 { return }
+        Task { await refresh() }
+    }
+
+    func refresh() async {
+        guard !preview, !loading else { return }
+        loading = true
+        defer { loading = false }
+        do {
+            let data = try await SwapGuard.run(["fleet", "status"], timeout: 60)
+            let s = try FleetStatus.decode(data)
+            status = s
+            lastRead = Date()
+            error = nil
+            // Alerts are only judged (and used up) while they can be shown; only then
+            // does keepalive stay quiet.
+            if settings.enabled, await Notifier.authorized() {
+                await evaluateAlerts(s)
+                SwapGuard.heartbeat()
+            } else {
+                SwapGuard.clearHeartbeat()
+            }
+        } catch {
+            self.error = "Couldn't read fleet status: \(error)"
+            SwapGuard.clearHeartbeat()
+        }
+        if dashboardOpen { history = await SwapGuard.history(days: 8) }
+        now = Date()
+        onChange?()
+    }
+
+    /// The dashboard opened: fresh data and the history.
+    func dashboardOpened() {
+        dashboardOpen = true
+        insightsRetries = 0
+        now = Date()
+        Task {
+            if let l = lastRead, Date().timeIntervalSince(l) < 30 {
+                history = await SwapGuard.history(days: 8)
+            } else {
+                await refresh()
+            }
+        }
+    }
+
+    func load(fixture s: FleetStatus) {
+        status = s
+        lastRead = Date()
+    }
+
+    // MARK: derived
+
+    var crew: [String: Character] {
+        guard let s = status else { return [:] }
+        return Crew.assign(aliases: s.accounts.map(\.alias), codexAliases: s.codex.map(\.alias), saved: crewChoices)
+    }
+
+    func character(_ alias: String) -> Character { crew[alias] ?? .kapi }
+
+    var thisMac: MacStatus? { status?.thisMac }
+    var activeHere: UsageEntry? { thisMac?.activeAlias.flatMap { status?.usage(alias: $0) } }
+
+    var suggestion: Suggestion? {
+        guard let s = status else { return nil }
+        return Rules.suggestion(s, now: now)
+    }
+
+    /// Something needs the user: a suggestion, a dead login, or a stopped Mac.
+    var needsYou: Bool {
+        guard let s = status else { return error != nil }
+        if suggestion != nil { return true }
+        if s.accounts.contains(where: { !Rules.deadOn($0.email, in: s, now: now).isEmpty }) { return true }
+        if s.accounts.contains(where: { !($0.suspectOn ?? []).isEmpty }) { return true }
+        return s.allMacs.contains { !$0.isThisMac && $0.online == false }
+    }
+
+    // MARK: alerts
+
+    private func evaluateAlerts(_ s: FleetStatus) async {
+        let shown = AlertEngine.evaluate(s, now: Date(), settings: settings, state: &alertState, awakeSince: awakeSince)
+        for a in shown { Notifier.post(a) }
+        // The summary: "overnight" = since the quiet hours last began. The history is
+        // read only when the summary is due.
+        let now = Date()
+        var swaps: [String] = []
+        if AlertEngine.summaryDue(now: now, settings: settings, state: alertState) {
+            let cal = Calendar.current
+            var start = cal.date(bySettingHour: settings.quietStart / 60, minute: settings.quietStart % 60, second: 0, of: now) ?? now
+            if start > now { start = cal.date(byAdding: .day, value: -1, to: start) ?? start }
+            swaps = await SwapGuard.swaps(since: start)
+        }
+        if let sum = AlertEngine.summary(s, now: now, settings: settings, state: &alertState, overnightSwaps: swaps) {
+            Notifier.post(sum)
+        }
+        saveState()
+    }
+
+    /// Replays every rule from the built-in scene, as notifications (for testing).
+    func replayAlerts(_ fixture: FleetStatus) {
+        var st = AlertState()
+        let t = Date()
+        var all = AlertEngine.evaluate(fixture, now: t, settings: AlertSettings(), state: &st, awakeSince: t - 3600)
+        all += AlertEngine.evaluate(fixture, now: t + 700, settings: AlertSettings(), state: &st, awakeSince: t - 3600)
+        st.lastSummaryDay = nil
+        var s2 = AlertSettings(); s2.summaryAt = 0; s2.quietEnabled = false
+        if let sum = AlertEngine.summary(fixture, now: t, settings: s2, state: &st, overnightSwaps: ["mini work → extra 05:38"]) { all.append(sum) }
+        for a in all { Notifier.post(a) }
+    }
+
+    // MARK: moves
+
+    /// Moves a Mac to an account. `expect`: the account the Mac must still be on
+    /// (from a notification that may be old); nil from the panel, which is current.
+    @discardableResult
+    func move(macTarget: String, mac: String, to: String, expect: String? = nil) async -> Bool {
+        guard let s = status, moving == nil else { return false }
+        let m = s.allMacs.first { $0.moveTarget == macTarget || $0.name == macTarget }
+        moving = "\(macTarget)→\(to)"
+        defer { moving = nil }
+        if preview {
+            undo = UndoRecord(mac: mac, moveTarget: macTarget, from: m?.activeAlias ?? "?", to: to, fromEmail: "", toEmail: "",
+                              sessions: m?.sessions ?? 0, until: Date() + 600)
+            return true
+        }
+        let r = await SwapGuard.move(mac: macTarget, to: s.usage(alias: to)?.email ?? to, expect: expect, by: "panel")
+        var ok = false
+        if r.switched == true, let fromEmail = r.from, !fromEmail.isEmpty, let toEmail = r.to, !toEmail.isEmpty {
+            // Undo goes by what the switch reported, not by the last poll.
+            let fromAlias = s.usage(email: fromEmail)?.alias ?? fromEmail
+            let toAlias = s.usage(email: toEmail)?.alias ?? toEmail
+            undo = UndoRecord(mac: mac, moveTarget: macTarget, from: fromAlias, to: toAlias, fromEmail: fromEmail, toEmail: toEmail,
+                              sessions: m?.sessions ?? 0, until: Date() + 600)
+            toast = nil
+            ok = true
+        } else if r.switched == true {
+            toast = "\(mac) moved to \(to). Undo isn't offered: the switch didn't say where it came from."
+            ok = true
+        } else {
+            toast = "\(mac) didn't move: \(Self.explain(r))"
+        }
+        await refresh()
+        return ok
+    }
+
+    func undoMove() async {
+        guard let u = undo, moving == nil else { return }
+        guard u.until > Date() else { undo = nil; return }
+        moving = "undo"
+        defer { moving = nil }
+        if preview { undo = nil; return }
+        let r = await SwapGuard.move(mac: u.moveTarget, to: u.fromEmail, expect: u.toEmail, by: "undo")
+        toast = r.switched == true ? "\(u.mac) is back on \(u.from)." : "Undo didn't run: \(Self.explain(r))"
+        undo = nil
+        await refresh()
+    }
+
+    static func explain(_ r: SwapGuard.MoveResult) -> String {
+        switch r.reason ?? "" {
+        case "not-on-that-account": return "it has moved since."
+        case "relogin-required": return "that account needs a new login there."
+        case "login-ending": return "that account's login ends within hours."
+        case "target-not-logged-in-here": return "that account isn't logged in there."
+        case "already-active": return "it is already on that account."
+        case "offline": return "the Mac didn't answer."
+        case "kit-too-old": return "overclaude there is too old (overclaude update)."
+        case "lock-busy": return "another swap is running there."
+        case "keychain-locked": return "it can't switch over SSH without its take agent (overclaude install there)."
+        case "agent-no-answer": return "its take agent didn't run; nothing was switched."
+        case "agent-slow": return "its take agent is slow; the switch may still finish."
+        default: return r.detail ?? r.reason ?? "unknown error"
+        }
+    }
+
+    // MARK: login item
+
+    /// The saved Open at login choice; on unless the user turned it off.
+    private var wantsLogin: Bool {
+        get { defaults.object(forKey: "openAtLogin") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "openAtLogin") }
+    }
+
+    var launchAtLogin: Bool {
+        get { SMAppService.mainApp.status == .enabled }
+        set {
+            wantsLogin = newValue
+            do { newValue ? try SMAppService.mainApp.register() : try SMAppService.mainApp.unregister() }
+            catch { toast = "Login item: \(error.localizedDescription)" }
+            objectWillChange.send()
+        }
+    }
+}

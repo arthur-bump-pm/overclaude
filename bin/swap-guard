@@ -20,7 +20,8 @@
 #   forecast [--text]               when you run out at this pace, and which account to use first
 #   prewarm on|off|status|tick      start idle accounts' 5-hour windows early (opt-in; long-lived tokens)
 #   token add|list|rm|run           one-year setup-tokens for headless jobs (keychain; never shown)
-#   fleet add|rm|list|status|swap|auto  other Macs over Tailscale SSH: sessions, accounts, logins
+#   fleet add|rm|list|status|swap|move|auto  other Macs over Tailscale SSH: sessions, accounts, logins;
+#                                  move <mac> --to <account> switches one Mac (the menu bar app's Move)
 #   usage-history [--days N] [--mac NAME] [--text]  per-account usage log (keepalive/auto ticks write it)
 #   remote start|list|logs|stop|attach  Remote Control sessions on another Mac (claude --bg)
 #   artifacts [--session <id>] [--cwd <dir>]
@@ -184,7 +185,7 @@ sessions_json() {
     [ -n "$pid" ] || continue
     [ "$pid" = "$own_pid" ] && continue
     session_live "$pid" || continue
-    entry="$(jq -c '{pid, sessionId, cwd, kind, entrypoint, status: (.status // "unknown"),
+    entry="$(jq -c '{pid, sessionId, cwd, kind, entrypoint, name: (.name // null), status: (.status // "unknown"),
       statusSource: (if .status then "reported" else "none" end)}' "$f" 2>/dev/null)" || continue
     [ -n "$entry" ] || continue
     if [ "$(printf '%s' "$entry" | jq -r '.statusSource' 2>/dev/null)" = "none" ]; then
@@ -564,6 +565,9 @@ AUTO_LABEL="com.overclaude.autoswap"
 AUTO_LOG="$STATE_ROOT/auto.log"
 auto_plist() { printf '%s/Library/LaunchAgents/%s.plist\n' "$HOME" "$AUTO_LABEL"; }
 
+MENUBAR_ALIVE="$STATE_ROOT/cache/menubar-app.alive"
+_menubar_alive() { [ -f "$MENUBAR_ALIVE" ] && [ -z "$(find "$MENUBAR_ALIVE" -mmin +15 2>/dev/null)" ]; }
+
 _auto_log() { # _auto_log <json> — append + keep the last 500 lines
   mkdir -p "$STATE_ROOT" 2>/dev/null || return 0
   printf '%s\n' "$1" >> "$AUTO_LOG"
@@ -848,6 +852,9 @@ _keepalive_tick() {
     case "$1" in --no-notify) notify=0;; --probe) probe=1;; esac
     shift
   done
+  # The menu bar app shows login alerts itself (once, for every Mac); while it runs
+  # (heartbeat under 15 min old) this Mac's own pop-ups stay off.
+  _menubar_alive && notify=0
   ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; now="$(date +%s)"
   command -v cswap >/dev/null 2>&1 ||
     { out="$(jq -cn --arg ts "$ts" '{ts:$ts, action:"error", detail:"cswap not found"}')"
@@ -1082,6 +1089,352 @@ _usage_history_event() {
 
 # usage-history [--days N] [--mac NAME] [--text]: the log as a JSON array (default:
 # the last 7 days), or one line per row with --text.
+# --- insights: history across every Mac ---------------------------------------------
+# What the dashboard's History view shows: for the last N days, on every Mac in the
+# fleet, the work done (API-price value of each message, from the session logs, as
+# spend prices it), which account it ran on (that Mac's cswap switch log), which
+# session and folder it came from, the hours with work, and the usage history rows
+# (week % per account, the active account, swaps). Each Mac runs the same collector
+# (sent over SSH, so a 1.11 Mac needs nothing new) and reuses spend's per-transcript
+# cache; this Mac merges the answers. Value is share of work, not % of a week.
+_insights_script() { # _insights_script <days> — the collector, a bash script on stdout
+  printf 'DAYS=%s\n' "$1"
+  printf 'PRICE_AWK=%q\n' "$SPEND_PRICE_AWK"
+  local lw="${SWAP_INSIGHTS_LOCK_WAIT:-900}"; case "$lw" in ''|*[!0-9]*) lw=900;; esac
+  printf 'LW=%s\n' "$lw"
+  cat <<'EOF'
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+SR="$HOME/.claude-swap-backup"; SD="$SR/cache/spend"; mkdir -p "$SD" || exit 1
+# A read cut off at the deadline (the SSH link closes) keeps going here until every
+# log is priced and saved, so the next read is quick; only the answer is lost. One
+# read at a time per Mac: a second one waits for the first (then finds it all saved).
+trap '' HUP
+LK="$SR/cache/insights.lock"; got=0
+for _ in $(seq 1 "$LW"); do
+  mkdir "$LK" 2>/dev/null && { got=1; break; }
+  [ -n "$(find "$LK" -maxdepth 0 -mmin +30 2>/dev/null)" ] && rmdir "$LK" 2>/dev/null
+  sleep 1
+done
+# Still held after LW seconds (15 minutes): another read is running; leave it alone (this Mac
+# then shows as not answering, and the next read finds that one's work saved).
+[ "$got" = 1 ] || exit 1
+# Stopped at the deadline (this Mac's own read gets SIGTERM): clean up on the way out.
+rows=""; sw=""; info=""; list=""; todo=""; keys=""
+trap 'rm -f ${rows:+"$rows"} ${sw:+"$sw"} ${info:+"$info"} ${list:+"$list"} ${todo:+"$todo" "$todo.n"} ${keys:+"$keys"} "$SD"/*.tsv.tmp.$$ 2>/dev/null; rmdir "$LK" 2>/dev/null' EXIT
+trap 'exit 1' TERM INT
+now=$(date +%s); start=$(( now - DAYS * 86400 ))
+TD="${TMPDIR:-/tmp}"; rows=$(mktemp "$TD/oc-ins.XXXXXX") || exit 1; sw=$(mktemp "$TD/oc-ins.XXXXXX") || exit 1; info=$(mktemp "$TD/oc-ins.XXXXXX") || exit 1
+# The logs in range, with size and time (one stat for all of them). Each log's cache
+# key (a hash of its path, shared with spend) is kept in an index, so only new logs
+# are hashed; only logs that changed are read again. Everything else is batch work:
+# no program is started per unchanged log (a Mac can have ten thousand of them).
+IDX="$SD/index.tsv"; touch "$IDX"
+list=$(mktemp "$TD/oc-ins.XXXXXX") || exit 1; todo=$(mktemp "$TD/oc-ins.XXXXXX") || exit 1; keys=$(mktemp "$TD/oc-ins.XXXXXX") || exit 1
+find "$HOME/.claude/projects" -name '*.jsonl' -type f -mtime "-$((DAYS + 1))" -exec stat -f '%m %z%t%N' {} + 2>/dev/null > "$list"
+awk -F '\t' -v sd="$SD" '
+  FILENAME == ARGV[1] { k[$1] = $2; next }
+  { p = $2; m = $1
+    if (!(p in k)) { print "N\t" m "\t" p; next }
+    key = k[p]; cur = ""; f = sd "/" key ".meta"
+    if ((getline cur < f) <= 0) cur = ""; close(f)
+    t = sd "/" key ".tsv"; n = sd "/" key ".title"
+    if (cur != m || (getline x < t) < 0 || (getline y < n) < 0) print "C\t" m "\t" p "\t" key
+    else print "K\t" m "\t" p "\t" key
+    close(t); close(n) }' "$IDX" "$list" > "$todo"
+# New logs: hash once, remember.
+grep '^N' "$todo" | while IFS="$(printf '\t')" read -r _ meta f; do
+  key=$(printf '%s' "$f" | /usr/bin/shasum | cut -c1-20)
+  [ -n "$key" ] && printf '%s\t%s\n' "$f" "$key" >> "$IDX"
+  if [ "$meta" = "$(cat "$SD/$key.meta" 2>/dev/null)" ] && [ -f "$SD/$key.tsv" ] && [ -f "$SD/$key.title" ]; then
+    printf 'K\t%s\t%s\t%s\n' "$meta" "$f" "$key"
+  else
+    printf 'C\t%s\t%s\t%s\n' "$meta" "$f" "$key"
+  fi
+done > "$todo.n"
+grep -v '^N' "$todo" >> "$todo.n"; mv "$todo.n" "$todo"
+# Changed or new logs: price them again and read their name.
+grep '^C' "$todo" | while IFS="$(printf '\t')" read -r _ meta f key; do
+    /usr/bin/grep -h '"output_tokens"' "$f" 2>/dev/null | jq -R -r '
+      (fromjson? // empty) | select(.type == "assistant" and (.message.usage | type) == "object")
+      | .message.usage as $u | ($u.cache_creation // null) as $cc
+      | [ (.message.id // .requestId // ""), ((.timestamp // "") | sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch 0),
+          (.message.model // "unknown"), ($u.input_tokens // 0),
+          (if $cc != null then ($cc.ephemeral_5m_input_tokens // 0) else ($u.cache_creation_input_tokens // 0) end),
+          (if $cc != null then ($cc.ephemeral_1h_input_tokens // 0) else 0 end),
+          ($u.cache_read_input_tokens // 0), ($u.output_tokens // 0), ($u.speed // "standard"), (.sessionId // "") ] | @tsv' \
+      > "$SD/$key.tsv.tmp.$$" 2>/dev/null && mv "$SD/$key.tsv.tmp.$$" "$SD/$key.tsv" && printf '%s\n' "$meta" > "$SD/$key.meta"
+    rm -f "${SD:?}/${key:?}.tsv.tmp.$$" "${SD:?}/${key:?}.title"
+  if [ -s "$SD/$key.tsv" ]; then
+    c=$(/usr/bin/grep -m1 -o '"cwd":"[^"]*"' "$f" 2>/dev/null | head -n 1 | sed 's/^"cwd":"//; s/"$//')
+    # Name: the one given with /rename (last wins), else Claude Code's own title,
+    # else the start of the first message the user typed.
+    t=$(/usr/bin/grep -oE '"customTitle":"([^"\\]|\\.)*"' "$f" 2>/dev/null | tail -n 1 | sed 's/^"customTitle"://' | jq -r 'gsub("[\t\r\n]+"; " ")' 2>/dev/null)
+    [ -n "$t" ] || t=$(/usr/bin/grep -m1 -oE '"aiTitle":"([^"\\]|\\.)*"' "$f" 2>/dev/null | head -n 1 | sed 's/^"aiTitle"://' | jq -r 'gsub("[\t\r\n]+"; " ")' 2>/dev/null)
+    [ -n "$t" ] || t=$(/usr/bin/grep -m300 '"type":"user"' "$f" 2>/dev/null | jq -R -r '(fromjson? // empty)
+        | select(.isMeta != true and .isSidechain != true) | .message.content
+        | if type == "string" then . else ([.[]? | select(.type == "text") | .text] | first // "") end
+        | select(. != "" and (startswith("<") | not) and (startswith("[Request interrupted") | not) and (startswith("This session is being continued") | not)
+          and (startswith("Another Claude session") | not) and (startswith("Caveat:") | not))
+        | gsub("\\s+"; " ") | if length > 60 then .[:57] + "…" else . end' 2>/dev/null | head -n 1)
+    case "$c" in "$HOME") c="~";; "$HOME"/*) c="~${c#"$HOME"}";; esac
+    printf '%s\t%s\n' "$c" "$t" | tr -d '\r' > "$SD/$key.title"
+  fi
+done
+cut -f4 "$todo" > "$keys"
+# Every log in range, in one pass: its rows, and its session with folder and title.
+awk -v sd="$SD" -v info="$info" '
+  { key = $0; t = sd "/" key ".tsv"; sid = ""
+    while ((getline l < t) > 0) { print l; if (sid == "") { n = split(l, c, "\t"); sid = c[10] } }
+    close(t)
+    if (sid != "") { f = sd "/" key ".title"
+      if ((getline tl < f) > 0) print "S\t" sid "\t" tl > info
+      close(f) } }' "$keys" > "$rows"
+# Sessions still open go by the name Claude Code shows for them now.
+for j in "$HOME"/.claude/sessions/*.json; do
+  [ -f "$j" ] || continue
+  jq -r 'select((.sessionId // "") != "" and (.name // "") != "") | "L\t\(.sessionId)\t\(.name | gsub("[\t\r\n]"; " "))"' "$j" 2>/dev/null
+done >> "$info"
+rm -f "${list:?}" "${todo:?}" "${keys:?}"
+grep -E ' - INFO - (Switched from account [0-9]+ to [0-9]+|Added account [0-9]+:)' "$SR/claude-swap.log" 2>/dev/null |
+  while IFS= read -r a; do
+    d=$(printf '%s' "$a" | cut -c1-19)
+    to=$(printf '%s' "$a" | sed -nE 's/.*(Switched from account [0-9]+ to |Added account )([0-9]+).*/\2/p')
+    e=$(date -j -f '%Y-%m-%d %H:%M:%S' "$d" +%s 2>/dev/null) || continue
+    em=$(jq -r --arg n "$to" '.accounts[$n].email // empty' "$SR/sequence.json" 2>/dev/null)
+    printf '%s %s\n' "$e" "${em:-?}"
+  done | sort -n > "$sw"
+# Before the first logged switch: the account that switch left (or, with no switch
+# logged at all, the one active now).
+first=$(grep -m1 -E ' - INFO - Switched from account [0-9]+ to [0-9]+' "$SR/claude-swap.log" 2>/dev/null | sed -nE 's/.*Switched from account ([0-9]+) to.*/\1/p')
+[ -n "$first" ] || first=$(jq -r '.activeAccountNumber // empty' "$SR/sequence.json" 2>/dev/null)
+if [ -n "$first" ]; then
+  em=$(jq -r --arg n "$first" '.accounts[$n].email // empty' "$SR/sequence.json" 2>/dev/null)
+  [ -n "$em" ] && { printf '0 %s\n' "$em"; cat "$sw"; } > "$sw.0" && mv "$sw.0" "$sw"
+fi
+printf 'M\t%s\n' "$(scutil --get LocalHostName 2>/dev/null || hostname -s)"
+printf 'T\t%s\n' "$now"
+sort -t "$(printf '\t')" -k2,2n "$rows" | awk -F '\t' -v start="$start" -v swf="$sw" "$PRICE_AWK"'
+  BEGIN { ns = 0; while ((getline l < swf) > 0) { split(l, p, " "); st[ns] = p[1]; se[ns] = p[2]; ns++ } }
+  $2 >= start && $1 != "" {
+    id = $1
+    if (!(id in seen) || $8 > o[id]) {
+      if (!(id in seen)) { order[++nid] = id; seen[id] = 1; ts[id] = $2 }
+      mdl[id] = $3; i[id] = $4; c5[id] = $5; c1[id] = $6; cr[id] = $7; o[id] = $8; spd[id] = $9; ses[id] = $10
+    }
+  }
+  END {
+    k = 0
+    for (n = 1; n <= nid; n++) {
+      id = order[n]; m = mdl[id]
+      if (m == "<synthetic>") continue
+      r = price(m, spd[id], i[id] + c5[id] + c1[id] + cr[id]); if (r == "") continue
+      split(r, pr, " ")
+      usd = (i[id] * pr[1] + o[id] * pr[2] + c5[id] * pr[3] + c1[id] * pr[4] + cr[id] * pr[5]) / 1e6
+      while (k < ns && st[k] <= ts[id]) { cur = se[k]; k++ }
+      a = (cur == "") ? "?" : cur
+      fam = (m ~ /fable|mythos/) ? "fable" : (m ~ /opus/) ? "opus" : (m ~ /sonnet/) ? "sonnet" : (m ~ /haiku/) ? "haiku" : "other"
+      key = int(ts[id] / 3600) * 3600 "\t" a "\t" ses[id] "\t" fam
+      u[key] += usd; c[key]++
+    }
+    for (key in u) printf "R\t%s\t%.5f\t%d\n", key, u[key], c[key]
+  }'
+sort -u "$info"
+jq -cR --argjson cut "$start" 'fromjson? | select(type == "object" and (.ts | type) == "string")
+  | select((.ts | sub("\\.[0-9]+"; "") | try fromdateiso8601 catch 0) >= $cut)' "$SR/usage-history.jsonl" 2>/dev/null | sed 's/^/H	/'
+rm -f "${rows:?}" "${sw:?}" "${info:?}"
+echo 'END'
+EOF
+}
+
+# insights [--days N] [--cached|--fresh]: the merged JSON (cached for 10 min in
+# cache/insights.N.json, but only while every Mac answered; --cached returns the
+# cache if there is one, however old; --fresh always reads again).
+cmd_insights() {
+  local days=14 cached=0 fresh=0 cache d h raw script pids="" alias_map
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --days) days="${2:-}"; shift;;
+      --cached) cached=1;;
+      --fresh) fresh=1;;
+      *) echo "usage: swap-guard insights [--days N] [--cached|--fresh]" >&2; return 2;;
+    esac
+    shift
+  done
+  case "$days" in ''|*[!0-9]*) echo "insights: --days must be a whole number" >&2; return 2;; esac
+  [ "$days" -ge 1 ] && [ "$days" -le 60 ] || days=14
+  cache="$STATE_ROOT/cache/insights.$days.json"
+  if [ -f "$cache" ] && jq -e --argjson d "$days" '.days == $d' "$cache" >/dev/null 2>&1; then
+    if [ "$cached" -eq 1 ]; then cat "$cache"; return 0; fi
+    if [ "$fresh" -eq 0 ] && [ -z "$(find "$cache" -mmin +10 2>/dev/null)" ] \
+       && jq -e '[.macs[]? | select(.answered == false)] | length == 0' "$cache" >/dev/null 2>&1; then
+      cat "$cache"; return 0
+    fi
+  fi
+  [ "$cached" -eq 1 ] && { echo '{"error":"no-cache"}'; return 1; }
+  mkdir -p "$STATE_ROOT/cache" || return 1
+  d="$(mktemp -d)" || return 1
+  script="$(_insights_script "$days")"
+  # This Mac, and every fleet Mac in parallel (each answers or is left out).
+  printf '%s\n' "$(_mac_name)" > "$d/0.name"
+  ( printf '%s\n' "$script" | bash -s > "$d/0.raw" 2>/dev/null ) &
+  pids="$!"
+  local n=1
+  for h in $(_fleet_hosts); do
+    printf '%s\n' "$h" > "$d/$n.name"
+    ( printf '%s\n' "$script" | SWAP_FLEET_TIMEOUT=8 _fleet_ssh "$h" bash -s > "$d/$n.raw" 2>/dev/null ) &
+    pids="$pids $!"
+    n=$((n + 1))
+  done
+  local waited=0 limit="${SWAP_INSIGHTS_DEADLINE:-300}" p alive
+  while :; do
+    alive=0; for p in $pids; do kill -0 "$p" 2>/dev/null && alive=1; done
+    [ "$alive" -eq 0 ] && break
+    if [ "$waited" -ge "$limit" ]; then for p in $pids; do _fleet_kill_tree "$p"; done; break; fi
+    sleep 1; waited=$((waited + 1))
+  done
+  wait 2>/dev/null
+  alias_map="$(jq -c '[.accounts // {} | to_entries[] | select(.value.email != null) | {key: (.value.email | ascii_downcase), value: (.value.alias // (.value.email | split("@")[0]))}] | from_entries' "$STATE_ROOT/sequence.json" 2>/dev/null)"
+  [ -n "$alias_map" ] || alias_map="{}"
+  raw=""
+  local f base name keep="$STATE_ROOT/cache/insights-macs"
+  mkdir -p "$keep"
+  for f in "$d"/*.raw; do
+    base="${f%.raw}"; name="$(cat "$base.name" 2>/dev/null | tr -cd 'A-Za-z0-9._-')"
+    [ -n "$name" ] || continue
+    if [ "$(tail -n 1 "$f" 2>/dev/null)" = END ]; then
+      # Keep each Mac's last good answer, so a Mac that is slow or away next time
+      # still counts (marked with when it was read) instead of dropping out.
+      cp "$f" "$keep/$name.$days.raw" 2>/dev/null
+    elif [ -s "$keep/$name.$days.raw" ]; then
+      cp "$keep/$name.$days.raw" "$f"; raw="${raw}${name}	X
+"
+    else
+      raw="${raw}${name}	X
+"; continue
+    fi
+    raw="$raw$(awk -F '\t' -v m="$name" '$1 != "M" && $1 != "END" { print m "\t" $0 }' "$f")
+"
+  done
+  rm -rf "${d:?}"
+  printf '%s' "$raw" | jq -R -s -c --argjson days "$days" --argjson now "$(date +%s)" --argjson am "$alias_map" \
+    --argjson tz "$(date +%z | awk '{ s = substr($0, 1, 1) == "-" ? -1 : 1; print s * (substr($0, 2, 2) * 3600 + substr($0, 4, 2) * 60) }')" "$JQ_EPOCH"'
+    def al: if . == "?" or . == null or . == "" then "unknown" else ($am[ascii_downcase] // split("@")[0]) end;
+    def hsum: map(.usd) | add // 0;
+    split("\n") | map(select(. != "") | split("\t")) as $l
+    | [$l[] | select(.[1] == "R") | {mac: .[0], h: (.[2] | tonumber), acct: (.[3] | al), ses: (if .[4] == "" then "no-id" else .[4] end), fam: .[5], usd: (.[6] | tonumber), n: (.[7] | tonumber)}] as $r
+    # One session has several logs (its subagents too); keep the titled, non-home entry.
+    | ([$l[] | select(.[1] == "S") | {sid: .[2], folder: (.[3] // ""), title: (.[4] // "")}] | group_by(.sid)
+        | map({key: .[0].sid, value: {title: ([.[] | .title | select(. != "")] | first // ""),
+               folder: ([.[] | .folder | select(. != "" and . != "~")] | first // ([.[] | .folder] | first // ""))}})
+        | from_entries) as $si0
+    | ([$l[] | select(.[1] == "L") | {key: .[2], value: (.[3] // "")}] | map(select(.value != "")) | from_entries) as $live
+    | ($si0 | with_entries(if $live[.key] then .value.title = $live[.key] else . end)) as $si
+    # A Mac names itself in its rows by its own host name; use the fleet name it was read as.
+    | [$l[] | select(.[1] == "H") | {fleet: .[0], row: (.[2:] | join("\t") | fromjson?)} | select(.row | type == "object")
+        | .row + {t: (.row.ts | ep), mac: .fleet}] as $hist
+    | ($r | hsum) as $tot
+    | {days: $days, generatedAt: $now, totalUsd: $tot,
+       macs: ([$l[] | .[0]] | unique | map(. as $m | {name: $m, answered: ([$l[] | select(.[0] == $m and .[1] == "X")] | length == 0),
+              readAt: ([$l[] | select(.[0] == $m and .[1] == "T") | .[2] | tonumber] | first // null),
+              usd: ([$r[] | select(.mac == $m)] | hsum),
+              activeHours: ([$r[] | select(.mac == $m) | .h] | unique | length),
+              byAccount: ([$r[] | select(.mac == $m)] | group_by(.acct) | map({acct: .[0].acct, usd: hsum, hours: (map(.h) | unique | length)}) | sort_by(-.usd))})),
+       accounts: (([$r[] | .acct] + [$hist[] | select(.acct != null) | .acct]) | unique | map(. as $a | {
+              alias: $a,
+              usd: ([$r[] | select(.acct == $a)] | hsum),
+              activeHours: ([$r[] | select(.acct == $a) | .h] | unique | length),
+              byMac: ([$r[] | select(.acct == $a)] | group_by(.mac) | map({mac: .[0].mac, usd: hsum, hours: (map(.h) | unique | length)}) | sort_by(-.usd)),
+              byModel: ([$r[] | select(.acct == $a)] | group_by(.fam) | map({model: .[0].fam, usd: hsum}) | sort_by(-.usd)),
+              series: ([$hist[] | select(.acct == $a and .w != null and .t != null)] | group_by(.t / 3600 | floor)
+                       | map(sort_by(.t) | last as $z
+                         # The latest reading in each hour (a reset inside the hour then shows its low).
+                         | {t: (.[0].t / 3600 | floor * 3600), w: $z.w, fable: ($z.fable | numbers? // null),
+                            r: ($z.resetsAt | ep)})),
+              activeOn: ([$hist[] | select(.acct == $a and .active == true and .t != null)] | group_by(.mac) | map({mac: .[0].mac, hours: (map(.t / 3600 | floor) | unique | length)}))
+            }) | sort_by(-.usd)),
+       daily: ($r | group_by(((.h + $tz) / 86400) | floor) | map({day: ((((.[0].h + $tz) / 86400) | floor) * 86400 | todate | .[0:10]),
+              usd: hsum, byAccount: (group_by(.acct) | map({key: .[0].acct, value: hsum}) | from_entries),
+              byMac: (group_by(.mac) | map({key: .[0].mac, value: hsum}) | from_entries)})),
+       hours: ($r | group_by(.mac) | map({mac: .[0].mac, cells: (group_by((((.h + $tz) % 604800) / 3600) | floor) | map({k: ((((.[0].h + $tz) % 604800) / 3600) | floor), usd: hsum}))})),
+       sessions: ($r | group_by(.mac + "|" + .ses) | map({mac: .[0].mac, session: .[0].ses,
+              folder: ($si[.[0].ses].folder // ""), title: ($si[.[0].ses].title // ""),
+              usd: hsum, fableUsd: (map(select(.fam == "fable")) | hsum),
+              accounts: (group_by(.acct) | map({acct: .[0].acct, usd: hsum}) | sort_by(-.usd)),
+              first: (map(.h) | min), last: (map(.h) | max), hours: (map(.h) | unique | length), messages: (map(.n) | add)})
+              | sort_by(-.usd) | .[:25]),
+       folders: ($r | map(. + {folder: ($si[.ses].folder // "?")}) | group_by(.mac + "|" + .folder)
+              | map({mac: .[0].mac, folder: .[0].folder, usd: hsum, sessions: (map(.ses) | unique | length)}) | sort_by(-.usd) | .[:15]),
+       swaps: ([$hist[] | select(.ev == "swap")] | sort_by(-.t) | map({t, mac, from, to, by}))}' > "$cache.tmp.$$" 2>/dev/null
+  if jq -e '.macs' "$cache.tmp.$$" >/dev/null 2>&1; then mv "$cache.tmp.$$" "$cache"; cat "$cache"
+  else rm -f "${cache:?}.tmp.$$"; echo '{"error":"insights-failed"}'; return 1; fi
+}
+
+# dash [--from FILE]: everything at a glance in the terminal, in % used (like the
+# statusline and the menu bar app): each account's week and Fable with a bar, when it
+# runs out or resets, the Macs on it; each Mac's account, sessions and logins that
+# need a sign-in; Codex. Reads `fleet status` (or FILE, a saved fleet-status JSON).
+cmd_dash() {
+  local from="" json
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --from) from="${2:-}"; shift 2;;
+      *) echo "usage: swap-guard dash [--from FILE]" >&2; return 2;;
+    esac
+  done
+  if [ -n "$from" ]; then json="$(cat "$from" 2>/dev/null)"; else json="$(_fleet_status 2>/dev/null)"; fi
+  if ! printf '%s' "$json" | jq -e '.macs | type == "array"' >/dev/null 2>&1; then
+    echo "dash: no fleet status (try: swap-guard fleet status)" >&2; return 1
+  fi
+  printf '%s' "$json" | jq -r --argjson now "$(date +%s)" "$JQ_EPOCH"'
+    def num: if type == "number" then . elif type == "string" then (tonumber? // ep) else null end;
+    def when($t): if $t == null then "?"
+      else ($t | floor) as $x
+        | if ($x | strflocaltime("%Y-%m-%d")) == ($now | strflocaltime("%Y-%m-%d")) then "today " + ($x | strflocaltime("%H:%M"))
+          elif ($x | strflocaltime("%Y-%m-%d")) == (($now + 86400) | strflocaltime("%Y-%m-%d")) then "tomorrow " + ($x | strflocaltime("%H:%M"))
+          elif $x - $now < 6 * 86400 then ($x | strflocaltime("%a %H:%M"))
+          else ($x | strflocaltime("%-d %b")) end end;
+    def bar($p): ((($p // 0) / 5) | floor | if . > 20 then 20 elif . < 0 then 0 else . end) as $n
+      | ([range(0; $n)] | map("█") | join("")) + ([range($n; 20)] | map("░") | join(""));
+    def pct($p): if $p == null then "  ?%" else (($p | round | tostring) + "%") | (" " * (4 - length)) + . end;
+    def pad($w): tostring | . + (" " * ([$w - length, 0] | max));
+    . as $o
+    | ([$o.macs[] | select(.online == true)] ) as $on
+    | "overclaude · \($now | strflocaltime("%a %-d %b %H:%M")) · week used",
+      "",
+      "ACCOUNTS",
+      ( ($o.usage // [])[] | select(.kind != "codex")
+        | (.sevenDay // {}) as $w
+        | ($w.pct) as $p
+        | ($w.resetsAt | num) as $reset
+        | ($w.projectedExhaustionAt | num) as $out
+        | .email as $em
+        | [$on[] | . as $m | ($m.accounts // [])[] | select((.email // "" | ascii_downcase) == ($em // "" | ascii_downcase))
+            | select(.status == "relogin_required" or ((.loginExpiresAt | num) as $le | $le != null and $le <= $now)) | $m.name] as $dead
+        | (if $p != null and $p >= 99 then "used up, back " + when($reset)
+           elif $w.willLastToReset == false and $out != null and ((.activeOn // []) | length > 0) then "OUT " + when($out) + ", resets " + when($reset)
+           else "resets " + when($reset) end) as $note
+        | "  \(.alias | pad(13)) \(bar($p)) \(pct($p))"
+          + (if .fable.pct != null then "  Fable \(pct(.fable.pct))" else "            " end)
+          + "  \($note)"
+          + (if (.activeOn // []) | length > 0 then "  ← " + (.activeOn | join(", ")) else "" end)
+          + (if ($dead | length) > 0 then "  ⚠ sign in again on " + ($dead | join(", ")) else "" end)),
+      ( ($o.usage // [])[] | select(.kind == "codex")
+        | ((.windows // []) | max_by(.pct // 0)) as $c
+        | "  \((if .alias == "codex" then "Codex" else .alias end) | pad(13)) \(bar($c.pct)) \(pct($c.pct))            resets \(when($c.resetsAt | num)) (\($c.label // "window"))"),
+      "",
+      "MACS",
+      ( $o.macs[]
+        | if .online != true then "  \(.name | pad(10)) not answering"
+          else "  \((.macName // .name) | pad(10)) on \((.activeAlias // "?") | pad(12)) \(.busy // 0)/\(.sessions // 0) busy"
+            + (if .kit then " · \(.kit)" else "" end)
+            + (if (.dataAgeSec // 0) > 300 then " · data \((.dataAgeSec / 60) | floor) min old" else "" end)
+            + (if (.sessionList // []) | length > 0
+               then "\n" + ([.sessionList[] | "      " + (if .status == "busy" then "● " else "○ " end)
+                    + ((.name // ((.cwd // "?") | split("/") | last)) | if length > 30 then .[:29] + "…" else . end | pad(31)) + (if .ctxPct != null then " ctx \(.ctxPct | round)%" else "" end)] | join("\n"))
+               else "" end)
+          end)'
+}
+
 cmd_usage_history() {
   local days=7 mac="" text=0
   while [ $# -gt 0 ]; do
@@ -1888,7 +2241,8 @@ printf 'host\t%s\n' "$(scutil --get LocalHostName 2>/dev/null || hostname -s)"
 printf 'kit\t%s\n' "$(cat "$HOME/.claude-swap-backup/kit-version" 2>/dev/null)"
 printf 'claude\t%s\n' "$(claude --version 2>/dev/null | awk '{print $1}')"
 printf 'swapguard\t%s\n' "$(command -v swap-guard >/dev/null 2>&1 && echo yes || echo no)"
-printf 'sessions\t%s\n' "$(swap-guard sessions 2>/dev/null | tr -d '\n')"
+SES="$(swap-guard sessions 2>/dev/null | tr -d '\n')"
+printf 'sessions\t%s\n' "$SES"
 printf 'accounts\t%s\n' "$(cswap list --json 2>/dev/null | tr -d '\n')"
 printf 'keepalive\t%s\n' "$(swap-guard keepalive status 2>/dev/null | tr -d '\n')"
 printf 'load\t%s\n' "$(sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}')"
@@ -1908,6 +2262,31 @@ tail -n 30 "$B/auto.log" 2>/dev/null | while IFS= read -r l; do printf 'autolog\
 find "$B/ctx" -maxdepth 1 -name '*.json' -mtime -2 2>/dev/null | while IFS= read -r f; do
   n="${f##*/}"; printf 'ctx\t%s\t%s\n' "${n%.json}" "$(tr -d '\n\t' < "$f" 2>/dev/null)"
 done
+# Each live session's name: the one given with /rename (last wins), else Claude
+# Code's own title, else the start of the first message typed (needs jq). Cached per
+# session and looked up again at most every 10 minutes (transcripts can be large).
+NC="$B/cache/session-names"; mkdir -p "$NC" 2>/dev/null
+for sid in $(printf '%s' "$SES" | grep -o '"sessionId":"[A-Za-z0-9-]*"[^}]*"name":null' | grep -o '^"sessionId":"[A-Za-z0-9-]*"' | sed 's/^"sessionId":"//; s/"$//' | sort -u); do
+  c="$NC/$sid"
+  if [ ! -s "$c" ] || [ -n "$(find "$c" -mmin +10 2>/dev/null)" ]; then
+    f=$(ls -t "$HOME"/.claude/projects/*/"$sid".jsonl 2>/dev/null | head -n 1)
+    [ -n "$f" ] || continue
+    t=$(grep -oE '"customTitle":"([^"\\]|\\.)*"' "$f" 2>/dev/null | tail -n 1 | sed 's/^"customTitle"://')
+    [ -n "$t" ] || t=$(grep -m1 -oE '"aiTitle":"([^"\\]|\\.)*"' "$f" 2>/dev/null | head -n 1 | sed 's/^"aiTitle"://')
+    if command -v jq >/dev/null 2>&1; then t=$(printf '%s' "$t" | jq -r . 2>/dev/null)
+    else t=$(printf '%s' "$t" | sed 's/^"//; s/"$//; s/\\"/"/g; s/\\\\/\\/g'); fi
+    if [ -z "$t" ] && command -v jq >/dev/null 2>&1; then
+      t=$(grep -m300 '"type":"user"' "$f" 2>/dev/null | jq -R -r '(fromjson? // empty)
+        | select(.isMeta != true and .isSidechain != true) | .message.content
+        | if type == "string" then . else ([.[]? | select(.type == "text") | .text] | first // "") end
+        | select(. != "" and (startswith("<") | not) and (startswith("[Request interrupted") | not)
+          and (startswith("This session is being continued") | not) and (startswith("Another Claude session") | not) and (startswith("Caveat:") | not))
+        | gsub("\\s+"; " ") | if length > 60 then .[:57] + "…" else . end' 2>/dev/null | head -n 1)
+    fi
+    printf '%s\n' "$t" | tr -d '\t\r' > "$c"
+  fi
+  printf 'sname\t%s\t%s\n' "$sid" "$(head -n 1 "$c")"
+done
 printf 'done\t1\n'
 EOF
 }
@@ -1924,7 +2303,7 @@ EOF
 _fleet_snapshot_json() {
   local name="$1" raw="$2" rsrc="${3:-ssh}" k v
   local host="" kit="" cl="" sgp="" ses="[]" acc="{}" ka="{}" load="" mem="" cpus=""
-  local pnow="" phome="" self="{}" logins="{}" instoff="" aargs="" alog="" ctx=""
+  local pnow="" phome="" self="{}" logins="{}" instoff="" aargs="" alog="" ctx="" snames=""
   while IFS="$(printf '\t')" read -r k v; do
     case "$k" in
       host) host="$v";; kit) kit="$v";; claude) cl="$v";; swapguard) sgp="$v";;
@@ -1939,6 +2318,8 @@ _fleet_snapshot_json() {
 ";;
       ctx) ctx="$ctx$v
 ";;
+      sname) snames="$snames$v
+";;
     esac
   done <<EOF
 $raw
@@ -1946,7 +2327,7 @@ EOF
   jq -cn --arg name "$name" --arg host "$host" --arg kit "$kit" --arg cl "$cl" --arg sg "$sgp" \
     --argjson ses "$ses" --argjson acc "$acc" --argjson ka "$ka" --arg load "$load" --arg mem "$mem" --arg cpus "$cpus" \
     --arg rsrc "$rsrc" --arg pnow "$pnow" --arg home "$phome" --argjson self "$self" --argjson logins "$logins" \
-    --arg instoff "$instoff" --arg aargs "$aargs" --arg alog "$alog" --arg ctxraw "$ctx" --argjson hubnow "$(date +%s)" \
+    --arg instoff "$instoff" --arg aargs "$aargs" --arg alog "$alog" --arg ctxraw "$ctx" --arg snraw "$snames" --argjson hubnow "$(date +%s)" \
     --argjson maxage "$SELF_REPORT_MAX_AGE" \
     "$JQ_EPOCH"'
     def lc: ascii_downcase;
@@ -1963,6 +2344,8 @@ EOF
     | def age($t): ($t | ep) as $f | if $f == null then null else ([$ref - $f, 0] | max) end;
     ((($self.reportedAt | numbers) // 0) | $ref - . <= $maxage) as $selfok
     | (if $selfok then ($self.list.accounts // []) else [] end) as $sa | ($logins.accounts // []) as $la
+    | ($snraw | split("\n") | map(select(length > 0) | index("\t") as $i | select($i != null)
+        | {key: .[0:$i], value: .[($i + 1):]}) | from_entries) as $snames
     | ($ctxraw | split("\n") | map(select(length > 0) | index("\t") as $i | select($i != null)
         | {key: .[0:$i], value: (.[($i + 1):] | fromjson? // null)}) | from_entries) as $ctx
     | [($acc.accounts // [])[] | . as $live | ($live.email // "" | lc) as $e
@@ -2004,6 +2387,7 @@ EOF
       sessionList:[$ses[] | (.sessionId // "") as $sid
         | {sessionId: (.sessionId // null),
            cwd: ((.cwd // null) | if type == "string" and $home != "" and startswith($home) then "~" + .[($home | length):] else . end),
+           name: ((if (.name // "") != "" then .name else ($snames[$sid] // "") end) | if . == "" then null else . end),
            status: (.status // "unknown"), ctxPct: ($ctx[$sid].pct // null), ctxAt: ($ctx[$sid].ts // null)}]}'
 }
 
@@ -2011,7 +2395,8 @@ EOF
 # ACCOUNT (limits are per account, so any Mac's reading will do; the freshest wins),
 # with room (100 - week %) and the Macs it is active on. Each Mac gets `bestTarget`:
 # among the accounts logged in THERE with status ok and over 6 h left on THAT Mac's
-# login (LOGINS_MIN), the one with the most room that lasts to its reset. `best` in
+# login (LOGINS_MIN), the one with the most room that lasts to its reset (no
+# projection yet counts as lasting; a capped one never does). `best` in
 # `usage` marks this Mac's bestTarget. Codex limits (this Mac's codex-usage cache)
 # follow as kind "codex".
 _fleet_usage() {
@@ -2020,19 +2405,36 @@ _fleet_usage() {
   jq -c --argjson codex "$codex" --argjson now "$(date +%s)" --argjson min "$LOGINS_MIN" "$JQ_EPOCH"'
     def lc: ascii_downcase;
     . as $o
-    | [($o.macs // [])[] | select(.online == true) | .name as $m | (.accounts // [])[] | select(.email != null) | . + {mac: $m}]
+    | [($o.macs // [])[] | select(.online == true) | .name as $m | (.self == true) as $h
+        | (.accounts // [])[] | select(.email != null) | . + {mac: $m, here: $h}]
     | group_by(.email | lc)
     | map(. as $rows
-        | ([$rows[] | select(.sevenDay.pct != null)] | sort_by(.usageAgeSeconds // 1e12) | first) as $b
+        # This Mac reads every account with its own saved logins, so its reading wins
+        # unless it is over 30 min staler than the freshest; a Mac whose live login is
+        # not the account it names (a switch over SSH that never reached the keychain)
+        # cannot then pass its numbers off as that account'"'"'s.
+        | ([$rows[] | select(.sevenDay.pct != null)] | sort_by(.usageAgeSeconds // 1e12)) as $rd
+        | (first($rd[] | select(.here)) // null) as $hb
+        | (if $hb != null and (($hb.usageAgeSeconds // 1e12) - (($rd[0].usageAgeSeconds) // 0)) <= 1800 then $hb else ($rd | first) end) as $b
+        | ($b.sevenDay.resetsAt | ep) as $br
         | {alias: (([$rows[] | .alias // empty] | first) // ($rows[0].email | split("@")[0])), email: $rows[0].email,
            sevenDay: ($b.sevenDay // null), fable: ($b.fable // null),
            usageFetchedAt: ($b.usageFetchedAt // null), usageAgeSeconds: ($b.usageAgeSeconds // null), usageFrom: ($b.mac // null),
            room: (if $b.sevenDay.pct != null then ((100 - $b.sevenDay.pct) * 10 | round / 10) else null end),
-           activeOn: [$rows[] | select(.active) | .mac]}) as $u
+           activeOn: [$rows[] | select(.active) | .mac],
+           zResetAt: $br,
+           zReadings: [$rows[] | select(.sevenDay.resetsAt != null) | {mac, r: (.sevenDay.resetsAt | ep)}]}) as $u0
+    # A Mac whose reading of this account carries ANOTHER account'"'"'s reset time (to
+    # the minute) and not this one'"'"'s: its login there is really that other account.
+    # (An old reading from before a weekly reset differs by days, matching nobody.)
+    | ($u0 | map(. as $a | . + {suspectOn: ([$a.zReadings[] | .r as $r | .mac as $m
+        | select($r != null and ($a.zResetAt == null or (($r - $a.zResetAt) | fabs) > 120))
+        | select(any($u0[]; .email != $a.email and .zResetAt != null and ((.zResetAt - $r) | fabs) <= 120)) | $m] | unique)}
+        | del(.zResetAt, .zReadings))) as $u
     | def target($mac): [($mac.accounts // [])[] | select(.status == "ok" and .email != null)
           | (.loginExpiresAt | ep) as $le | select($le == null or $le - $now > $min)
           | (.email | lc) as $e
-          | first($u[] | select((.email | lc) == $e and .sevenDay.willLastToReset == true and .room != null))]
+          | first($u[] | select((.email | lc) == $e and .sevenDay.willLastToReset != false and .room != null and .room > 1))]
         | max_by(.room) | .email // null;
     [($o.macs // [])[] | if .online == true
         then . + {bestTarget: (target(.) as $t | if $t == null then null else (first($u[] | select(.email == $t)) | .alias) end)}
@@ -2062,12 +2464,144 @@ _fleet_kill_tree() { # _fleet_kill_tree <pid> — the process and everything und
 _fleet_valid_host() { case "$1" in ''|-*|*[!A-Za-z0-9._@-]*) return 1;; esac; return 0; }
 _fleet_valid_email() { case "$1" in ''|-*|*[!A-Za-z0-9@._+-]*) return 1;; esac; return 0; }
 
+# --- switching from an SSH session -------------------------------------------------
+# Over SSH the login keychain is locked ("User interaction is not allowed"), so a
+# cswap switch there can only write the plaintext credentials file, while Claude Code
+# reads the old keychain item first: the Mac reports the new account but keeps
+# running on the old one. So a switch asked for over SSH (fleet take / follow) is
+# handed to the take agent, a LaunchAgent in that Mac's own login session (where the
+# keychain is open) that launchd starts as soon as a request lands in its queue.
+TAKE_LABEL="com.overclaude.take"
+TAKE_QUEUE="$STATE_ROOT/take-queue"
+TAKE_RESULTS="$STATE_ROOT/take-results"
+
+# True when this process can't use the login keychain (an SSH session). Tests set
+# SWAP_TEST_KEYCHAIN_LOCKED=1|0.
+_keychain_locked() {
+  if [ -n "${SWAP_TEST_KEYCHAIN_LOCKED:-}" ]; then [ "$SWAP_TEST_KEYCHAIN_LOCKED" = 1 ]; return; fi
+  [ "$(uname -s 2>/dev/null)" = Darwin ] || return 1
+  command -v security >/dev/null 2>&1 || return 1
+  security show-keychain-info >/dev/null 2>&1
+  [ $? -eq 36 ]
+}
+
+# _take_via_agent take|follow <args...>: queue the switch for the take agent and wait
+# for its answer (SWAP_TAKE_WAIT seconds, default 75).
+_take_via_agent() {
+  local kind="$1" id f res w=0 wait="${SWAP_TAKE_WAIT:-75}" rc
+  shift
+  # The agent must be loaded, not just have its plist on disk; otherwise say so now
+  # instead of waiting for an answer that can't come.
+  if [ ! -f "$HOME/Library/LaunchAgents/$TAKE_LABEL.plist" ] ||
+     { [ -z "${SWAP_GUARD_NO_LAUNCHCTL:-}" ] && ! launchctl print "gui/$(id -u)/$TAKE_LABEL" >/dev/null 2>&1; }; then
+    echo '{"switched":false,"reason":"keychain-locked","detail":"the keychain is locked in an SSH session and the take agent is not running here (overclaude install)"}'
+    return 1
+  fi
+  mkdir -p "$TAKE_QUEUE" "$TAKE_RESULTS" || return 1
+  id="$(date +%s)-$$"
+  f="$TAKE_QUEUE/$id.json"
+  # One argument per line (take and follow refuse anything with odd characters anyway).
+  # Built in the results folder and moved in whole: the queue folder is what launchd
+  # watches, so nothing but finished requests may ever appear there.
+  printf '%s\n' "$kind" "$@" | jq -R . | jq -sc . > "$TAKE_RESULTS/.$id.req" && mv "$TAKE_RESULTS/.$id.req" "$f" ||
+    { rm -f "$TAKE_RESULTS/.$id.req"; echo '{"switched":false,"reason":"queue-failed"}'; return 1; }
+  res="$TAKE_RESULTS/$id.json"
+  while [ ! -f "$res" ] && [ "$w" -lt "$wait" ]; do sleep 1; w=$((w + 1)); done
+  if [ ! -f "$res" ]; then
+    # Not picked up: withdraw it, so it can't switch the Mac later by surprise.
+    if rm "$f" 2>/dev/null; then
+      echo '{"switched":false,"reason":"agent-no-answer","detail":"the take agent did not run; nothing was switched"}'
+    else
+      echo '{"switched":false,"reason":"agent-slow","detail":"the take agent started but did not answer in time; the switch may still finish"}'
+    fi
+    return 1
+  fi
+  cat "$res"; echo
+  rc="$(jq -r 'if .switched == true then 0 else 1 end' "$res" 2>/dev/null || echo 1)"
+  rm -f "$res"
+  return "$rc"
+}
+
+# fleet take-queue (run by the take agent): every queued switch, in order. Each runs
+# in its own subshell (take/follow set an EXIT trap for their lock).
+_take_queue_run() {
+  local f base work out rc kind
+  mkdir -p "$TAKE_QUEUE" "$TAKE_RESULTS" || return 1
+  find "$TAKE_RESULTS" -type f -mmin +10 -delete 2>/dev/null
+  # Anything in the queue that is not a request (.DS_Store, a stray temp file) would
+  # make launchd start this agent again and again: clear it out.
+  find "$TAKE_QUEUE" -mindepth 1 -maxdepth 1 ! -name '*.json' -exec rm -rf {} + 2>/dev/null
+  for f in "$TAKE_QUEUE"/*.json; do
+    [ -f "$f" ] || continue
+    base="$(basename "$f")"
+    work="$TAKE_RESULTS/.$base.work"
+    mv "$f" "$work" 2>/dev/null || continue
+    kind="$(jq -r '.[0] // empty' "$work" 2>/dev/null)"
+    local -a args=()
+    while IFS= read -r a; do args+=("$a"); done < <(jq -r '.[1:][]' "$work" 2>/dev/null)
+    case "$kind" in
+      take)   out="$(SWAP_TAKE_QUEUED=1 _fleet_take ${args[@]+"${args[@]}"})"; rc=$?;;
+      follow) out="$(SWAP_TAKE_QUEUED=1 _fleet_follow ${args[@]+"${args[@]}"})"; rc=$?;;
+      *)      out='{"switched":false,"reason":"bad-request"}'; rc=1;;
+    esac
+    printf '%s' "$out" | jq -e . >/dev/null 2>&1 || out="$(jq -cn --arg d "$(printf '%s' "$out" | tail -c 200)" '{switched:false, reason:"no-answer", detail:$d}')"
+    printf '%s\n' "$out" > "$TAKE_RESULTS/$base.tmp" && mv "$TAKE_RESULTS/$base.tmp" "$TAKE_RESULTS/$base"
+    rm -f "$work"
+    : "$rc"
+  done
+  return 0
+}
+
+# fleet agent on|off|status: the take agent (on by default; install.sh turns it on).
+_take_agent() {
+  local sub="${1:-status}" plist uid self path_env
+  plist="$HOME/Library/LaunchAgents/$TAKE_LABEL.plist"; uid="$(id -u)"
+  case "$sub" in
+    on)
+      self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+      path_env="$(_launchd_path_env)"
+      mkdir -p "$(dirname "$plist")" "$TAKE_QUEUE" "$TAKE_RESULTS" || return 1
+      xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }
+      printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+        '<plist version="1.0"><dict>' \
+        "  <key>Label</key><string>$TAKE_LABEL</string>" \
+        "  <key>ProgramArguments</key><array><string>$(xml "$self")</string><string>fleet</string><string>take-queue</string></array>" \
+        "  <key>QueueDirectories</key><array><string>$(xml "$TAKE_QUEUE")</string></array>" \
+        "  <key>EnvironmentVariables</key><dict><key>PATH</key><string>$(xml "$path_env")</string><key>HOME</key><string>$(xml "$HOME")</string></dict>" \
+        '  <key>StandardOutPath</key><string>/dev/null</string>' \
+        "  <key>StandardErrorPath</key><string>$(xml "$STATE_ROOT/take-launchd.err")</string>" \
+        '</dict></plist>' > "$plist.tmp.$$" || return 1
+      plutil -lint "$plist.tmp.$$" >/dev/null 2>&1 || { echo "fleet agent on: plist failed plutil -lint" >&2; rm -f "$plist.tmp.$$"; return 1; }
+      mv "$plist.tmp.$$" "$plist" || return 1
+      if [ -z "${SWAP_GUARD_NO_LAUNCHCTL:-}" ]; then
+        launchctl bootout "gui/$uid/$TAKE_LABEL" >/dev/null 2>&1 || true
+        # Not loaded: take the plist away again, so nothing mistakes it for a working agent.
+        launchctl bootstrap "gui/$uid" "$plist" 2>/dev/null || { rm -f "$plist"; echo "fleet agent on: launchctl bootstrap failed" >&2; return 1; }
+      fi
+      rm -f "$STATE_ROOT/take.off"
+      jq -cn --arg p "$plist" '{takeAgent:true, plist:$p}';;
+    off)
+      [ -z "${SWAP_GUARD_NO_LAUNCHCTL:-}" ] && launchctl bootout "gui/$uid/$TAKE_LABEL" >/dev/null 2>&1
+      rm -f "$plist"
+      # Remembered: install and overclaude update leave it off.
+      : > "$STATE_ROOT/take.off"
+      jq -cn '{takeAgent:false}';;
+    status)
+      jq -cn --argjson p "$([ -f "$plist" ] && echo true || echo false)" \
+        --argjson l "$([ -z "${SWAP_GUARD_NO_LAUNCHCTL:-}" ] && launchctl print "gui/$uid/$TAKE_LABEL" >/dev/null 2>&1 && echo true || echo false)" \
+        '{takeAgent:$p, loaded:$l}';;
+    *) echo "usage: swap-guard fleet agent on|off|status" >&2; return 2;;
+  esac
+}
+
 # fleet follow --from <email> --to <email> (runs ON a worker, called by the hub's
 # fleet swap): under this Mac's instant-swap lock, switch only if it is still on
 # <from>, then record the swap so this Mac's own rate-limit hook reuses it instead
 # of switching again.
 _fleet_follow() {
   local from="" to="" model="" lock i=0 list act to_n from_n sw now
+  if [ -z "${SWAP_TAKE_QUEUED:-}" ] && _keychain_locked; then _take_via_agent follow "$@"; return $?; fi
   while [ $# -gt 0 ]; do
     case "$1" in --from) from="${2:-}"; shift;; --to) to="${2:-}"; shift;; --model) model="${2:-}"; shift;; esac
     shift
@@ -2114,6 +2648,91 @@ _fleet_follow() {
     > "$RL_CAPPED.tmp.$$" 2>/dev/null && mv "$RL_CAPPED.tmp.$$" "$RL_CAPPED"
   _auto_log "$(jq -cn --argjson ts "$now" --arg f "$from_n" --arg to "$to_n" '{ts:($ts|todate), source:"fleet", action:"switched", from:$f, to:$to}')"
   jq -cn --arg f "$from" --arg t "$to" '{switched:true, from:$f, to:$t}'
+}
+
+# fleet take --to <email|alias> [--expect <email>] [--by panel|undo] (runs ON the Mac
+# being moved): the menu bar app's Move, so it is the user's own choice. Unlike
+# follow it ignores instant-swap.off and never marks the old account capped (Undo
+# would fight that mark). It keeps the safety gates: a dead login, a login ending
+# within hours or an unknown account is refused. --expect refuses unless the Mac is
+# still on that account (Undo must not undo someone else's later swap).
+_fleet_take() {
+  local to="" expect="" by="panel" lock i=0 list act pf verdict n from_n sw now
+  if [ -z "${SWAP_TAKE_QUEUED:-}" ] && _keychain_locked; then _take_via_agent take "$@"; return $?; fi
+  while [ $# -gt 0 ]; do
+    case "$1" in --to) to="${2:-}"; shift;; --expect) expect="${2:-}"; shift;; --by) by="${2:-}"; shift;; esac
+    shift
+  done
+  _fleet_valid_email "$to" || { echo '{"switched":false,"reason":"bad-arguments"}'; return 1; }
+  [ -z "$expect" ] || _fleet_valid_email "$expect" || { echo '{"switched":false,"reason":"bad-arguments"}'; return 1; }
+  case "$by" in panel|undo) ;; *) by=panel;; esac
+  command -v cswap >/dev/null 2>&1 || { echo '{"switched":false,"reason":"cswap-not-found"}'; return 1; }
+  mkdir -p "$STATE_ROOT" || return 1
+  lock="$STATE_ROOT/ratelimit.lock"
+  until mkdir "$lock" 2>/dev/null; do
+    if [ -n "$(find "$lock" -maxdepth 0 -mmin +2 2>/dev/null)" ]; then rmdir "$lock" 2>/dev/null; continue; fi
+    i=$((i + 1)); [ "$i" -lt "${SWAP_FOLLOW_LOCK_WAIT:-45}" ] || { echo '{"switched":false,"reason":"lock-busy"}'; return 1; }
+    sleep 1
+  done
+  trap "rmdir $(printf '%q' "$lock") 2>/dev/null" EXIT
+  list="$(cswap list --json 2>/dev/null)"
+  act="$(printf '%s' "$list" | jq -r 'first(.accounts[]? | select(.active == true)) | .email // empty' 2>/dev/null)"
+  from_n="$(printf '%s' "$list" | jq -r '.activeAccountNumber // empty' 2>/dev/null)"
+  if [ -n "$expect" ] && [ "$(printf '%s' "$act" | tr 'A-Z' 'a-z')" != "$(printf '%s' "$expect" | tr 'A-Z' 'a-z')" ]; then
+    jq -cn --arg a "$act" '{switched:false, reason:"not-on-that-account", active:$a}'; return 0
+  fi
+  n="$(printf '%s' "$list" | jq -r --arg e "$to" 'first(.accounts[]? | select(((.email // "") | ascii_downcase) == ($e | ascii_downcase) or (.alias // "") == $e)) | .number // empty' 2>/dev/null)"
+  [ -n "$n" ] || { echo '{"switched":false,"reason":"target-not-logged-in-here"}'; return 1; }
+  [ "$n" != "$from_n" ] || { jq -cn --arg a "$act" '{switched:false, reason:"already-active", active:$a}'; return 0; }
+  # The same gates as /swap: busy sessions are fine (the click is the choice), a dead
+  # or ending login is not.
+  pf="$(cmd_preflight "$n" 2>/dev/null)"; verdict="$(printf '%s' "$pf" | jq -r '.verdict // empty' 2>/dev/null)"
+  case "$verdict" in
+    ok|busy) ;;
+    *) jq -cn --arg v "${verdict:-preflight-failed}" --arg d "$(printf '%s' "$pf" | jq -r '.detail // ""' 2>/dev/null)" \
+         '{switched:false, reason:$v, detail:$d}'; return 1;;
+  esac
+  sw="$(cswap switch "$n" --json 2>/dev/null)" &&
+    [ "$(printf '%s' "$sw" | jq -r '.switched // false' 2>/dev/null)" = true ] ||
+    { jq -cn --arg d "$(printf '%s' "$sw" | tail -c 200)" '{switched:false, reason:"switch-failed", detail:$d}'; return 1; }
+  now="$(date +%s)"
+  # Tell this Mac's rate-limit hook about the switch, so a late limit error from the
+  # old account reuses it instead of swapping again (no capped mark, unlike follow).
+  jq -cn --argjson ts "$now" --arg f "$from_n" --arg to "$n" --arg by "$by" '{ts:$ts, from:$f, to:$to, model:"", source:$by}' \
+    > "$RL_LAST.tmp.$$" && mv "$RL_LAST.tmp.$$" "$RL_LAST"
+  _auto_log "$(jq -cn --argjson ts "$now" --arg f "$from_n" --arg to "$n" --arg by "$by" '{ts:($ts|todate), source:$by, action:"switched", from:$f, to:$to}')"
+  jq -cn --arg f "$act" --arg t "$(printf '%s' "$list" | jq -r --arg n "$n" 'first(.accounts[]? | select((.number|tostring) == $n)) | .email // empty')" \
+    '{switched:true, from:$f, to:$t}'
+}
+
+# fleet move <mac> --to <email|alias> [--expect <email>] [--by panel|undo]: run take
+# on that Mac — here when <mac> is this Mac, else over the fleet's SSH key.
+_fleet_move() {
+  local mac="${1:-}"; [ $# -gt 0 ] && shift
+  local to="" expect="" by="panel" args
+  while [ $# -gt 0 ]; do
+    case "$1" in --to) to="${2:-}"; shift;; --expect) expect="${2:-}"; shift;; --by) by="${2:-}"; shift;; esac
+    shift
+  done
+  _fleet_valid_host "$mac" || { echo '{"switched":false,"reason":"bad-arguments"}'; return 1; }
+  _fleet_valid_email "$to" || { echo '{"switched":false,"reason":"bad-arguments"}'; return 1; }
+  [ -z "$expect" ] || _fleet_valid_email "$expect" || { echo '{"switched":false,"reason":"bad-arguments"}'; return 1; }
+  case "$by" in panel|undo) ;; *) by=panel;; esac
+  local -a argv=(--to "$to" --by "$by")
+  [ -n "$expect" ] && argv+=(--expect "$expect")
+  if [ "$mac" = "$(_mac_name)" ] || [ "$mac" = local ]; then
+    _fleet_take "${argv[@]}"; return $?
+  fi
+  # Every value was checked against a safe character set above, so the quotes hold.
+  args="--to '$to' --by $by${expect:+ --expect '$expect'}"
+  _fleet_hosts | grep -qxF "$mac" || { echo '{"switched":false,"reason":"not-in-fleet"}'; return 1; }
+  local out rc
+  out="$(_fleet_ssh "$mac" "PATH=\"\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH\" swap-guard fleet take $args" </dev/null 2>/dev/null)"; rc=$?
+  if [ -z "$out" ]; then
+    jq -cn --argjson rc "$rc" '{switched:false, reason:(if $rc == 255 then "offline" elif $rc == 2 then "kit-too-old" else "no-answer" end), rc:$rc}'
+    return 1
+  fi
+  printf '%s\n' "$out"; return "$rc"
 }
 
 _fleet_add() {
@@ -2317,6 +2936,10 @@ cmd_fleet() {
     status) _fleet_status "$@"; exit $?;;
     swap)   _fleet_swap "$@"; exit $?;;
     follow) _fleet_follow "$@"; exit $?;;
+    move)   _fleet_move "$@"; exit $?;;
+    take)   _fleet_take "$@"; exit $?;;
+    take-queue) _take_queue_run; exit $?;;
+    agent)  _take_agent "$@"; exit $?;;
     # Whether an instant swap here also moves the other Macs off the capped account
     # (default on; remembered). SWAP_NO_FLEET_SWAP=1 still turns it off per process.
     auto)
@@ -2327,7 +2950,7 @@ cmd_fleet() {
         *) echo "usage: swap-guard fleet auto on|off|status" >&2; exit 2;;
       esac
       jq -cn --argjson on "$([ -f "$FLEET_SWAP_OFF" ] && echo false || echo true)" '{fleetAuto:$on}'; exit 0;;
-    *) echo "usage: swap-guard fleet add <host> | rm <host> | list | status [--text] | swap [--from <email>] [--model M] [--dry-run] | auto on|off" >&2; exit 2;;
+    *) echo "usage: swap-guard fleet add <host> | rm <host> | list | status [--text] | swap [--from <email>] [--model M] [--dry-run] | move <mac> --to <account> [--expect <email>] [--by panel|undo] | auto on|off" >&2; exit 2;;
   esac
 }
 
@@ -4772,6 +5395,27 @@ cmd_route_guard() { exit 0; }
 # as {"<slot>": <usd-per-month>}.
 SPEND_DIR="$STATE_ROOT/cache/spend"
 SPEND_PRICES_AS_OF="2026-10-09"
+# USD per million tokens as "in out cw5 cw1h cr" for a model (awk function; shared by
+# spend and insights, and sent to other Macs inside the insights collector).
+SPEND_PRICE_AWK='
+    function price(m, sp, tot,   r) {
+      # returns "in out cw5 cw1h cr" USD per MTok
+      if (m ~ /(fable|mythos)-5-1/)        r = "10 50 12.5 20 0.25"
+      else if (m ~ /(fable|mythos)-5/)     r = "10 50 12.5 20 1.00"
+      else if (m ~ /opus-5-5/)             r = (sp == "fast") ? "8 40 10 16 0.40" : "4 20 5 8 0.20"
+      else if (m ~ /opus-5/)               r = (sp == "fast") ? "10 50 12.5 20 1.00" : "5 25 6.25 10 0.50"
+      else if (m ~ /opus-4-(5|6|7|8)/)     r = (sp == "fast") ? "10 50 12.5 20 1.00" : "5 25 6.25 10 0.50"
+      else if (m ~ /opus-4/)               r = "15 75 18.75 30 1.50"
+      else if (m ~ /sonnet-5-5/)           r = "2 10 2.5 4 0.10"
+      else if (m ~ /sonnet-5/)             r = "2 10 2.5 4 0.20"
+      else if (m ~ /sonnet-4/)             r = "3 15 3.75 6 0.30"
+      else if (m ~ /haiku-5-5/)            r = (tot > 100000) ? "0.50 2.50 0.625 1.00 0.05" : "0.10 0.50 0.125 0.20 0.01"
+      else if (m ~ /haiku-4-5/)            r = "1 5 1.25 2 0.10"
+      else if (m ~ /haiku-3-5|3-5-haiku/)  r = "0.80 4 1 1.6 0.08"
+      else r = ""
+      return r
+    }
+'
 
 _spend_extract() { # _spend_extract <transcript> — TSV rows: id ts model in cw5 cw1h cr out speed session
   # Line by line, so one torn/partial line (a live session mid-write) is skipped
@@ -4823,6 +5467,7 @@ cmd_spend() {
     if [ "$meta" != "$cur" ] || [ ! -f "$SPEND_DIR/$key.tsv" ]; then
       if _spend_extract "$f" > "$SPEND_DIR/$key.tsv.tmp.$$"; then
         mv "$SPEND_DIR/$key.tsv.tmp.$$" "$SPEND_DIR/$key.tsv" && printf '%s\n' "$meta" > "$SPEND_DIR/$key.meta"
+        rm -f "${SPEND_DIR:?}/${key:?}.title"
       else
         rm -f "$SPEND_DIR/$key.tsv.tmp.$$"
       fi
@@ -4846,23 +5491,7 @@ cmd_spend() {
   # macOS awk has no strftime: bucket days as local day numbers, name them in jq.
   local tzoff; tzoff="$(date +%z | awk '{ s = substr($0, 1, 1) == "-" ? -1 : 1; print s * (substr($0, 2, 2) * 3600 + substr($0, 4, 2) * 60) }')"
   out="$(sort -t "$(printf '\t')" -k2,2n "$rows" | awk -F '\t' -v start="$start" -v swf="$sw" -v tzoff="${tzoff:-0}" '
-    function price(m, sp, tot,   r) {
-      # returns "in out cw5 cw1h cr" USD per MTok
-      if (m ~ /(fable|mythos)-5-1/)        r = "10 50 12.5 20 0.25"
-      else if (m ~ /(fable|mythos)-5/)     r = "10 50 12.5 20 1.00"
-      else if (m ~ /opus-5-5/)             r = (sp == "fast") ? "8 40 10 16 0.40" : "4 20 5 8 0.20"
-      else if (m ~ /opus-5/)               r = (sp == "fast") ? "10 50 12.5 20 1.00" : "5 25 6.25 10 0.50"
-      else if (m ~ /opus-4-(5|6|7|8)/)     r = (sp == "fast") ? "10 50 12.5 20 1.00" : "5 25 6.25 10 0.50"
-      else if (m ~ /opus-4/)               r = "15 75 18.75 30 1.50"
-      else if (m ~ /sonnet-5-5/)           r = "2 10 2.5 4 0.10"
-      else if (m ~ /sonnet-5/)             r = "2 10 2.5 4 0.20"
-      else if (m ~ /sonnet-4/)             r = "3 15 3.75 6 0.30"
-      else if (m ~ /haiku-5-5/)            r = (tot > 100000) ? "0.50 2.50 0.625 1.00 0.05" : "0.10 0.50 0.125 0.20 0.01"
-      else if (m ~ /haiku-4-5/)            r = "1 5 1.25 2 0.10"
-      else if (m ~ /haiku-3-5|3-5-haiku/)  r = "0.80 4 1 1.6 0.08"
-      else r = ""
-      return r
-    }
+'"$SPEND_PRICE_AWK"'
     BEGIN { ns = 0; while ((getline l < swf) > 0) { split(l, p, " "); st[ns] = p[1]; ss[ns] = p[2]; ns++ } }
     $2 >= start && $1 != "" {
       id = $1
@@ -4967,6 +5596,8 @@ main() {
     remote)        cmd_remote "$@";;
     fleet)         cmd_fleet "$@";;
     usage-history) cmd_usage_history "$@";;
+    dash)          cmd_dash "$@";;
+    insights)      cmd_insights "$@";;
     artifacts)
       case "${1:-}" in
         find|list) shift; _art_find "$@"; exit $?;;

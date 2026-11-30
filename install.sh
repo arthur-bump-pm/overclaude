@@ -222,6 +222,24 @@ fi
 echo
 
 # ---------------------------------------------------------------------------
+# Take agent (macOS): runs a switch asked for over SSH (the menu bar app's Move, the
+# instant swap moving this Mac) inside this Mac's login session, where the keychain
+# is open. Without it such a switch is refused instead of half-done.
+# ---------------------------------------------------------------------------
+if [ "$(uname -s)" = Darwin ]; then
+  echo "-- take agent --"
+  if [ -f "$HOME/.claude-swap-backup/take.off" ]; then
+    note_skip "take agent is off (turn on: swap-guard fleet agent on)"
+  elif ta_out=$("$LOCALBIN/swap-guard" fleet agent on 2>&1); then
+    note_did "take agent on: switches asked for from another Mac run in this Mac's login session (off: swap-guard fleet agent off)"
+  else
+    note_warn "take agent not installed: $(printf '%s' "$ta_out" | tail -n 1)"
+    note_warn "  retry later with: swap-guard fleet agent on"
+  fi
+  echo
+fi
+
+# ---------------------------------------------------------------------------
 # Summary.
 # ---------------------------------------------------------------------------
 echo "== summary =="
