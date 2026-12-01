@@ -28,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         model = AppModel()
+        installMenu()
         Notifier.shared.model = model
         Notifier.shared.onOpen = { [weak self] in self?.showPopover() }
         Notifier.shared.setUp()
@@ -58,15 +59,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Debug: the whole dashboard, unscrolled, to a PNG once the data is in.
             model.dashboardOpen = true
             Task { @MainActor in
-                let hist = args.contains("--dashboard-history")
+                let hist = args.contains("--dashboard-history"), burn = args.contains("--dashboard-burn")
+                // --dashboard-loading: the Burn tab as it looks during its first read.
+                let fake = args.contains("--dashboard-loading")
+                if let j = args.firstIndex(of: "--dashboard-days"), j + 1 < args.count, let d = Int(args[j + 1]) { model.insightsDays = d }
                 if hist { model.loadInsights() }
-                for _ in 0..<420 where model.status == nil || model.history == nil || model.loading || (hist && model.insights == nil) {
+                if burn && !fake { model.burnShown = true; model.loadBurn() }
+                for _ in 0..<420 where model.status == nil || model.history == nil || model.loading || (hist && model.insights == nil) || (burn && !fake && model.burn == nil) {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     if !model.loading && model.history == nil { model.dashboardOpened() }
                 }
+                if fake { model.burnShown = true; model.burn = nil; model.loadingBurn = true; model.burnSince = Date().addingTimeInterval(-12.4) }
+                // --dashboard-failed: the tab's read came back empty (no numbers at all);
+                // --dashboard-failed-range: a new range failed while the old one is on screen;
+                // --dashboard-update-failed: a refresh failed with numbers on screen.
+                if args.contains("--dashboard-failed") || args.contains("--dashboard-failed-range") { model.holdLoads = true }
+                if args.contains("--dashboard-failed") {
+                    if burn { model.burn = nil; model.loadingBurn = false; model.burnFailed = true }
+                    if hist { model.insights = nil; model.loadingInsights = false; model.insightsFailed = true }
+                }
+                if args.contains("--dashboard-failed-range") {
+                    model.holdLoads = true
+                    model.insightsDays = 30
+                    model.loadingBurn = false; model.loadingInsights = false; model.burnFailed = true; model.insightsFailed = true
+                }
+                if args.contains("--dashboard-update-failed") { model.error = "Couldn't read fleet status: timed out after 60 s" }
                 var width = DashboardView.size.width
                 if let j = args.firstIndex(of: "--dashboard-width"), j + 1 < args.count, let v = Double(args[j + 1]) { width = v }
                 let r = ImageRenderer(content: DashboardView(model: model, scrolls: false, fixedWidth: width).environment(\.motionOff, true))
+                r.scale = 2
+                if let img = r.nsImage, let t = img.tiffRepresentation, let rep = NSBitmapImageRep(data: t) {
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1]))
+                }
+                NSApp.terminate(nil)
+            }
+        }
+        if let i = args.firstIndex(of: "--panel-png"), i + 1 < args.count {
+            // Debug: the panel to a PNG (--panel-error: as it looks when the read failed).
+            Task { @MainActor in
+                for _ in 0..<120 where model.status == nil || model.loading { try? await Task.sleep(nanoseconds: 1_000_000_000) }
+                if args.contains("--panel-error") { model.status = nil; model.error = "Couldn't read fleet status: timed out after 60 s" }
+                if args.contains("--panel-update-failed") { model.error = "Couldn't read fleet status: timed out after 60 s" }
+                let r = ImageRenderer(content: PanelView(model: model).environment(\.motionOff, true))
+                r.scale = 2
+                if let img = r.nsImage, let t = img.tiffRepresentation, let rep = NSBitmapImageRep(data: t) {
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1]))
+                }
+                NSApp.terminate(nil)
+            }
+        }
+        if let i = args.firstIndex(of: "--settings-png"), i + 1 < args.count {
+            Task { @MainActor in
+                for _ in 0..<120 where model.status == nil || model.loading { try? await Task.sleep(nanoseconds: 1_000_000_000) }
+                let r = ImageRenderer(content: SettingsView(model: model).environment(\.motionOff, true))
                 r.scale = 2
                 if let img = r.nsImage, let t = img.tiffRepresentation, let rep = NSBitmapImageRep(data: t) {
                     try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1]))
@@ -95,7 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
             w.appearance = NSAppearance(named: .aqua)
-            w.backgroundColor = .white
+            w.backgroundColor = NSColor(red: 0xF5 / 255, green: 0xF6 / 255, blue: 0xF8 / 255, alpha: 1)
             w.setContentSize(DashboardView.size)
             w.isReleasedWhenClosed = false
             w.center()
@@ -113,6 +158,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         dashboardWindow?.makeKeyAndOrderFront(nil)
         dashboardWindow?.orderFrontRegardless()
+    }
+
+    /// A small menu so the usual keys work in the windows: ⌘, Settings, ⌘R refresh,
+    /// ⌘W close, ⌘Q quit, and copy/select all in text. Not shown (the app has no Dock
+    /// icon), only listened to.
+    func installMenu() {
+        let main = NSMenu()
+        let appItem = NSMenuItem(); main.addItem(appItem)
+        let app = NSMenu()
+        app.addItem(withTitle: "Settings…", action: #selector(menuSettings), keyEquivalent: ",").target = self
+        app.addItem(withTitle: "Dashboard", action: #selector(menuDashboard), keyEquivalent: "d").target = self
+        app.addItem(withTitle: "Refresh", action: #selector(menuRefresh), keyEquivalent: "r").target = self
+        app.addItem(.separator())
+        app.addItem(withTitle: "Quit overclaude", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = app
+        let editItem = NSMenuItem(); main.addItem(editItem)
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = edit
+        let winItem = NSMenuItem(); main.addItem(winItem)
+        let win = NSMenu(title: "Window")
+        win.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        win.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        winItem.submenu = win
+        NSApp.mainMenu = main
+    }
+    @objc func menuSettings() { openSettings() }
+    @objc func menuDashboard() { openDashboard() }
+    @objc func menuRefresh() {
+        guard let model else { return }
+        Task { @MainActor in await model.refresh() }
+        if model.insights != nil { model.loadInsights(force: true) }
+        if model.dashboardOpen && model.burnShown { model.loadBurn(force: true) }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -164,6 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func showPopover() {
         guard !panel.isVisible else { panel.makeKeyAndOrderFront(nil); return }
         model.panelOpened()
+        model.panelVisible = true
         layoutPanel()
         panel.makeKeyAndOrderFront(nil)
         item?.button?.highlight(true)
@@ -176,6 +256,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func closePanel() {
         panel.orderOut(nil)
+        if model?.panelVisible == true { model.panelVisible = false }
         item?.button?.highlight(false)
         if let m = outsideClick { NSEvent.removeMonitor(m); outsideClick = nil }
     }

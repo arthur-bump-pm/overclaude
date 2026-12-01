@@ -13,7 +13,7 @@ extension Color {
 enum DS {
     static let ink = Color(hex: 0x1D2330)
     static let muted = Color(hex: 0x646B78)
-    static let faint = Color(hex: 0x9AA0AB)
+    static let faint = Color(hex: 0x7F8693)   // 3.7:1 on white, still quieter than muted
     static let row = Color(hex: 0xF2F3F5)
     static let line = Color(hex: 0xE6E8EC)
     static let card = Color.white
@@ -65,17 +65,124 @@ struct Face: View {
     let character: OverclaudeCore.Character
     let mood: Mood
     var size: CGFloat = 34
+    /// Moves on its own (breathes, fidgets or dozes, by mood). Only for the one big
+    /// face on screen; small faces move only when pointed at or when they change.
+    var live = false
 
     var body: some View {
         ZStack {
             Circle().fill(DS.tint(character))
             if let img = Art.face(character, mood) {
                 Image(nsImage: img).resizable().interpolation(.high).scaledToFit()
+                    .drawingGroup()
+                    .characterIdle(mood, on: live)
             }
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
+        .characterReact(key: "\(character.rawValue)-\(mood.rawValue)")
         .accessibilityLabel("\(character.displayName), \(mood.rawValue)")
+    }
+}
+
+// MARK: - character motion
+
+/// How a character moves. All of it is whole-figure motion (the art is one drawing per
+/// mood): a happy one breathes, a worried one fidgets now and then, a sleepy one sways.
+/// Pointing at one makes it hop; a new mood or a new character pops in. Nothing moves
+/// with Reduce motion on or in a rendered image.
+extension View {
+    func characterIdle(_ mood: Mood, on: Bool) -> some View { modifier(CharacterIdle(mood: mood, on: on)) }
+    func characterReact(key: String) -> some View { modifier(CharacterReact(key: key)) }
+}
+
+private struct CharacterIdle: ViewModifier {
+    let mood: Mood
+    let on: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @Environment(\.motionOff) private var off
+
+    enum Fidget: CaseIterable { case rest, left, right, settle }
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if !on || reduce || off || CommandLine.arguments.contains("--still-characters") {
+            content
+        } else {
+            switch mood {
+            case .happy:
+                // Breathing: a slow rise and fall from the feet.
+                content.phaseAnimator([false, true]) { v, up in
+                    v.scaleEffect(x: up ? 1.015 : 1, y: up ? 1.04 : 1, anchor: .bottom)
+                } animation: { _ in .easeInOut(duration: 1.7) }
+            case .worried:
+                // A quick glance left and right every few seconds.
+                content.phaseAnimator(Fidget.allCases) { v, f in
+                    v.rotationEffect(.degrees(f == .left ? -4 : f == .right ? 3.5 : f == .settle ? -1 : 0), anchor: .bottom)
+                        .offset(x: f == .left ? -1 : f == .right ? 1 : 0)
+                } animation: { f in
+                    f == .left ? .easeOut(duration: 0.16).delay(2.6) : .spring(response: 0.22, dampingFraction: 0.6)
+                }
+            case .sleepy:
+                // Dozing: a slow sway.
+                content.phaseAnimator([false, true]) { v, s in
+                    v.rotationEffect(.degrees(s ? 3 : -3), anchor: .bottom).offset(y: s ? 1 : 0)
+                } animation: { _ in .easeInOut(duration: 2.6) }
+            }
+        }
+    }
+}
+
+private struct CharacterReact: ViewModifier {
+    let key: String
+    @State private var hops = 0
+    @State private var hover = false
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @Environment(\.motionOff) private var off
+
+    struct Pose { var y: CGFloat = 0; var sx: CGFloat = 1; var sy: CGFloat = 1 }
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if reduce || off {
+            content
+        } else {
+            content
+                // A hop: crouch, jump, land with a little squash.
+                .keyframeAnimator(initialValue: Pose(), trigger: hops) { v, p in
+                    v.scaleEffect(x: p.sx, y: p.sy, anchor: .bottom).offset(y: p.y)
+                } keyframes: { _ in
+                    KeyframeTrack(\.y) {
+                        CubicKeyframe(0, duration: 0.07)
+                        CubicKeyframe(-5, duration: 0.14)
+                        CubicKeyframe(0, duration: 0.13)
+                        SpringKeyframe(0, duration: 0.2)
+                    }
+                    KeyframeTrack(\.sy) {
+                        CubicKeyframe(0.9, duration: 0.07)
+                        CubicKeyframe(1.06, duration: 0.14)
+                        CubicKeyframe(0.94, duration: 0.13)
+                        SpringKeyframe(1, duration: 0.2)
+                    }
+                    KeyframeTrack(\.sx) {
+                        CubicKeyframe(1.08, duration: 0.07)
+                        CubicKeyframe(0.96, duration: 0.14)
+                        CubicKeyframe(1.05, duration: 0.13)
+                        SpringKeyframe(1, duration: 0.2)
+                    }
+                }
+                // A pop when the mood or the character changes.
+                .keyframeAnimator(initialValue: CGFloat(1), trigger: key) { v, s in
+                    v.scaleEffect(s)
+                } keyframes: { _ in
+                    KeyframeTrack {
+                        CubicKeyframe(0.82, duration: 0.08)
+                        SpringKeyframe(1, duration: 0.45, spring: .bouncy)
+                    }
+                }
+                .onHover { h in
+                    if h && !hover { hops += 1 }
+                    hover = h
+                }
+        }
     }
 }
 

@@ -188,10 +188,12 @@ struct Segmented<T: Hashable>: View {
     var track: Color = .white
     var onChange: ((T) -> Void)? = nil
     @Namespace private var ns
+    /// The choice under the pointer: a soft pill glides to it.
+    @State private var hovered: Int? = nil
 
     var body: some View {
         HStack(spacing: 2) {
-            ForEach(Array(options.enumerated()), id: \.offset) { _, o in
+            ForEach(Array(options.enumerated()), id: \.offset) { i, o in
                 let on = o.value == selection
                 Button {
                     guard !on else { return }
@@ -201,6 +203,13 @@ struct Segmented<T: Hashable>: View {
                     Text(o.label).font(DS.font(fontSize, .bold)).lineLimit(1)
                         .padding(.horizontal, height >= 26 ? 14 : 11).frame(height: height)
                         .foregroundStyle(on ? (look == .dark ? Color.white : DS.ink) : DS.muted)
+                        .foregroundStyle(!on && hovered == i ? DS.ink : (on ? (look == .dark ? Color.white : DS.ink) : DS.muted))
+                        .background {
+                            if !on && hovered == i {
+                                Capsule().fill(DS.ink.opacity(0.06))
+                                    .matchedGeometryEffect(id: "hover", in: ns)
+                            }
+                        }
                         .background {
                             if on {
                                 Capsule()
@@ -211,12 +220,23 @@ struct Segmented<T: Hashable>: View {
                         }
                         .contentShape(Capsule())
                 }
-                .buttonStyle(PressStyle(scale: 0.97))
+                .buttonStyle(SegmentPress())
+                .onHover { h in withAnimation(Motion.snappy) { hovered = h ? i : (hovered == i ? nil : hovered) } }
                 .accessibilityAddTraits(on ? .isSelected : [])
             }
         }
         .padding(3)
         .background(Capsule().fill(track))
+    }
+}
+
+/// A segment gives a little under the finger; hover is drawn by the control itself.
+private struct SegmentPress: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .animation(Motion.snappy, value: configuration.isPressed)
+            .pointingHand()
     }
 }
 

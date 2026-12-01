@@ -31,13 +31,17 @@ plutil -create xml1 "$W1/Library/LaunchAgents/com.overclaude.autoswap.plist"
 plutil -insert ProgramArguments -json '["/x/swap-guard","auto","tick","--threshold","95"]' "$W1/Library/LaunchAgents/com.overclaude.autoswap.plist"
 printf '#!/bin/bash\n[ "$1 $2" = "list --json" ] && printf %%s %q\n' "$LIVE" > "$W1/.local/bin/cswap"
 printf '#!/bin/bash\ncase "$1" in sessions) echo %q;; keepalive) echo %q;; esac\n' \
-  "[{\"pid\":1,\"sessionId\":\"s1\",\"cwd\":\"$W1/proj\",\"name\":null,\"status\":\"busy\"},{\"pid\":2,\"sessionId\":\"s2\",\"cwd\":\"/elsewhere\",\"name\":null,\"status\":\"idle\"},{\"pid\":3,\"sessionId\":\"s3\",\"cwd\":\"/x\",\"name\":\"Live one\",\"status\":\"idle\"}]" '{"loaded":true}' > "$W1/.local/bin/swap-guard"
+  "[{\"pid\":1,\"sessionId\":\"s1\",\"cwd\":\"$W1/proj\",\"name\":null,\"status\":\"busy\"},{\"pid\":2,\"sessionId\":\"s2\",\"cwd\":\"/elsewhere\",\"name\":null,\"status\":\"idle\"},{\"pid\":3,\"sessionId\":\"s3\",\"cwd\":\"/x\",\"name\":\"Live one\",\"status\":\"idle\"},{\"pid\":4,\"sessionId\":\"s4\",\"cwd\":\"/y/myproject\",\"name\":\"myproject-1d\",\"status\":\"idle\"},{\"pid\":5,\"sessionId\":\"s5\",\"cwd\":\"/z\",\"status\":\"idle\"}]" '{"loaded":true}' > "$W1/.local/bin/swap-guard"
 chmod +x "$W1/.local/bin/"*
 # Session names: s1 renamed twice (last wins), s2 has only Claude Code's title.
 mkdir -p "$W1/.claude/projects/-p"
 printf '%s\n' '{"type":"custom-title","customTitle":"first","sessionId":"s1"}' '{"type":"ai-title","aiTitle":"Auto","sessionId":"s1"}' \
   '{"type":"custom-title","customTitle":"Billing fix","sessionId":"s1"}' > "$W1/.claude/projects/-p/s1.jsonl"
 printf '%s\n' '{"type":"ai-title","aiTitle":"Docs pass","sessionId":"s2"}' > "$W1/.claude/projects/-p/s2.jsonl"
+# s4 carries Claude Code's automatic name (folder + 2 characters): its title wins, the
+# latest one. s5 comes from an older kit with no name field at all.
+printf '%s\n' '{"type":"ai-title","aiTitle":"Old title","sessionId":"s4"}' '{"type":"ai-title","aiTitle":"Fix the parser","sessionId":"s4"}' > "$W1/.claude/projects/-p/s4.jsonl"
+printf '%s\n' '{"type":"ai-title","aiTitle":"Plain list","sessionId":"s5"}' > "$W1/.claude/projects/-p/s5.jsonl"
 
 # worker2: an older kit — no self report, no login cache: the live read stands as is.
 W2="$HOME/hosts/worker2"; mkdir -p "$W2/.local/bin" "$W2/.claude-swap-backup"
@@ -96,8 +100,8 @@ da="$(printf '%s' "$w" | jq -r .dataAgeSec)"
 [ "$da" -ge 120 ] && [ "$da" -lt 170 ] && pass || fail "dataAgeSec is the report's age" "$da"
 assert_le "$(( $(date +%s) - $(printf '%s' "$w" | jq -r .readAt) ))" 30 "readAt: when the SSH read ran"
 assert_eq "$(printf '%s' "$w" | jq -r '[.deferred.since, .deferred.busySessions, .deferred.to] | join(",")')" "$(iso 1200),1,2" "a waiting swap: since its first deferral, other sources ignored"
-assert_eq "$(printf '%s' "$w" | jq -c '[.sessionList[] | [.sessionId, .cwd, .status, .ctxPct]]')" '[["s1","~/proj","busy",71],["s2","/elsewhere","idle",null],["s3","/x","idle",null]]' "sessions with context %"
-assert_eq "$(printf '%s' "$w" | jq -c '[.sessionList[] | .name]')" '["Billing fix","Docs pass","Live one"]' "sessions carry their names (live name, else /rename, else the title)"
+assert_eq "$(printf '%s' "$w" | jq -c '[.sessionList[] | [.sessionId, .cwd, .status, .ctxPct]]')" '[["s1","~/proj","busy",71],["s2","/elsewhere","idle",null],["s3","/x","idle",null],["s4","/y/myproject","idle",null],["s5","/z","idle",null]]' "sessions with context %"
+assert_eq "$(printf '%s' "$w" | jq -c '[.sessionList[] | .name]')" '["Billing fix","Docs pass","Live one","Fix the parser","Plain list"]' "names: /rename, else a set name, else the latest title (beats an automatic name, and works with no name field)"
 
 w2="$(printf '%s' "$st" | jq -c '.macs[] | select(.name == "worker2")')"
 assert_eq "$(printf '%s' "$w2" | jq -r '[.accounts[0].source, .accounts[0].sevenDay.pct, .selfReportedAt, .autoThreshold, .deferred, .source] | map(tostring) | join(",")')" "live,41,null,null,null,ssh" "an older kit: the live read, nothing invented, source ssh"
@@ -136,7 +140,7 @@ mv "$STUB/cswap.keep" "$STUB/cswap"
 cp "$B/cache/codex-usage.json" "$HOME/codex.keep"
 printf '[{"name":"primary","windows":"broken"}]\n' > "$B/cache/codex-usage.json"
 st3="$(SWAP_FLEET_DEADLINE=10 "$SG" fleet status)"; rc=$?
-assert_eq "$rc,$(printf '%s' "$st3" | jq -r '[(.macs | length), (.schema // "none"), (.macs[] | select(.name == "worker1") | .sessions)] | map(tostring) | join(",")')" "0,4,none,3" "a broken usage part falls back to the old shape"
+assert_eq "$rc,$(printf '%s' "$st3" | jq -r '[(.macs | length), (.schema // "none"), (.macs[] | select(.name == "worker1") | .sessions)] | map(tostring) | join(",")')" "0,4,none,5" "a broken usage part falls back to the old shape"
 assert_eq "$(jq -r '.macs | length' "$B/cache/fleet.json")" "4" "and the cache is never emptied"
 mv "$HOME/codex.keep" "$B/cache/codex-usage.json"
 

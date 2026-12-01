@@ -23,6 +23,7 @@ bars and percentages turn yellow at 50% · red at 80%
 
 | Version | Status | Highlights |
 |---|---|---|
+| **1.13.0** | 🚧 | `swap-guard burn` and the dashboard's Burn tab: where the usage goes on every Mac (by project, git branch, kind of work, model; the costliest sessions), measured in weeks of one account, subagent cost by agent type, Codex tokens, and the waste checks (context over 200k, the cache paid again after a pause, unused one-hour cache, images and long outputs kept in context, repeated reads, compactions, unused skills and MCP servers, large memory files). `swap-guard burn fix` parks unused skills and sets the auto-compact window, each with undo and a before/after number. The burn guard hook tells a session when its context passes 250k or its usage passes $100. Collectors no longer leave their lock behind when the link closes at the deadline. The app shows session names (your /rename title, else Claude Code's title) on every Mac, a redesigned dashboard (shared card layout, sortable tables, chart readouts on hover, placeholders while loading with a timer, old numbers kept dimmed during a range change, a Try again card when a read fails), Copy buttons for login commands, keyboard shortcuts, animated characters, and History reset markers that tell a weekly reset from a reset coupon or a Fable reset |
 | **1.12.0** | ✅ 2026-11-30 | Menu bar app (`app/`, macOS 14+, built from a git clone with `app/build_app.sh --install`): % used per account, Macs as tags with session dots, one suggested move with Undo, six alerts and a daily summary with quiet hours, a dashboard window (Now, and History across every Mac). `overclaude dash` in the terminal. Switches over SSH go through a take agent on that Mac. `swap-guard fleet move` behind it. A best target no longer needs a projection to count as lasting |
 | **1.11.0** | ✅ 2026-11-26 | `fleet status` schema 2 (per-Mac data age, clock skew, best target, sessions, per-Mac login dates, a top-level usage list), per-Mac self reports that beat a keychain-blocked SSH read, and a usage history log (`swap-guard usage-history`). ULTRACODE.md and the routing guard are removed; update cleans them off each Mac with backups |
 | **1.10.2** | ✅ 2026-11-12 | The running-agent count is just the number in brackets, not bold: `💬 2 (5)` |
@@ -50,6 +51,27 @@ bars and percentages turn yellow at 50% · red at 80%
 Install or upgrade: `pipx install overclaude && overclaude install` (upgrade: `overclaude update`, or `pipx upgrade overclaude && overclaude install` from versions before 1.3).
 
 Release details: [1.12](#whats-new-in-1120-menu-bar-app) · [1.11](#whats-new-in-1110-fleet-feed-and-usage-history) · [1.9.1](#whats-new-in-191) · [1.9](#whats-new-in-19) · [1.8](#whats-new-in-18) · [1.7](#whats-new-in-17) · [1.6](#whats-new-in-16) · [1.5](#whats-new-in-15)
+
+## Coming in 1.13: where the usage goes
+
+`swap-guard burn --text` (or the dashboard's **Burn** tab) reads the session logs on every Mac and answers three questions:
+
+- **Where it went**: usage by project, git branch, kind of work and model, and the costliest sessions with their peak context and compactions. Usage is priced at API list prices and also shown in **weeks of one account**: 1% of a week is measured from the week % readings overclaude already logs (each hour's usage goes to the account its Mac had active, set against how far that account's week rose). Measured this way it comes out within a few dollars per 1% on every account, so API prices track the weekly limits closely.
+- **What wasted it**: calls carrying over 200k of context, the whole context written to cache again after a pause of more than 5 minutes, one-hour cache writes no pause used, images and long tool outputs that stay in context, files read again and again, sessions compacted many times, edits redone after a failed run, sessions that cost a lot and changed nothing, tools that keep failing.
+- **What the setup costs**: the tokens every session starts with, large memory and CLAUDE.md files, and skills and MCP servers installed but unused in the period (a skill started with a typed `/command` counts as used).
+
+How it reads things:
+- **Project** is the git repo a call ran in (any subfolder counts as the repo); a scratch folder counts as the project the session started in.
+- **Branch** comes from the log when the session started in that repo; otherwise from the repo's git reflog (the branch checked out at that moment; git keeps it 90 days by default). Folders outside a repo show as not a git repo.
+- **Kind of work** is decided per call from the tools it used: edits are coding (feature, debugging or refactoring by the words of your request, English or Korean), shell commands by the command itself (tests, git, build and deploy; commands that only read, like grep or cat, are exploration; the rest is operations, the running and watching an agent lead does), reading and searching is exploration, agents and messages to them are delegation. The rules follow [codeburn](https://github.com/getagentseal/codeburn) (MIT).
+
+Also in the report: what subagents cost by agent type (Explore, general-purpose, workflow agents...), an estimate of what compacting cost, and Codex sessions (tokens per project and the Codex week %; Codex logs carry no prices).
+
+**Fixes, with undo** (`swap-guard burn fix`): `list` shows what can be fixed on this Mac and, for fixes already applied, the number before and now. `apply skill:<name>` parks a skill unused in 14 days (moved to `~/.claude-swap-backup/parked/skills`, never deleted; overclaude's own skills stay); `apply autocompact:<N>` sets the auto-compact window wherever it is set (per model or top level). `undo <id>` puts back exactly what was there, from the journal in `burn-fixes.jsonl`.
+
+**Burn guard** (on by default; `swap-guard burn-guard off` to silence): after each tool call it reads only what the session's log gained since last time and tells the session once when its context passes 250k (and again past 400k; again after a compaction lets it grow back), and when its usage passes $100 at API prices and each doubling after, with the share of an account's week. Set the lines with `SWAP_CTX_WARN` and `SWAP_SESSION_USD`. Subagents are never told. A session log already over 40 MB when first seen is counted from then on, and the message says so.
+
+Each Mac's facts are kept per log, so a read takes seconds once the first one is done; a Mac with thousands of logs can take more than the 5-minute deadline the first time, keeps going on its own, and answers on the next read.
 
 ## What's new in 1.12.0: menu bar app
 
@@ -372,6 +394,7 @@ It never quits an app or ends a live session: those stay suggestions. Orphans it
 | `overclaude dash` *(shell)* | Everything at a glance: each account's week and Fable used with a bar, when it runs out or resets, the Macs on it, logins to renew, Codex, and each Mac's sessions with context *(1.12)* |
 | `overclaude fleet [add <mac>\|rm <mac>\|list\|swap\|auto on\|off]` *(shell)* | Your other Macs over Tailscale: sessions, accounts, dead logins, load; `swap` moves them off a capped account; `auto off` stops the instant swap here from moving them *(1.5, experimental)* |
 | `swap-guard fleet move <mac> --to <account> [--expect <email>]` *(shell)* | Switch one Mac (`local` for this one) to an account: the menu bar app's Move. Your own choice, so it runs even when instant swap is off and never marks the old account capped; dead or ending logins are still refused. `--expect` refuses unless the Mac is still on that account (Undo) *(1.12)* |
+| `swap-guard burn [--days N] [--text] [--cached\|--fresh]` *(shell)* | Where the usage goes on every Mac (project, branch, kind of work, model, sessions), in weeks of one account, and the waste checks *(1.13)* |
 | `swap-guard insights [--days N] [--cached\|--fresh]` *(shell)* | The dashboard's History as JSON: work at API prices per account, Mac, day, session and hour across every Mac; week % over time; swaps *(1.12)* |
 | `swap-guard fleet agent on\|off\|status` *(shell)* | The take agent that runs switches asked for over SSH inside this Mac's login session (on after install; off is remembered) *(1.12)* |
 | `swap-guard usage-history [--days N] [--mac NAME] [--text]` *(shell)* | Per-account usage log (week %, Fable %, active, status, swaps), written by the keepalive and auto ticks, 180 days kept *(1.11)* |

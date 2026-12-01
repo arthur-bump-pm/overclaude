@@ -39,6 +39,13 @@ struct SettingsView: View {
         .tint(DS.button)
         .controlSize(.small)
         .task { await checkNotifications() }
+        // Back from System Settings: show the new notification state, not the old one.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await checkNotifications() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            Task { await checkNotifications() }
+        }
         .onAppear { login = model.launchAtLogin }
     }
 
@@ -86,6 +93,7 @@ struct SettingsView: View {
                 .opacity(model.settings.quietEnabled ? 1 : 0.45)
             }
             .disabled(!model.settings.enabled)
+            .opacity(model.settings.enabled ? 1 : 0.5)
             Card {
                 Row("Daily summary", "Which account to use first, overnight swaps, today's resets") {
                     Toggle("", isOn: $model.settings.summaryEnabled).labelsHidden()
@@ -150,7 +158,15 @@ struct SettingsView: View {
                     }
                 }
             } else {
-                Text("Shown once the first reading is in.").font(DS.font(12)).foregroundStyle(DS.muted)
+                Card {
+                    HStack(spacing: 10) {
+                        if model.loading { PixelLoader(dot: 4, gap: 2) }
+                        Text(model.loading ? "Reading your accounts…" : (model.error != nil ? "Couldn't read your accounts yet." : "Your accounts show here once the first reading is in."))
+                            .font(DS.font(12, .medium)).foregroundStyle(DS.muted)
+                        Spacer()
+                        if !model.loading { SmallButton("Read now") { Task { await model.refresh() } } }
+                    }
+                }
             }
         }
     }

@@ -33,8 +33,13 @@ public struct Insights: Decodable, Sendable {
         public let at: Date
         public let from: Double
         public let to: Double
-        /// True when the reset date stayed the same: the week was reset early.
+        /// True when the reset date stayed the same: not the week rolling over.
         public let early: Bool
+        public enum Kind: Sendable { case weekly, coupon, fable }
+        /// weekly: the reset date moved on. coupon: same reset date and the week went
+        /// back to about 0% (a weekly reset coupon). fable: same reset date but the week
+        /// kept some of its use, so only the Fable part was taken off (a Fable reset).
+        public var kind: Kind { !early ? .weekly : (to <= 2 ? .coupon : .fable) }
     }
     public struct MacHours: Decodable, Sendable {
         public let mac: String
@@ -119,7 +124,7 @@ public struct Insights: Decodable, Sendable {
     @Lenient public var swaps: [Swap]?
 
     /// Points where an account's week % fell by 10 points or more: a weekly reset
-    /// (the reset date moved on) or an early reset (same reset date).
+    /// (the reset date moved on), or a coupon or Fable reset (same reset date; see Kind).
     public static func drops(_ series: [Point]) -> [Drop] {
         var out: [Drop] = []
         var prev: Point?

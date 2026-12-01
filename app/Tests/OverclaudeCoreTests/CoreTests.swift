@@ -276,6 +276,24 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(d.count, 2)
         XCTAssertEqual(d[0].early, true)      // same reset date: an early reset
         XCTAssertEqual(d[1].early, false)     // reset date moved a week: the weekly reset
+        XCTAssertEqual(d[0].kind, .fable)     // same date, week kept 42%: a Fable reset
+        XCTAssertEqual(d[1].kind, .weekly)
+        let ci = try Insights.decode(Data(#"{"days":7,"accounts":[{"alias":"a","series":[{"t":0,"w":70,"r":5000},{"t":3600,"w":1,"r":5000}]}]}"#.utf8))
+        let c = Insights.drops(ci.accounts?.first?.series ?? [])
+        XCTAssertEqual(c.first?.kind, .coupon) // same date, back to ~0%: a reset coupon
+    }
+
+    func testBurnDecodeAndFindings() throws {
+        let json = #"{"days":14,"totalUsd":100,"calls":50,"macs":[{"name":"a","answered":true,"autoCompact":"400000"}],"byKind":[{"name":"coding","usd":60,"calls":30,"avgCtx":120000}],"byBranch":[{"project":"~/p","branch":"main","usd":10,"calls":3}],"waste":[{"id":"setup","name":"","usd":0,"count":5,"aux":64000},{"id":"cache-rewrite","name":"","usd":12.5,"count":3,"aux":0},{"id":"big-context","name":"","usd":40,"count":20,"aux":8},{"id":"images","name":"Read","usd":0,"count":4,"aux":0},{"id":"fable","name":"","usd":30,"count":9,"aux":0}],"unused":[{"mac":"a","kind":"skill","name":"x"}]}"#
+        let b = try Burn.decode(Data(json.utf8))
+        XCTAssertEqual(b.byKind?.first?.name, "coding")
+        XCTAssertEqual(b.byBranch?.first?.branch, "main")
+        XCTAssertEqual(b.macs?.first?.autoCompact, "400000")
+        let f = b.findings
+        XCTAssertEqual(f.map(\.id), ["big-context", "fable", "cache-rewrite", "setup"])   // priced first, costliest first; 4 images is too few to show
+        XCTAssertEqual(f[1].title, "Fable: 30% of the spend in 9 calls")
+        XCTAssertEqual(f[3].title, "Every session starts at 64k tokens")
+        XCTAssertEqual(Burn.tool("mcp__claude-in-chrome"), "claude-in-chrome")
     }
 
 }

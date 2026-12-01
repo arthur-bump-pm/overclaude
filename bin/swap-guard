@@ -97,6 +97,8 @@ usage: swap-guard <subcommand> [args]
   auto instant on|off|status      enable/disable that instant swap (default: on)
   server-retry on|off|status      resume a session after a temporary server error (opt-in; max 3 tries/hour)
   loop-guard on|off|status        tell Claude to rethink when one call keeps failing the same way (opt-in)
+  burn fix [list|apply <id>|undo <id>]  park unused skills, lower the auto-compact window; each with undo and a before/after number
+  burn-guard on|off|status        tell a session when its context passes 250k or its usage passes $100 (and each doubling)
   checkpoint on|off|status        tell a running session to wrap up once when the account nears its limit (on)
   budget [--hook]                 usage bands the model should know about (hook: inject on change)
   mem [--text] [--footprint]      this Mac's memory: in use, swap, biggest apps, sessions, orphans, suggestions
@@ -116,6 +118,8 @@ usage: swap-guard <subcommand> [args]
   codex-ready                     can /handoff codex work here? (CLI, overcodex hook, limits)
   codex-route                     read-only Claude-first automatic routing decision
   spend [--days N]                API-price value of your usage (by model/account/session/day) vs plan cost
+  burn [--days N] [--text] [--fresh]  where the usage goes on every Mac (project, branch, kind of work,
+                                  model, costliest sessions) and what wastes it
   codex-review [--dir D] [--model M] [--effort E] [--schema F] [--timeout S] [--raw] <prompt> [--stdin < input]
                                   cross-family second opinion: read-only, ephemeral `codex exec`
   schedule-kill <pid>             phase-2 stub
@@ -1108,7 +1112,7 @@ SR="$HOME/.claude-swap-backup"; SD="$SR/cache/spend"; mkdir -p "$SD" || exit 1
 # A read cut off at the deadline (the SSH link closes) keeps going here until every
 # log is priced and saved, so the next read is quick; only the answer is lost. One
 # read at a time per Mac: a second one waits for the first (then finds it all saved).
-trap '' HUP
+trap '' HUP PIPE   # the link closing (deadline) must not kill it before the lock is let go
 LK="$SR/cache/insights.lock"; got=0
 for _ in $(seq 1 "$LW"); do
   mkdir "$LK" 2>/dev/null && { got=1; break; }
@@ -1244,6 +1248,739 @@ jq -cR --argjson cut "$start" 'fromjson? | select(type == "object" and (.ts | ty
 rm -f "${rows:?}" "${sw:?}" "${info:?}"
 echo 'END'
 EOF
+}
+
+# --- burn: where the usage goes, and what wastes it -------------------------------
+# The per-log facts and kind-of-work rules follow codeburn (MIT, getagentseal/codeburn).
+_burn_script() { # _burn_script <days> — the burn collector, a bash script on stdout
+  printf 'DAYS=%s\n' "$1"
+  printf 'PRICE_AWK=%q\n' "$SPEND_PRICE_AWK"
+  local lw="${SWAP_INSIGHTS_LOCK_WAIT:-900}"; case "$lw" in ''|*[!0-9]*) lw=900;; esac
+  printf 'LW=%s\n' "$lw"
+  cat <<'EOF'
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+SR="$HOME/.claude-swap-backup"; BD="$SR/cache/burn"; mkdir -p "$BD" || exit 1
+# Same rules as the insights read: one at a time per Mac, and a read cut off at the
+# deadline keeps saving each log's facts so the next read is quick.
+trap '' HUP PIPE   # the link closing (deadline) must not kill it before the lock is let go
+LK="$SR/cache/burn.lock"; got=0
+for _ in $(seq 1 "$LW"); do
+  mkdir "$LK" 2>/dev/null && { got=1; break; }
+  [ -n "$(find "$LK" -maxdepth 0 -mmin +30 2>/dev/null)" ] && rmdir "$LK" 2>/dev/null
+  sleep 1
+done
+[ "$got" = 1 ] || exit 1
+rm -f "$BD"/*.f1 "$BD"/*.f2 "$BD"/*.f3 "$BD"/*.f4 "$BD"/*.f5 2>/dev/null   # facts from older versions
+list=""; todo=""; sf=""; fa=""; ba=""; out=""
+trap 'rm -f ${list:+"$list"} ${todo:+"$todo" "$todo.n"} ${sf:+"$sf"} ${fa:+"$fa"} ${ba:+"$ba"} ${out:+"$out"} "$BD"/*.f6.tmp.$$ 2>/dev/null; rmdir "$LK" 2>/dev/null' EXIT
+trap 'exit 1' TERM INT
+now=$(date +%s); start=$(( now - DAYS * 86400 ))
+TD="${TMPDIR:-/tmp}"
+list=$(mktemp "$TD/oc-burn.XXXXXX") || exit 1; todo=$(mktemp "$TD/oc-burn.XXXXXX") || exit 1; sf=$(mktemp "$TD/oc-burn.XXXXXX") || exit 1
+fa=$(mktemp "$TD/oc-burn.XXXXXX") || exit 1; ba=$(mktemp "$TD/oc-burn.XXXXXX") || exit 1; out=$(mktemp "$TD/oc-burn.XXXXXX") || exit 1
+cat > "$fa" <<'AWK'
+# Stitches one log's raw records (from the jq pass) into facts. A turn runs from one
+# typed prompt to the next; every call in it gets the turn's kind of work. The kind
+# rules follow codeburn's classifier (MIT, getagentseal/codeburn), with Korean words added.
+function words(s,   t) {
+  t = " " tolower(s) " "
+  gsub(/[][(){}<>.,;:!?"'`*_=+|\\\/#@$%^&~-]/, " ", t)
+  gsub(/[ \t]+/, " ", t)
+  return t
+}
+function has(t, re) { return t ~ (" (" re ") ") }
+function isdebug(t)    { return has(t, "fix|fixes|fixed|bug|bugs|error|errors|broken|failing|fails|crash|crashes|issue|debug|traceback|exception|wrong|unexpected|404|500|401|403") || t ~ /not working|stack trace|고쳐|고치|수정해|버그|에러|오류|안 ?돼|안됨|안되|깨졌|깨져|실패/ }
+function isfeature(t)  { return has(t, "add|create|implement|new|build|feature|introduce|setup|scaffold|generate") || t ~ / set up | make (a|me|the) | write (a|me|the) |추가|만들|구현|생성|새로|기능/ }
+function isrefactor(t) { return has(t, "refactor|cleanup|rename|reorganize|simplify|extract|restructure|move|migrate|split") || t ~ / clean up |리팩|정리해|이름 ?바꿔|단순하게|옮겨|분리/ }
+function isbrain(t)    { return has(t, "brainstorm|idea|ideas|explore|approach|strategy|design|consider|opinion|suggest|recommend") || t ~ / what if | think about | how should | what would |아이디어|브레인|어떻게 생각|제안|추천|설계|방향/ }
+function isresearch(t) { return has(t, "research|investigate|check|search|analyze|review|understand|explain|list|compare") || t ~ / look into | find out | how does | what is | show me |조사|찾아|확인|분석|리뷰|검토|설명|알려|비교|검색|봐줘|살펴/ }
+function istest(t)     { return has(t, "test|tests|pytest|vitest|jest|mocha|spec|coverage|qa") || t ~ /테스트/ }
+function isgit(t)      { return t ~ / git (push|pull|commit|merge|rebase|checkout|branch|stash|log|diff|status|add|reset|cherry|tag) / || has(t, "commit|push|merge|rebase|pr") || t ~ /커밋|푸시|머지|브랜치/ }
+function isbuild(t)    { return has(t, "deploy|docker|publish|release|install|pm2|systemctl|brew") || t ~ / npm run (build|dev)| npm start | cargo build | make build |배포|빌드|설치|릴리스|릴리즈/ }
+function kind(   t, c, ed, rd, sh, tk, se, mc, sk, k) {
+  t = words(prompt)
+  ed = (tt["Edit"] || tt["Write"] || tt["MultiEdit"] || tt["NotebookEdit"])
+  rd = (tt["Read"] || tt["Grep"] || tt["Glob"])
+  sh = (tt["Bash"] || tt["PowerShell"] || tt["Monitor"])
+  tk = (tt["TaskCreate"] || tt["TaskUpdate"] || tt["TodoWrite"])
+  se = (tt["WebSearch"] || tt["WebFetch"] || tt["ToolSearch"])
+  mc = tt["mcp"]; sk = tt["Skill"]
+  if (ntools == 0) {
+    if (isbrain(t)) return "brainstorming"
+    if (isresearch(t)) return "exploration"
+    if (isfeature(t)) return "feature"
+    if (isdebug(t)) return "debugging"
+    return "conversation"
+  }
+  if (tt["EnterPlanMode"] || tt["ExitPlanMode"]) return "planning"
+  if (tt["Agent"] || tt["Task"] || tt["Workflow"] || tt["SendMessage"]) return "delegation"
+  if (sh && !ed) {
+    c = words(cmdtext)
+    if (istest(c)) return "testing"
+    if (isgit(c)) return "git"
+    if (isbuild(c)) return "build/deploy"
+    if (cmdtext == "") { if (istest(t)) return "testing"; if (isgit(t)) return "git"; if (isbuild(t)) return "build/deploy" }
+  }
+  if (ed) {
+    if (isrefactor(t)) return "refactoring"
+    if (isfeature(t)) return "feature"
+    if (isdebug(t)) return "debugging"
+    return "coding"
+  }
+  # Commands run without editing: only reading is exploring; the rest is running and
+  # watching things (an agent lead's day).
+  if (sh && !rd && cmdro) return "exploration"
+  if (sh && !rd) return isdebug(t) ? "debugging" : "operations"
+  if (sh || se || mc || rd) return isdebug(t) && !isresearch(t) ? "debugging" : "exploration"
+  if (tk) return "planning"
+  return "conversation"
+}
+function gitroot(c,   cmd, r) {
+  if (c in root) return root[c]
+  r = ""
+  if (c !~ /["$`\\]/) {
+    cmd = "cd \"" c "\" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null"
+    cmd | getline r; close(cmd)
+    # git answers with the real path (/private/var/...); keep the spelling the log used.
+    if (r != "" && index(c, r) != 1 && index("/private" c, r) == 1) r = substr(r, 9)
+  }
+  root[c] = r
+  return r
+}
+# The branch a repo had checked out at time t, rebuilt from its reflog (each worktree
+# keeps its own): the target of the last checkout before t; before the first checkout,
+# where it came from; with no checkouts, the current branch while the reflog covers t.
+# Claude Code records a branch only for the folder a session started in, so this fills
+# in the rest (and a session that moved into another repo). Kept as long as git keeps
+# the reflog (90 days by default).
+function loadref(r,   cmd, l, t, a, n) {
+  rn[r] = 0; rfirst[r] = 0
+  if (r ~ /["$`\\]/) return
+  cmd = "git -C \"" r "\" reflog --date=unix --format=\"%gd %gs\" 2>/dev/null"
+  while ((cmd | getline l) > 0) {
+    if (!match(l, /@\{[0-9]+\}/)) continue
+    t = substr(l, RSTART + 2, RLENGTH - 3) + 0
+    rfirst[r] = t
+    if (match(l, / checkout: moving from [^ ]+ to [^ ]+$/)) {
+      n = split(substr(l, RSTART + 23), a, " to ")
+      rn[r]++; rt[r, rn[r]] = t; rfr[r, rn[r]] = a[1]; rto[r, rn[r]] = a[2]
+    }
+  }
+  close(cmd)
+  cmd = "git -C \"" r "\" symbolic-ref --short -q HEAD 2>/dev/null"
+  l = ""; cmd | getline l; close(cmd); rcur[r] = l
+}
+function cwdkey(c) { gsub(/\/\/+/, "/", c); return c }
+function named(b) { return (b ~ /^[0-9a-f]+$/ && length(b) >= 7) ? "(detached)" : b }
+function refbranch(r, t,   i) {
+  if (!(r in rn)) loadref(r)
+  if (rfirst[r] == 0 || t < rfirst[r]) return ""
+  # newest first: the first checkout at or before t
+  for (i = 1; i <= rn[r]; i++) if (rt[r, i] <= t) return named(rto[r, i])
+  if (rn[r] > 0) return named(rfr[r, rn[r]])
+  return rcur[r]
+}
+function project(c,   r) {
+  gsub(/\/\/+/, "/", c)
+  if (c == "") return start
+  r = gitroot(c)
+  if (r != "") return r
+  if (c != home && index(c, home "/") != 1 && (c ~ /^(\/private)?\/tmp(\/|$)/ || c ~ /^(\/private)?\/var\/folders\//)) return (start ~ /^(\/private)?\/(tmp|var\/folders)(\/|$)/ ? "(temp folder)" : start)
+  if (start != "" && start != home && index(c, start "/") == 1) return start
+  return c
+}
+function flush(   n, id) {
+  if (nids == 0) { ntools = 0; split("", tt); return }
+  cmdtext = ""; cmdro = 0; k = kind()
+  for (n = 1; n <= nids; n++) {
+    id = ids[n]
+    kk = k
+    if (ctl[id] != "") {
+      split("", tt); ntools = split(ctl[id], tl, " "); cmdtext = ccmd[id]; cmdro = (id in cro) ? cro[id] : 0
+      for (q = 1; q <= ntools; q++) tt[tl[q]] = 1
+      kk = kind()
+    }
+    printf "C\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\n", id, cts[id], cm[id], ci[id], c5[id], c1[id], cr[id], co[id], cs[id], cb[id], cp[id], csd[id], kk, ced[id] + 0, crt[id] + 0
+  }
+  nids = 0; ntools = 0; split("", tt); split("", ids); split("", lastedit); split("", ctl); split("", ccmd); split("", cro); lastverify = -1; step = 0
+}
+BEGIN { nids = 0; ntools = 0; lastverify = -1; step = 0; start = ""; gsub(/\/\/+/, "/", home); sub(/\/$/, "", home) }
+$1 == "U" {
+  # A slash command you typed (/swap, /checkpoint) counts as using that skill.
+  if (match($4, /<command-name>\/[^<]+<\/command-name>/)) nm["skill\t" substr($4, RSTART + 15, RLENGTH - 15 - 15)]++
+  if ($4 ~ /^[ ]*</ || $4 ~ /^\[Request interrupted/ || $4 == "") next
+  flush(); prompt = $4; next
+}
+$1 == "A" {
+  id = $2; if (id == "") next
+  if (start == "" && $12 != "") { start = $12; gsub(/\/\/+/, "/", start) }
+  if (!(id in cts)) { ids[++nids] = id; cts[id] = $3; co[id] = -1 }
+  if ($9 + 0 > co[id]) {
+    cm[id] = $4; ci[id] = $5; c5[id] = $6; c1[id] = $7; cr[id] = $8; co[id] = $9; cs[id] = $10
+    cp[id] = project($12); csd[id] = ($13 == "1" || atype != "") ? ((atype != "") ? atype : "agent") : "main"
+    # The recorded branch belongs to the folder the session started in; anywhere else
+    # (or when it was not recorded) the repo's reflog says which branch was out.
+    if (!(start in sroot)) sroot[start] = gitroot(start)
+    b = ($11 == "HEAD") ? "" : $11
+    if (root[cwdkey($12)] != "" && (b == "" || root[cwdkey($12)] != sroot[start])) b = refbranch(root[cwdkey($12)], $3 + 0)
+    else if (b == "" && $12 != "" && root[cwdkey($12)] == "") b = "(not a git repo)"
+    cb[id] = b
+  }
+  next
+}
+$1 == "X" {
+  id = $2; name = $3; tool[$4] = name; ses = cs[id]; step++
+  if (name ~ /^mcp__/) { split(name, mp, "__"); tt["mcp"] = 1; nm["mcp\t" mp[2]]++; ctl[id] = ctl[id] " mcp" } else { tt[name] = 1; ctl[id] = ctl[id] " " name }
+  if (name == "Bash" || name == "Monitor") {
+    # Leading "cd somewhere &&" says nothing about the work; a call whose every command
+    # only reads (cat, grep, sed -n, git log...) is exploring, not operating.
+    shcmd = $5; while (sub(/^[ ]*cd [^;&|]*(&&|;)[ ]*/, "", shcmd)) {}
+    ccmd[id] = ccmd[id] " " shcmd
+    if (!(id in cro)) cro[id] = 1
+    if (shcmd !~ /^[ ]*(cat|ls|head|tail|grep|rg|find|wc|echo|pwd|which|jq|sed -n|stat|file|du|diff|git (status|diff|log|show|branch))( |$)/) cro[id] = 0
+  }
+  ntools++
+  if (name == "Skill" && $6 != "") nm["skill\t" $6]++
+  if ((name == "Agent" || name == "Task") && $6 != "") nm["agent\t" $6]++
+  if (name == "Read" && $5 != "") rc[ses "\t" $5]++
+  if (name == "Edit" || name == "Write" || name == "MultiEdit" || name == "NotebookEdit") {
+    ced[id]++
+    f = ($5 == "") ? "-" : $5
+    if ((f in lastedit) && lastverify > lastedit[f]) crt[id]++
+    lastedit[f] = step
+  }
+  if (name == "Bash" && $5 !~ /^[ ]*(cat|ls|head|tail|grep|rg|find|wc|echo|pwd|which|sed -n|git (status|diff|log|show))( |$)/) lastverify = step
+  next
+}
+$1 == "T" {
+  name = ($3 in tool) ? tool[$3] : "?"
+  if (name ~ /^mcp__/) { split(name, mp, "__"); name = "mcp__" mp[2] }
+  tot[name]++; if ($5 == 1) err[name]++
+  if ($4 + 0 > 20000) printf "O\t%s\t%s\t%d\n", $2, name, $4
+  if ($6 + 0 > 0) img[name] += $6
+  next
+}
+$1 == "K" { printf "K\t%s\t%s\t%s\t%s\t%s\n", $2, $3, $4, $5, $6; next }
+$1 == "P" { if (!pr[$3]++) printf "P\t%s\t%s\n", $2, $3; next }
+END {
+  flush()
+  for (x in rc) printf "R\t%s\t%d\n", x, rc[x]
+  for (x in tot) printf "E\t%s\t%d\t%d\n", x, err[x] + 0, tot[x]
+  for (x in nm) printf "N\t%s\t%d\n", x, nm[x]
+  for (x in img) printf "I\t%s\t%d\n", x, img[x]
+}
+AWK
+cat > "$ba" <<'AWK'
+  # Every log's facts in, one Mac's summary out (tab-separated):
+  #   B dim name usd calls ctx out            dim: project, branch (name = project TAB branch), kind, model
+  #   W id usd count aux name                 a waste finding: its cost at API prices, how often, one number, a name
+  #   S session project usd calls maxctx compactions edits retries   (to sfile)
+  #   T usd calls
+  # Calls are deduplicated by message id (the copy with the most output wins), as in insights.
+  function fam(m) { return (m ~ /fable|mythos/) ? "fable" : (m ~ /opus/) ? "opus" : (m ~ /sonnet/) ? "sonnet" : (m ~ /haiku/) ? "haiku" : "other" }
+  function usd(m, a, b5, b1, r, o,   pr, x) {
+    x = price(m, "standard", a + b5 + b1 + r); if (x == "") return 0
+    split(x, pr, " ")
+    return (a * pr[1] + o * pr[2] + b5 * pr[3] + b1 * pr[4] + r * pr[5]) / 1e6
+  }
+  function add(d, k, c, ctx, out) { bu[d "\t" k] += c; bc[d "\t" k]++; bx[d "\t" k] += ctx; bo[d "\t" k] += out }
+  # The account active at time t: the last switch before it (switches arrive in order).
+  function acctat(t,   lo, hi, md) {
+    if (zn == 0) return (acur != "") ? acur : "(unknown)"
+    if (t < zt[1]) return zf[1]
+    lo = 1; hi = zn; while (lo < hi) { md = int((lo + hi + 1) / 2); if (zt[md] <= t) lo = md; else hi = md - 1 }
+    return za[lo]
+  }
+  function isort(arr, len,   i, j, t) { for (i = 2; i <= len; i++) { t = arr[i]; for (j = i - 1; j >= 1 && arr[j] > t; j--) arr[j + 1] = arr[j]; arr[j + 1] = t } }
+  $1 == "C" && $3 >= start && $4 != "<synthetic>" {
+    id = $2
+    if (!(id in o) || $9 > o[id]) {
+      if (!(id in o)) ord[++n] = id
+      ts[id] = $3; m[id] = $4; a[id] = $5; w5[id] = $6; w1[id] = $7; r[id] = $8; o[id] = $9
+      ses[id] = $10; br[id] = $11; pj[id] = $12; sd[id] = $13; kd[id] = $14; ed[id] = $15; rt[id] = $16
+    }
+    next
+  }
+  $1 == "Z0" { acur = $2; next }
+  $1 == "Z" { zt[++zn] = $2 + 0; zf[zn] = $3; za[zn] = $4; next }
+  $1 == "R" { rd[$2 "\t" $3] += $4; next }
+  $1 == "O" { big[$3] += $4; bign[$3]++; next }
+  $1 == "I" { img[$2] += $3; next }
+  $1 == "E" { et[$2] += $4; ee[$2] += $3; next }
+  $1 == "K" && $2 >= start { kn[$3]++; kpre[$3] += $4; kpost[$3] += $5; next }
+  $1 == "N" { used[$2 "\t" $3] += $4; next }
+  END {
+    for (i = 1; i <= n; i++) {
+      id = ord[i]; c = usd(m[id], a[id], w5[id], w1[id], r[id], o[id]); ctx = a[id] + w5[id] + w1[id] + r[id]
+      total += c; calls++
+      p = (pj[id] == "") ? "(unknown)" : pj[id]
+      b = (br[id] == "") ? "(not recorded)" : br[id]
+      add("project", p, c, ctx, o[id]); add("branch", p "\t" b, c, ctx, o[id]); add("kind", kd[id], c, ctx, o[id]); add("model", fam(m[id]), c, ctx, o[id]); add("agent", (sd[id] == "" || sd[id] == "0") ? "main" : sd[id], c, ctx, o[id])
+      ac = acctat(ts[id] + 0); add("account", ac, c, ctx, o[id]); add("pacct", p "\t" ac, c, ctx, o[id]); add("bacct", p "\t" b "\t" ac, c, ctx, o[id])
+      s = ses[id]; sac[s "\t" ac] += c; sq[s, ++sn[s]] = id; scost[s] += c; scalls[s]++; sproj[s] = p; sed[s] += ed[id]; srt[s] += rt[id]
+      if (ctx > maxctx[s]) maxctx[s] = ctx
+      if (!(s in minctx) || ctx < minctx[s]) minctx[s] = ctx
+      # Big context: what the calls over 200k cost, and the part spent re-reading above 200k.
+      if (ctx > 200000) { hc += c; hn++; split(price(m[id], "standard", ctx), pr, " "); hx += (ctx - 200000) * pr[5] / 1e6 }
+      # Paused over 5 minutes, then the whole context written to cache again.
+      if ((s in lastts) && ts[id] - lastts[s] > 300 && (w5[id] + w1[id]) > 50000 && r[id] < (w5[id] + w1[id])) { mc += usd(m[id], 0, w5[id], w1[id], 0, 0); mn++ }
+      lastts[s] = ts[id]
+      if (sd[id] == "main") smain[s] = m[id]
+      if (rt[id] > 0) { rtc += c; rtn += rt[id] }
+      if (fam(m[id]) == "fable") { fc += c; fn++ }
+      hu[int(ts[id] / 3600) * 3600] += c
+    }
+    for (x in hu) printf "Q\t%s\t%.4f\n", x, hu[x]
+    printf "T\t%.4f\t%d\n", total, calls
+    for (k in bu) printf "B\t%s\t%.4f\t%d\t%.0f\t%.0f\n", k, bu[k], bc[k], bx[k], bo[k]
+    printf "W\tbig-context\t%.4f\t%d\t%.4f\t\n", hc, hn, hx
+    printf "W\tcache-rewrite\t%.4f\t%d\t0\t\n", mc, mn
+    # One-hour cache writes pay off only when the session next pauses for 5 to 60 minutes.
+    for (s in sn) for (j = 1; j <= sn[s]; j++) { id = sq[s, j]; if (w1[id] <= 0) continue
+      ok = 0; for (qq = j + 1; qq <= sn[s]; qq++) { g = ts[sq[s, qq]] - ts[sq[s, qq - 1]]; if (g > 300) { ok = (g <= 3600); break } }
+      if (!ok) { h1 += usd(m[id], 0, 0, w1[id], 0, 0) - usd(m[id], 0, w1[id], 0, 0, 0); h1n++ } }
+    printf "W\tone-hour-cache\t%.4f\t%d\t0\t\n", h1, h1n
+    # Fixed setup: the median of the smallest context each session (3+ calls) ever had.
+    ns = 0; for (s in minctx) if (scalls[s] >= 3) mins[++ns] = minctx[s]
+    if (ns > 0) { isort(mins, ns); printf "W\tsetup\t0\t%d\t%d\t\n", ns, mins[int((ns + 1) / 2)] }
+    for (s in scost) if (scost[s] >= 3 && sed[s] == 0) { lw += scost[s]; lwn++ }
+    printf "W\tno-edit-sessions\t%.4f\t%d\t0\t\n", lw, lwn
+    for (s in kn) { kall += kn[s]; if (kn[s] >= 3) kk++ }
+    printf "W\tcompactions\t0\t%d\t%d\t\n", kall, kk
+    # What compacting cost (estimated, the summary call is not in the log): the whole
+    # context read once, the summary written out, then cached again by the next call.
+    for (s in kn) if (s in scost) { mm = (s in smain) ? smain[s] : m[sq[s, 1]]
+      kc += usd(mm, 0, 0, 0, kpre[s], kpost[s]) + usd(mm, 0, kpost[s], 0, 0, 0) }
+    printf "W\tcompaction-cost\t%.4f\t%d\t0\t\n", kc, kall
+    printf "W\tretries\t%.4f\t%d\t0\t\n", rtc, rtn
+    printf "W\tfable\t%.4f\t%d\t0\t\n", fc, fn
+    for (x in rd) if (rd[x] >= 3) { dn += rd[x] - 1; df++ }
+    printf "W\trepeat-reads\t0\t%d\t%d\t\n", df, dn
+    for (x in rd) { split(x, q, "\t"); if (q[2] ~ /\/(node_modules|\.git|dist|build|__pycache__|\.next|\.nuxt|coverage|\.cache|\.venv|venv)\//) jn += rd[x] }
+    printf "W\tjunk-reads\t0\t%d\t0\t\n", jn
+    for (t in big) printf "W\tbig-output\t0\t%d\t%d\t%s\n", bign[t], big[t], t
+    for (t in img) printf "W\timages\t0\t%d\t0\t%s\n", img[t], t
+    for (t in et) if (et[t] >= 10 && ee[t] / et[t] >= 0.2) printf "W\ttool-errors\t0\t%d\t%d\t%s\n", ee[t], et[t], t
+    for (x in used) printf "U\t%s\t%d\n", x, used[x]
+    # Each session's accounts, the costliest first ("work,personal").
+    for (x in sac) { split(x, q, "\t"); if (!(q[1] in sacl) || sac[x] > sacb[q[1]]) { sacl[q[1]] = q[2] (q[1] in sacl ? "," sacl[q[1]] : ""); sacb[q[1]] = sac[x] } else sacl[q[1]] = sacl[q[1]] "," q[2] }
+    for (s in scost) printf "S\t%s\t%s\t%.4f\t%d\t%d\t%d\t%d\t%d\t%s\n", s, sproj[s], scost[s], scalls[s], maxctx[s], kn[s] + 0, sed[s], srt[s], sacl[s] > sfile
+  }
+AWK
+# Each log's facts are kept (BD/<key>.f6; the number goes up when the facts change) and read again only when the log changed.
+IDX="$BD/index.tsv"; touch "$IDX"
+find "$HOME/.claude/projects" -name '*.jsonl' -type f -mtime "-$((DAYS + 1))" -exec stat -f '%m %z%t%N' {} + 2>/dev/null > "$list"
+awk -F '\t' -v bd="$BD" '
+  FILENAME == ARGV[1] { k[$1] = $2; next }
+  { p = $2; mt = $1
+    if (!(p in k)) { print "N\t" mt "\t" p; next }
+    key = k[p]; cur = ""; f = bd "/" key ".m"
+    if ((getline cur < f) <= 0) cur = ""; close(f)
+    t = bd "/" key ".f6"
+    if (cur != mt || (getline x < t) < 0) print "C\t" mt "\t" p "\t" key
+    else print "K\t" mt "\t" p "\t" key
+    close(t) }' "$IDX" "$list" > "$todo"
+grep '^N' "$todo" | while IFS="$(printf '\t')" read -r _ meta f; do
+  key=$(printf '%s' "$f" | /usr/bin/shasum | cut -c1-20)
+  [ -n "$key" ] || continue
+  printf '%s\t%s\n' "$f" "$key" >> "$IDX"
+  if [ "$meta" = "$(cat "$BD/$key.m" 2>/dev/null)" ] && [ -f "$BD/$key.f6" ]; then
+    printf 'K\t%s\t%s\t%s\n' "$meta" "$f" "$key"
+  else
+    printf 'C\t%s\t%s\t%s\n' "$meta" "$f" "$key"
+  fi
+done > "$todo.n"
+grep -v '^N' "$todo" >> "$todo.n"; mv "$todo.n" "$todo"
+grep '^C' "$todo" | while IFS="$(printf '\t')" read -r _ meta f key; do
+  # A subagent's log: its agent type is in the meta file beside it.
+  at=""; case "$f" in */subagents/*) at=$(jq -r '.agentType // empty' "${f%.jsonl}.meta.json" 2>/dev/null); [ -n "$at" ] || at=agent;; esac
+  /usr/bin/grep -E '"type":"(assistant|user|pr-link)"|"subtype":"compact_boundary"' "$f" 2>/dev/null | jq -R -r '
+  def ts: (.timestamp // "") | sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch 0;
+  (fromjson? // empty) | . as $l | (.sessionId // "") as $s |
+  if .type == "assistant" and (.message.usage | type) == "object" then
+    .message.usage as $u | ($u.cache_creation // null) as $cc |
+    ["A", (.message.id // .requestId // ""), ts, (.message.model // "unknown"), ($u.input_tokens // 0),
+     (if $cc != null then ($cc.ephemeral_5m_input_tokens // 0) else ($u.cache_creation_input_tokens // 0) end),
+     (if $cc != null then ($cc.ephemeral_1h_input_tokens // 0) else 0 end),
+     ($u.cache_read_input_tokens // 0), ($u.output_tokens // 0), $s, (.gitBranch // ""), (.cwd // ""),
+     (if .isSidechain == true then 1 else 0 end)],
+    (.message.content[]? | select(type == "object" and .type == "tool_use")
+      | ["X", ($l.message.id // ""), (.name // ""), (.id // ""),
+         ((.input.file_path // .input.notebook_path // .input.command // "") | tostring | .[0:200]),
+         ((.input.subagent_type // .input.skill // "") | tostring)])
+  elif .type == "user" then
+    if (.message.content | type) == "string" then
+      (if .isCompactSummary == true then empty else ["U", ts, $s, (.message.content | .[0:400])] end)
+    else
+      (.message.content[]? | select(type == "object") |
+        if .type == "tool_result" then ["T", $s, (.tool_use_id // ""), (if (.content | type) == "string" then (.content | length) else ([.content[]? | select(type == "object" and .type == "text") | (.text // "") | length] | add // 0) end), (if .is_error == true then 1 else 0 end), ([.content[]? | select(type == "object" and .type == "image")] | length)]
+        elif .type == "text" then ["U", ($l | ts), $s, ((.text // "") | .[0:400])]
+        else empty end)
+    end
+  elif .type == "system" then ["K", ts, $s, (.compactMetadata.preTokens // 0), (.compactMetadata.postTokens // 0), (.compactMetadata.trigger // "")]
+  elif .type == "pr-link" then ["P", $s, (.prUrl // "")]
+  else empty end
+  | map(tostring | gsub("[\t\r\n]+"; " ")) | @tsv' 2>/dev/null | awk -F '\t' -v home="$HOME" -v atype="$at" -f "$fa" > "$BD/$key.f6.tmp.$$" && mv "$BD/$key.f6.tmp.$$" "$BD/$key.f6" && printf '%s\n' "$meta" > "$BD/$key.m"
+  rm -f "${BD:?}/${key:?}.f6.tmp.$$"
+done
+# Paths in this home folder are sent as ~/..., so the same folder matches on every Mac.
+{
+printf 'M\t%s\n' "$(scutil --get LocalHostName 2>/dev/null || hostname -s)"
+printf 'T0\t%s\n' "$now"
+# Which account each call was billed to: cswap logs every switch on this Mac
+# ("Switched from account 3 to 2", local time); before the first one, the account it
+# switched from; with none at all, the account active now.
+offs=$(date +%z | awk '{ s = (substr($0, 1, 1) == "-") ? -1 : 1; print s * (substr($0, 2, 2) * 3600 + substr($0, 4, 2) * 60) }')
+{ jq -r '(.activeAccountNumber // "" | tostring) as $n | (.accounts[$n] // {}) as $a
+    | "Z0\t" + (($a.alias // "") | if . == "" then (($a.email // "") | split("@")[0]) else . end)' "$SR/sequence.json" 2>/dev/null
+  {
+  # Every rotation, oldest first, then the active account the week readings saw
+  # change (they also catch switches the log never recorded, a little late).
+  { for i in 9 8 7 6 5 4 3 2 1; do [ -f "$SR/claude-swap.log.$i" ] && /usr/bin/grep -h 'Switched from account' "$SR/claude-swap.log.$i"; done
+    /usr/bin/grep -h 'Switched from account' "$SR/claude-swap.log"; } 2>/dev/null | jq -R -r --argjson off "${offs:-0}" --slurpfile q "$SR/sequence.json" '
+    def nm($n): ($q[0].accounts[$n] // {}) as $a | ($a.alias // "") | if . == "" then (($a.email // "") | split("@")[0] | if . == "" then "account " + $n else . end) else . end;
+    capture("^(?<t>[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8}),[0-9]+ .*Switched from account (?<a>[0-9]+) to (?<b>[0-9]+)")?
+    | ["Z", ((.t | strptime("%Y-%m-%d %H:%M:%S") | mktime) - $off), nm(.a), nm(.b)] | @tsv' 2>/dev/null
+  jq -R -s -r '[split("\n")[] | fromjson? | select(type == "object" and .active == true and (.acct | type) == "string" and (.ts | type) == "string")
+      | {t: (.ts | sub("\\.[0-9]+"; "") | try fromdateiso8601 catch 0), a: .acct}] | sort_by(.t)
+    | . as $r | range(1; length) | select($r[.].a != $r[. - 1].a) | ["Z", $r[.].t, $r[. - 1].a, $r[.].a] | @tsv' "$SR/usage-history.jsonl" 2>/dev/null
+  } | sort -t "$(printf '\t')" -k2,2n
+  cut -f4 "$todo" | awk -v bd="$BD" '{ f = bd "/" $0 ".f6"; while ((getline l < f) > 0) print l; close(f) }'
+} | awk -F '\t' -v start="$start" -v sfile="$sf" "$PRICE_AWK"" $(cat "$ba")" > "$out"
+cat "$out"
+sort -t "$(printf '\t')" -k4,4gr "$sf" | head -n 25
+# This Mac's setup, for the checks that need it: what is installed (to find what is
+# never used), the memory and CLAUDE.md files loaded into every session, and the
+# auto-compact window.
+for d in "$HOME/.claude/skills"/*/; do [ -f "$d/SKILL.md" ] && printf 'G\tskill\t%s\t0\n' "$(basename "$d")"; done
+for f in "$HOME/.claude/agents"/*.md; do [ -f "$f" ] && printf 'G\tagent\t%s\t0\n' "$(basename "$f" .md)"; done
+for f in "$HOME/.claude/commands"/*.md; do [ -f "$f" ] && printf 'G\tcommand\t%s\t0\n' "$(basename "$f" .md)"; done
+jq -r '[(.mcpServers // {} | keys[]), (.projects // {} | to_entries[] | .value.mcpServers // {} | keys[])] | unique[] | "G\tmcp\t\(.)\t0"' "$HOME/.claude.json" 2>/dev/null
+for f in "$HOME/.claude/CLAUDE.md" "$HOME/.claude/projects"/*/memory/MEMORY.md; do
+  [ -f "$f" ] && printf 'G\tfile\t%s\t%s\n' "$f" "$(wc -c < "$f" | tr -d ' ')"
+done
+awk -F '\t' '$1 == "B" && $2 == "project" { print $3 }' "$out" | while IFS= read -r p; do
+  [ -f "$p/CLAUDE.md" ] && printf 'G\tfile\t%s\t%s\n' "$p/CLAUDE.md" "$(wc -c < "$p/CLAUDE.md" | tr -d ' ')"
+done
+w=$(jq -r '.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW // .autoCompactWindow // ([.modelSettings // {} | .[] | .autoCompactWindow? | numbers] | max) // empty' "$HOME/.claude/settings.json" 2>/dev/null)
+printf 'G\tautocompact\t%s\t0\n' "${w:-default}"
+# Codex sessions: tokens (Codex logs no prices) and the Codex week % as last seen.
+find "$HOME/.codex/sessions" -name 'rollout-*.jsonl' -type f -mtime "-$((DAYS + 1))" 2>/dev/null | while IFS= read -r f; do
+  /usr/bin/grep -E '"type":"(session_meta|turn_context)"|"token_count"' "$f" 2>/dev/null | jq -R -s -r --argjson cut "$start" '
+    [split("\n")[] | fromjson? | select(type == "object")] as $l
+    | ([$l[] | select(.type == "session_meta") | .payload][0] // {}) as $m
+    | ([$l[] | select(.payload.type == "token_count" and .payload.info != null) | .payload] | last) as $t
+    | ((($m.timestamp // ([$l[] | .timestamp] | first) // "") | sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch 0)) as $ts
+    | select($t != null and $ts >= $cut)
+    | ([$l[] | select(.type == "turn_context") | .payload.model // empty] | group_by(.) | max_by(length) | first // "codex") as $model
+    | ["D", $ts, ($m.cwd // ""), $model, ($t.info.total_token_usage.input_tokens // 0), ($t.info.total_token_usage.cached_input_tokens // 0),
+       ($t.info.total_token_usage.output_tokens // 0), ($t.rate_limits.primary.used_percent // "")] | @tsv' 2>/dev/null
+done | while IFS="$(printf '\t')" read -r _ ts cwd model ci cc co wp; do
+  r="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)"; r="${r#/private}"
+  printf 'D\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$ts" "${r:-$cwd}" "$model" "$ci" "$cc" "$co" "$wp"
+done
+# The week % readings, to learn what 1% of a week is worth in usage.
+jq -R -r --argjson cut "$start" 'fromjson? | select(type == "object" and (.ts | type) == "string" and .acct != null)
+  | ((.ts | sub("\\.[0-9]+"; "") | try fromdateiso8601 catch 0)) as $t | select($t >= $cut)
+  | ["H", $t, .acct, (if .active == true then 1 else 0 end), (.w // ""), ((.resetsAt // "") | .[0:16])] | @tsv' "$SR/usage-history.jsonl" 2>/dev/null
+} | awk -v h="$HOME" 'BEGIN { FS = OFS = "\t"; gsub(/\/\/+/, "/", h); sub(/\/$/, "", h); n = length(h) }
+  { for (i = 2; i <= NF; i++) if (index($i, h) == 1 && (length($i) == n || substr($i, n + 1, 1) == "/")) $i = "~" substr($i, n + 1); print }'
+echo END
+EOF
+}
+
+# burn fix [list|apply <id>|undo <id>]: the fixes burn can make on this Mac, each with
+# an undo and a before/after number. Every change is journaled in burn-fixes.jsonl
+# with what it replaced, so undo puts back exactly that.
+#   skill:<name>       park a skill unused in 14 days (moved to parked/skills, not deleted)
+#   autocompact:<N>    set the auto-compact window to N tokens wherever it is set
+BF_LOG="$STATE_ROOT/burn-fixes.jsonl"
+BF_PARK="$STATE_ROOT/parked/skills"
+
+_bf_metric() { # <fix id> → the number that fix should move, from the last 14-day burn
+  local b="$STATE_ROOT/cache/burn.14.json"
+  case "$1" in
+    skill:*) jq -r '[.waste[] | select(.id == "setup") | .aux][0] // empty' "$b" 2>/dev/null;;
+    autocompact:*) jq -r '[.waste[] | select(.id == "big-context") | .usd][0] as $u | if (.totalUsd // 0) > 0 and $u != null then ($u / .totalUsd * 100 | floor) else empty end' "$b" 2>/dev/null;;
+  esac
+}
+
+_bf_active() { # <fix id> → 0 when applied and not undone
+  [ -f "$BF_LOG" ] || return 1
+  [ "$(jq -r --arg id "$1" 'select(.id == $id) | .action' "$BF_LOG" 2>/dev/null | tail -1)" = apply ]
+}
+
+cmd_burn_fix() {
+  local act="${1:-list}" id="${2:-}" me name n s prev now before cur
+  me="$(_mac_name)"; now="$(date +%s)"
+  case "$act" in
+    list)
+      [ -f "$STATE_ROOT/cache/burn.14.json" ] || { echo "Run swap-guard burn first (it finds what to fix)." >&2; return 1; }
+      echo "Fixes for this Mac ($me), from the last 14 days:"
+      jq -r --arg me "$me" '.unused[]? | select(.mac == $me and .kind == "skill") | "skill:\(.name)\tpark this skill (unused in 14 days; undo brings it back)"' "$STATE_ROOT/cache/burn.14.json" 2>/dev/null \
+        | while IFS="$(printf '\t')" read -r fid what; do
+            case "$fid" in skill:checkpoint|skill:handoff|skill:swap) continue;; esac   # the kit's own
+            _bf_active "$fid" || printf '  %s  %s\n' "$fid" "$what"; done
+      cur="$(jq -r --arg me "$me" '[.macs[] | select(.name == $me) | .autoCompact][0] // "default"' "$STATE_ROOT/cache/burn.14.json" 2>/dev/null)"
+      before="$(_bf_metric autocompact:x)"
+      case "$cur" in ''|*[!0-9]*) :;; *) [ "$cur" -gt 300000 ] && [ "${before:-0}" -ge 20 ] && ! _bf_active autocompact:300000 &&
+        printf '  autocompact:300000  compact at 300k instead of %sk (%s%% of usage was calls over 200k)\n' "$((cur / 1000))" "$before";; esac
+      if [ -f "$BF_LOG" ]; then
+        echo; echo "Applied here:"
+        jq -sr --argjson now "$now" 'group_by(.id) | map(last) | map(select(.action == "apply"))[]
+          | "\(.id)\tsince \(.ts | strflocaltime("%b %-d"))\tbefore \(.before // "?")\t\(.metric)\t\(((($now - .ts) / 86400) | floor)) days measured"' "$BF_LOG" 2>/dev/null \
+          | while IFS="$(printf '\t')" read -r fid since b metric days; do
+              cur="$(_bf_metric "$fid")"
+              printf '  %s  %s  %s: %s, now %s%s\n' "$fid" "$since" "$metric" "${b#before }" "${cur:-?}" "$([ "${days% days measured}" -lt 14 ] 2>/dev/null && echo " (the 14-day number is fully after the fix in $((14 - ${days% days measured})) days)")"
+            done
+      fi
+      return 0;;
+    apply|undo) [ -n "$id" ] || { echo "usage: swap-guard burn fix $act <id>  (see: swap-guard burn fix list)" >&2; return 2; };;
+    *) echo "usage: swap-guard burn fix [list|apply <id>|undo <id>]" >&2; return 2;;
+  esac
+  mkdir -p "$STATE_ROOT" || return 1
+  case "$act:$id" in
+    apply:skill:*)
+      name="${id#skill:}"; case "$name" in ''|*/*|.*) echo "burn fix: bad skill name" >&2; return 2;; esac
+      case "$name" in checkpoint|handoff|swap) echo "burn fix: $name is part of overclaude; it stays" >&2; return 1;; esac
+      [ -d "$HOME/.claude/skills/$name" ] || { echo "burn fix: no skill named $name here" >&2; return 1; }
+      [ -e "$BF_PARK/$name" ] && { echo "burn fix: $name is already parked" >&2; return 1; }
+      before="$(_bf_metric "$id")"
+      mkdir -p "$BF_PARK" && mv "$HOME/.claude/skills/$name" "$BF_PARK/$name" || return 1
+      jq -cn --arg id "$id" --argjson ts "$now" --arg b "$before" '{id:$id, action:"apply", ts:$ts, before:($b|tonumber? // null), metric:"setup tokens per session"}' >> "$BF_LOG"
+      echo "Parked $name (moved to $BF_PARK). New sessions start without it. Undo: swap-guard burn fix undo $id";;
+    undo:skill:*)
+      name="${id#skill:}"; case "$name" in ''|*/*|.*) echo "burn fix: bad skill name" >&2; return 2;; esac
+      [ -d "$BF_PARK/$name" ] || { echo "burn fix: $name is not parked" >&2; return 1; }
+      [ -e "$HOME/.claude/skills/$name" ] && { echo "burn fix: a skill named $name exists again; left both alone" >&2; return 1; }
+      mv "$BF_PARK/$name" "$HOME/.claude/skills/$name" || return 1
+      jq -cn --arg id "$id" --argjson ts "$now" '{id:$id, action:"undo", ts:$ts}' >> "$BF_LOG"
+      echo "Brought $name back.";;
+    apply:autocompact:*)
+      n="${id#autocompact:}"; case "$n" in ''|*[!0-9]*) echo "burn fix: autocompact needs a token count" >&2; return 2;; esac
+      [ "$n" -ge 100000 ] || { echo "burn fix: below 100k compacts too often to help" >&2; return 2; }
+      s="$HOME/.claude/settings.json"; [ -f "$s" ] || printf '{}\n' > "$s"
+      _bf_active "$id" && { echo "burn fix: already applied" >&2; return 1; }
+      # An env setting wins over the one this changes: say so instead of changing nothing.
+      if [ -n "$(jq -r '.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW // empty' "$s" 2>/dev/null)" ]; then
+        echo "burn fix: CLAUDE_CODE_AUTO_COMPACT_WINDOW is set under env in $s and takes priority; change it there instead" >&2; return 1
+      fi
+      # What it replaces: the top-level setting and each per-model one that is set.
+      prev="$(jq -c '{top: .autoCompactWindow, models: ((.modelSettings // {}) | with_entries(select(.value | type == "object" and has("autoCompactWindow"))) | map_values(.autoCompactWindow))}' "$s")" || return 1
+      before="$(_bf_metric "$id")"
+      jq --argjson n "$n" 'if ((.modelSettings // {}) | map(select(type == "object" and has("autoCompactWindow"))) | length) > 0
+          then .modelSettings |= with_entries(if (.value | type == "object" and has("autoCompactWindow")) then .value.autoCompactWindow = $n else . end)
+          else . end
+        | if has("autoCompactWindow") or ((.modelSettings // {}) | map(select(type == "object" and has("autoCompactWindow"))) | length) == 0 then .autoCompactWindow = $n else . end' \
+        "$s" > "$s.bf.$$" && mv "$s.bf.$$" "$s" || return 1
+      jq -cn --arg id "$id" --argjson ts "$now" --arg b "$before" --argjson p "$prev" '{id:$id, action:"apply", ts:$ts, before:($b|tonumber? // null), metric:"% of usage in calls over 200k", prev:$p}' >> "$BF_LOG"
+      echo "Auto-compact set to ${n} tokens in $s (new sessions; running ones keep theirs). Undo: swap-guard burn fix undo $id";;
+    undo:autocompact:*)
+      _bf_active "$id" || { echo "burn fix: $id is not applied" >&2; return 1; }
+      s="$HOME/.claude/settings.json"
+      prev="$(jq -c --arg id "$id" 'select(.id == $id and .action == "apply") | .prev' "$BF_LOG" | tail -1)"
+      [ -n "$prev" ] && [ "$prev" != "null" ] || { echo "burn fix: no earlier value recorded for $id" >&2; return 1; }
+      jq --argjson p "$prev" '(if $p.top == null then del(.autoCompactWindow) else .autoCompactWindow = $p.top end)
+        | reduce ($p.models | to_entries[]) as $e (.; .modelSettings[$e.key].autoCompactWindow = $e.value)
+        | if $p.models == {} and (.modelSettings | type) == "object" then .modelSettings |= with_entries(.value |= (if type == "object" then del(.autoCompactWindow) else . end)) else . end' \
+        "$s" > "$s.bf.$$" && mv "$s.bf.$$" "$s" || { rm -f "$s.bf.$$"; return 1; }
+      jq -cn --arg id "$id" --argjson ts "$now" '{id:$id, action:"undo", ts:$ts}' >> "$BF_LOG"
+      echo "Auto-compact put back as it was.";;
+    *) echo "burn fix: unknown fix $id (see: swap-guard burn fix list)" >&2; return 2;;
+  esac
+}
+
+# burn [--days N] [--cached|--fresh] [--text]: where the usage goes, on every Mac —
+# by project, branch, kind of work and model, the costliest sessions, and the waste
+# checks (cached for 10 min in cache/burn.N.json while every Mac answered).
+cmd_burn() {
+  local days=14 cached=0 fresh=0 text=0 cache d h raw script pids=""
+  [ "${1:-}" = fix ] && { shift; cmd_burn_fix "$@"; return; }
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --days) days="${2:-}"; shift;;
+      --cached) cached=1;;
+      --fresh) fresh=1;;
+      --text) text=1;;
+      *) echo "usage: swap-guard burn [--days N] [--cached|--fresh] [--text]" >&2; return 2;;
+    esac
+    shift
+  done
+  case "$days" in ''|*[!0-9]*) echo "burn: --days must be a whole number" >&2; return 2;; esac
+  [ "$days" -ge 1 ] && [ "$days" -le 60 ] || days=14
+  cache="$STATE_ROOT/cache/burn.$days.json"
+  if [ -f "$cache" ] && jq -e --argjson d "$days" '.days == $d' "$cache" >/dev/null 2>&1; then
+    if [ "$cached" -eq 1 ] || { [ "$fresh" -eq 0 ] && [ -z "$(find "$cache" -mmin +10 2>/dev/null)" ] \
+       && jq -e '[.macs[]? | select(.answered == false)] | length == 0' "$cache" >/dev/null 2>&1; }; then
+      _burn_out "$cache" "$text"; return 0
+    fi
+  fi
+  [ "$cached" -eq 1 ] && { echo '{"error":"no-cache"}'; return 1; }
+  mkdir -p "$STATE_ROOT/cache" || return 1
+  d="$(mktemp -d "${TMPDIR:-/tmp}/oc-burn.XXXXXX")" || return 1
+  script="$(_burn_script "$days")"
+  printf '%s\n' "$(_mac_name)" > "$d/0.name"
+  ( printf '%s\n' "$script" | bash -s > "$d/0.raw" 2>/dev/null ) &
+  pids="$!"
+  local n=1
+  for h in $(_fleet_hosts); do
+    printf '%s\n' "$h" > "$d/$n.name"
+    ( printf '%s\n' "$script" | SWAP_FLEET_TIMEOUT=8 _fleet_ssh "$h" bash -s > "$d/$n.raw" 2>/dev/null ) &
+    pids="$pids $!"
+    n=$((n + 1))
+  done
+  local waited=0 limit="${SWAP_INSIGHTS_DEADLINE:-300}" p alive
+  while :; do
+    alive=0; for p in $pids; do kill -0 "$p" 2>/dev/null && alive=1; done
+    [ "$alive" -eq 0 ] && break
+    if [ "$waited" -ge "$limit" ]; then for p in $pids; do _fleet_kill_tree "$p"; done; break; fi
+    sleep 1; waited=$((waited + 1))
+  done
+  wait 2>/dev/null
+  raw=""
+  local f base name keep="$STATE_ROOT/cache/burn-macs"
+  mkdir -p "$keep"
+  for f in "$d"/*.raw; do
+    base="${f%.raw}"; name="$(cat "$base.name" 2>/dev/null | tr -cd 'A-Za-z0-9._-')"
+    [ -n "$name" ] || continue
+    if [ "$(tail -n 1 "$f" 2>/dev/null)" = END ]; then
+      cp "$f" "$keep/$name.$days.raw" 2>/dev/null
+    elif [ -s "$keep/$name.$days.raw" ]; then
+      cp "$keep/$name.$days.raw" "$f"; raw="${raw}${name}	X
+"
+    else
+      raw="${raw}${name}	X
+"; continue
+    fi
+    raw="$raw$(awk -F '\t' -v m="$name" '$1 != "M" && $1 != "END" { print m "\t" $0 }' "$f")
+"
+  done
+  rm -rf "${d:?}"
+  # What 1% of a week is worth in usage: each hour's usage goes to the account its Mac
+  # had active (from the week readings), then is set against how far each account's
+  # week % rose between readings in the same week (no reset, not at 100%).
+  local cal
+  cal="$(printf '%s' "$raw" | awk -F '\t' '$2 == "H" { print $3 "\t" $0 } $2 == "Q" { print ($3 + 1800) "\t" $0 }' | sort -t "$(printf '\t')" -k1,1n \
+    | awk -F '\t' '
+      $3 == "H" && $6 == 1 { cur[$2] = $5; curt[$2] = $4 }
+      $3 == "Q" { if (($2 in cur) && $1 - curt[$2] < 10800) cum[cur[$2]] += $5; next }
+      $3 == "H" && $7 != "" { a = $5; t = $4
+        if ((a in pt) && t == pt[a]) next
+        if ((a in pt) && $8 == pr[a] && $7 + 0 >= pw[a] && $7 + 0 < 100 && t - pt[a] <= 21600) { dw[a] += $7 - pw[a]; du[a] += cum[a] - pc[a] }
+        pt[a] = t; pw[a] = $7 + 0; pr[a] = $8; pc[a] = cum[a] }
+      END { for (a in dw) printf "%s\t%.2f\t%.2f\n", a, dw[a], du[a] }')"
+  printf '%s' "$raw" | jq -R -s -c --argjson days "$days" --argjson now "$(date +%s)" --arg cal "$cal" '
+    def num: tonumber? // 0;
+    def top($k): sort_by(-.usd) | .[:$k];
+    def sumrows: {usd: (map(.usd) | add // 0), calls: (map(.calls) | add // 0), ctx: (map(.ctx) | add // 0), out: (map(.out) | add // 0)}
+      | . + {avgCtx: (if .calls > 0 then (.ctx / .calls | floor) else 0 end)} | del(.ctx);
+    split("\n") | map(select(. != "") | split("\t")) as $l
+    | [$l[] | select(.[1] == "B" and .[2] == "pacct") | {mac: .[0], name: .[3], acct: .[4], usd: (.[5] | num), calls: (.[6] | num)}] as $pa
+    | [$l[] | select(.[1] == "B" and .[2] == "bacct") | {mac: .[0], name: .[3], branch: .[4], acct: .[5], usd: (.[6] | num), calls: (.[7] | num)}] as $ba
+    | def where($rows): $rows | group_by(.mac + "\t" + .acct) | map({mac: .[0].mac, acct: .[0].acct, usd: (map(.usd) | add), calls: (map(.calls) | add)}) | sort_by(-.usd);
+    [$l[] | select(.[1] == "B" and .[2] != "pacct" and .[2] != "bacct") | if .[2] == "branch"
+        then {mac: .[0], dim: "branch", name: .[3], branch: .[4], usd: (.[5] | num), calls: (.[6] | num), ctx: (.[7] | num), out: (.[8] | num)}
+        else {mac: .[0], dim: .[2], name: .[3], usd: (.[4] | num), calls: (.[5] | num), ctx: (.[6] | num), out: (.[7] | num)} end] as $b
+    | [$l[] | select(.[1] == "W") | {mac: .[0], id: .[2], usd: (.[3] | num), count: (.[4] | num), aux: (.[5] | num), name: (.[6] // "")}] as $w
+    | [$l[] | select(.[1] == "G") | {mac: .[0], kind: .[2], name: .[3], val: .[4]}] as $g
+    | [$l[] | select(.[1] == "U") | {mac: .[0], kind: .[2], name: .[3], n: (.[4] | num)}] as $u
+    | def dim($d): [$b[] | select(.dim == $d)] | group_by(.name) | map({name: .[0].name, macs: (map(.mac) | unique)} + sumrows) | top(30);
+    {days: $days, generatedAt: $now,
+     totalUsd: ([$l[] | select(.[1] == "T") | .[2] | num] | add // 0),
+     calls: ([$l[] | select(.[1] == "T") | .[3] | num] | add // 0),
+     macs: ([$l[] | .[0]] | unique | map(. as $m | {name: $m,
+        answered: ([$l[] | select(.[0] == $m and .[1] == "X")] | length == 0),
+        readAt: ([$l[] | select(.[0] == $m and .[1] == "T0") | .[2] | num] | first // null),
+        usd: ([$l[] | select(.[0] == $m and .[1] == "T") | .[2] | num] | add // 0),
+        autoCompact: ([$g[] | select(.mac == $m and .kind == "autocompact") | .name] | first // null)})),
+     byProject: (dim("project") | map(.name as $n | . + {where: where([$pa[] | select(.name == $n)])})),
+     byAccount: dim("account"), byKind: dim("kind"), byModel: dim("model"), byAgent: dim("agent"),
+     # Codex: tokens per project (no prices in its logs) and its week % as last seen.
+     codex: ([$l[] | select(.[1] == "D") | {mac: .[0], ts: (.[2] | num), project: .[3], model: .[4], input: (.[5] | num), cached: (.[6] | num), output: (.[7] | num), week: .[8]}] as $d
+        | if ($d | length) == 0 then null else
+          {sessions: ($d | length), input: ([$d[].input] | add), cached: ([$d[].cached] | add), output: ([$d[].output] | add),
+           weekPct: ([$d[] | select(.week != "")] | sort_by(.ts) | last | .week | num? // null),
+           byProject: ($d | group_by(.project) | map({name: .[0].project, sessions: length, input: ([.[].input] | add), output: ([.[].output] | add)}) | sort_by(-.input))} end),
+     byBranch: ([$b[] | select(.dim == "branch")] | group_by(.name + "\t" + .branch)
+        | map({project: .[0].name, branch: .[0].branch, macs: (map(.mac) | unique)} + sumrows) | top(40)
+        | map(.project as $p | .branch as $r | . + {where: where([$ba[] | select(.name == $p and .branch == $r)])})),
+     sessions: ([$l[] | select(.[1] == "S") | {mac: .[0], session: .[2], project: .[3], usd: (.[4] | num), calls: (.[5] | num),
+        maxCtx: (.[6] | num), compactions: (.[7] | num), edits: (.[8] | num), retries: (.[9] | num),
+        accounts: ((.[10] // "") | split(",") | map(select(. != "")))}] | top(25)),
+     # Waste: summed across Macs (the fixed setup takes the largest Mac median).
+     waste: ($w | group_by(.id + "\t" + .name) | map({id: .[0].id, name: .[0].name, usd: (map(.usd) | add), count: (map(.count) | add),
+        aux: (if .[0].id == "setup" then (map(.aux) | max) else (map(.aux) | add) end), macs: (map(.mac) | unique)})
+        | sort_by(-.usd, -.count)),
+     # Installed on a Mac but never used there in this period.
+     unused: ([$g[] | select(.kind == "skill" or .kind == "agent" or .kind == "command" or .kind == "mcp")] | map(. as $x
+        | select([$u[] | select(.mac == $x.mac and .kind == $x.kind and (.name == $x.name or (.name | endswith(":" + $x.name))))] | length == 0)
+        | {mac, kind, name})),
+     used: ($u | group_by(.kind + "\t" + .name) | map({kind: .[0].kind, name: .[0].name, n: (map(.n) | add)}) | sort_by(-.n)),
+     files: ([$g[] | select(.kind == "file") | {mac, path: .name, bytes: (.val | num)}] | sort_by(-.bytes)),
+     # Usage per 1% of a week, pooled over accounts whose week rose at least 10 points.
+     week: ($cal | split("\n") | map(select(. != "") | split("\t") | {acct: .[0], pct: (.[1] | num), usd: (.[2] | num)})
+        | map(select(.pct > 0) | . + {usdPerPct: (.usd / .pct)}) as $a
+        | ([$a[] | select(.pct >= 10 and .usd > 0)]) as $ok
+        | {accounts: $a, usdPerPct: (if ($ok | length) > 0 and ([$ok[].pct] | add) > 0 then (([$ok[].usd] | add) / ([$ok[].pct] | add)) else null end)})}' > "$cache.tmp.$$" 2>/dev/null
+  if jq -e '.macs' "$cache.tmp.$$" >/dev/null 2>&1; then mv "$cache.tmp.$$" "$cache"; _burn_out "$cache" "$text"
+  else rm -f "${cache:?}.tmp.$$"; echo '{"error":"burn-failed"}'; return 1; fi
+}
+
+_burn_out() { # _burn_out <json file> <text 0|1>
+  [ "$2" -eq 1 ] || { cat "$1"; return 0; }
+  jq -r '
+    def usd: (. * 100 | round / 100) as $v | "$" + ($v | tostring);
+    def k: if . >= 1000000 then ((. / 100000 | round) / 10 | tostring) + "M" elif . >= 1000 then ((. / 1000 | round) | tostring) + "k" else (. | tostring) end;
+    def pct($t): if $t > 0 then ((. / $t * 100 | round) | tostring) + "%" else "-" end;
+    def pad($n): tostring | if length >= $n then .[:$n] else . + (" " * ($n - length)) end;
+    def lpad($n): tostring | if length >= $n then . else (" " * ($n - length)) + . end;
+    .totalUsd as $t | (if (.week.usdPerPct // 0) > 0 then .week.usdPerPct else null end) as $pp
+    | def wk: if $pp then ((. / $pp / 100 * 10 | round) / 10 | tostring) + " wk" else "" end;
+    "Usage burn, last \(.days) days, \(.macs | map(.name + (if .answered then "" else " (not answering)" end)) | join(", ")): \($t | usd) at API prices, \(.calls) calls",
+      (if $pp then "That is \(($t / $pp / 100 * 10 | round) / 10) weeks of one account (1% of a week = \($pp | usd), measured on \(.week.accounts | length) accounts from the week % readings)" else "Not enough week % readings yet to turn this into account-weeks" end),
+      "",
+      "By project",
+      (.byProject[:10][] | "  " + (.usd | usd | lpad(9)) + "  " + (.usd | pct($t) | lpad(4)) + "  " + (.usd | wk | lpad(7)) + "  avg context " + (.avgCtx | k | lpad(5)) + "  " + .name,
+        "             " + ((.where // [])[:4] | map(.mac + " · " + .acct + " " + (.usd | usd)) | join(",  "))),
+      "",
+      "By account (from the switch log on each Mac)",
+      ((.byAccount // [])[] | "  " + (.usd | usd | lpad(9)) + "  " + (.usd | pct($t) | lpad(4)) + "  " + (.usd | wk | lpad(7)) + "  " + .name + "  on " + (.macs | join(", "))),
+      "", "By kind of work",
+      (.byKind[] | "  " + (.usd | usd | lpad(9)) + "  " + (.usd | pct($t) | lpad(4)) + "  " + (.calls | tostring | lpad(6)) + " calls  " + .name),
+      "", "By model",
+      (.byModel[] | "  " + (.usd | usd | lpad(9)) + "  " + (.usd | pct($t) | lpad(4)) + "  " + (.calls | tostring | lpad(6)) + " calls  " + .name),
+      "",
+      "Main sessions and subagents (by agent type)",
+      ((.byAgent // [])[:10][] | "  " + (.usd | usd | lpad(9)) + "  " + (.usd | pct($t) | lpad(4)) + "  " + (.calls | tostring | lpad(6)) + " calls  " + .name),
+      (if .codex then "", "Codex (tokens; its logs carry no prices)\(if .codex.weekPct then ", week at \(.codex.weekPct)% when last seen" else "" end)",
+        (.codex.byProject[:6][] | "  " + ((.input / 1e6 * 10 | round) / 10 | tostring) + "M in, " + ((.output / 1000) | round | tostring) + "k out  " + (.sessions | tostring) + " sessions  " + .name)
+       else empty end),
+      "", "By branch",
+      (.byBranch[:10][] | "  " + (.usd | usd | lpad(9)) + "  " + (.branch | pad(24)) + "  " + .project + "  (" + ((.where // [])[:3] | map(.mac + " · " + .acct) | join(", ")) + ")"),
+      "", "Costliest sessions",
+      (.sessions[:8][] | "  " + (.usd | usd | lpad(9)) + "  " + .session[:8] + "  " + .mac + " · " + ((.accounts // []) | join("+")) + "  peak context " + (.maxCtx | k) + ", " + (.compactions | tostring) + " compactions, " + (.edits | tostring) + " edits  " + .project),
+      "", "Waste",
+      (.waste[] |
+        if .id == "big-context" then "  " + (.usd | usd | lpad(9)) + "  calls carrying over 200k of context (\(.count)); \(.aux | usd) of it re-reading the part above 200k. Start a fresh session or /compact sooner."
+        elif .id == "cache-rewrite" then "  " + (.usd | usd | lpad(9)) + "  a session sat over 5 minutes, then wrote its whole context to cache again (\(.count) times)"
+        elif .id == "one-hour-cache" then "  " + (.usd | usd | lpad(9)) + "  one-hour cache writes no 5-to-60-minute pause used (\(.count))"
+        elif .id == "fable" then "  " + (.usd | usd | lpad(9)) + "  spent on Fable (\(.count) calls) - \(.usd | pct($t)) of the total"
+        elif .id == "no-edit-sessions" then "  " + (.usd | usd | lpad(9)) + "  sessions over $3 that changed no files (\(.count))"
+        elif .id == "retries" then "  " + (.usd | usd | lpad(9)) + "  turns where an edit was redone after a failed run (\(.count) redos)"
+        elif .id == "setup" then "             every session starts at about \(.aux | k) tokens of fixed setup (tools, skills, memory, CLAUDE.md)"
+        elif .id == "compaction-cost" then (if .count > 0 then "  " + (.usd | usd | lpad(9)) + "  compacting, estimated (\(.count) compactions: the whole context read once, summarised, then cached again)" else empty end)
+        elif .id == "compactions" then "             \(.count) compactions; \(.aux) sessions compacted 3 or more times (a fresh session is cheaper)"
+        elif .id == "repeat-reads" and .count > 0 then "             \(.count) files read 3 or more times in one session (\(.aux) extra reads)"
+        elif .id == "junk-reads" and .count > 0 then "             \(.count) reads inside node_modules, .git or build output"
+        elif .id == "big-output" then "             \(.name): \(.count) outputs over 20k characters (\(.aux | k) characters, kept in context afterwards)"
+        elif .id == "images" and .count >= 10 then "             \(.name): \(.count) images read into context"
+        elif .id == "tool-errors" then "             \(.name) failed \(.count) of \(.aux) times"
+        else empty end),
+      (if (.unused | length) > 0 then "", "Installed but not used in \(.days) days",
+        (.unused | group_by(.mac + .kind)[] | "  \(.[0].mac) \(.[0].kind): " + (map(.name) | join(", "))) else empty end),
+      (if ([.files[] | select(.bytes > 8000)] | length) > 0 then "", "Large files loaded into sessions",
+        (.files[] | select(.bytes > 8000) | "  \(.bytes / 1024 | floor) KB  \(.mac)  \(.path)") else empty end),
+      (.macs[] | select(.autoCompact != null) | "", "\(.name): auto-compact window \(.autoCompact)")' "$1"
 }
 
 # insights [--days N] [--cached|--fresh]: the merged JSON (cached for 10 min in
@@ -2262,19 +2999,25 @@ tail -n 30 "$B/auto.log" 2>/dev/null | while IFS= read -r l; do printf 'autolog\
 find "$B/ctx" -maxdepth 1 -name '*.json' -mtime -2 2>/dev/null | while IFS= read -r f; do
   n="${f##*/}"; printf 'ctx\t%s\t%s\n' "${n%.json}" "$(tr -d '\n\t' < "$f" 2>/dev/null)"
 done
-# Each live session's name: the one given with /rename (last wins), else Claude
-# Code's own title, else the start of the first message typed (needs jq). Cached per
-# session and looked up again at most every 10 minutes (transcripts can be large).
-NC="$B/cache/session-names"; mkdir -p "$NC" 2>/dev/null
-for sid in $(printf '%s' "$SES" | grep -o '"sessionId":"[A-Za-z0-9-]*"[^}]*"name":null' | grep -o '^"sessionId":"[A-Za-z0-9-]*"' | sed 's/^"sessionId":"//; s/"$//' | sort -u); do
+# Each live session's names: the one given with /rename (last wins), and Claude
+# Code's own title (its latest), else the start of the first message typed (needs jq).
+# Every session is looked up, named or not: the name Claude Code keeps for a session
+# is often an automatic "<folder>-<2 characters>", which the title should beat.
+# Cached per session and looked up again at most every 10 minutes (transcripts can
+# be large). Sent as "sname <id> <rename title><US><own title>".
+NC="$B/cache/session-titles"; mkdir -p "$NC" 2>/dev/null
+for sid in $(printf '%s' "$SES" | grep -oE '"sessionId":"[A-Za-z0-9-]+"' | sed 's/^"sessionId":"//; s/"$//' | sort -u); do
   c="$NC/$sid"
-  if [ ! -s "$c" ] || [ -n "$(find "$c" -mmin +10 2>/dev/null)" ]; then
+  if [ ! -f "$c" ] || [ -n "$(find "$c" -mmin +10 2>/dev/null)" ]; then
     f=$(ls -t "$HOME"/.claude/projects/*/"$sid".jsonl 2>/dev/null | head -n 1)
     [ -n "$f" ] || continue
-    t=$(grep -oE '"customTitle":"([^"\\]|\\.)*"' "$f" 2>/dev/null | tail -n 1 | sed 's/^"customTitle"://')
-    [ -n "$t" ] || t=$(grep -m1 -oE '"aiTitle":"([^"\\]|\\.)*"' "$f" 2>/dev/null | head -n 1 | sed 's/^"aiTitle"://')
-    if command -v jq >/dev/null 2>&1; then t=$(printf '%s' "$t" | jq -r . 2>/dev/null)
-    else t=$(printf '%s' "$t" | sed 's/^"//; s/"$//; s/\\"/"/g; s/\\\\/\\/g'); fi
+    u=$(grep -oE '"customTitle":"([^"\\]|\\.)*"' "$f" 2>/dev/null | tail -n 1 | sed 's/^"customTitle"://')
+    t=$(grep -oE '"aiTitle":"([^"\\]|\\.)*"' "$f" 2>/dev/null | tail -n 1 | sed 's/^"aiTitle"://')
+    if command -v jq >/dev/null 2>&1; then
+      u=$(printf '%s' "$u" | jq -r . 2>/dev/null); t=$(printf '%s' "$t" | jq -r . 2>/dev/null)
+    else
+      u=$(printf '%s' "$u" | sed 's/^"//; s/"$//; s/\\"/"/g; s/\\\\/\\/g'); t=$(printf '%s' "$t" | sed 's/^"//; s/"$//; s/\\"/"/g; s/\\\\/\\/g')
+    fi
     if [ -z "$t" ] && command -v jq >/dev/null 2>&1; then
       t=$(grep -m300 '"type":"user"' "$f" 2>/dev/null | jq -R -r '(fromjson? // empty)
         | select(.isMeta != true and .isSidechain != true) | .message.content
@@ -2283,9 +3026,9 @@ for sid in $(printf '%s' "$SES" | grep -o '"sessionId":"[A-Za-z0-9-]*"[^}]*"name
           and (startswith("This session is being continued") | not) and (startswith("Another Claude session") | not) and (startswith("Caveat:") | not))
         | gsub("\\s+"; " ") | if length > 60 then .[:57] + "…" else . end' 2>/dev/null | head -n 1)
     fi
-    printf '%s\n' "$t" | tr -d '\t\r' > "$c"
+    { printf '%s\n' "$u" | tr -d '\t\r\037' | head -n 1; printf '%s\n' "$t" | tr -d '\t\r\037' | head -n 1; } > "$c"
   fi
-  printf 'sname\t%s\t%s\n' "$sid" "$(head -n 1 "$c")"
+  printf 'sname\t%s\t%s\037%s\n' "$sid" "$(sed -n 1p "$c")" "$(sed -n 2p "$c")"
 done
 printf 'done\t1\n'
 EOF
@@ -2387,7 +3130,12 @@ EOF
       sessionList:[$ses[] | (.sessionId // "") as $sid
         | {sessionId: (.sessionId // null),
            cwd: ((.cwd // null) | if type == "string" and $home != "" and startswith($home) then "~" + .[($home | length):] else . end),
-           name: ((if (.name // "") != "" then .name else ($snames[$sid] // "") end) | if . == "" then null else . end),
+           name: (($snames[$sid] // "") as $sn | ($sn | split("\u001f")) as $p | ($p[0] // "") as $ren | ($p[1] // "") as $own
+                  | (.name // "") as $kept
+                  | (((.cwd // "") | split("/") | last // "") as $b | $kept != "" and ($kept | test("-[0-9a-f]{2}$")) and ($kept | startswith($b + "-"))) as $auto
+                  | if $ren != "" then $ren elif $kept != "" and ($auto | not) then $kept elif $own != "" then $own
+                    elif $kept != "" then $kept elif ($sn | contains("\u001f") | not) then $sn else "" end
+                  | if . == "" then null else . end),
            status: (.status // "unknown"), ctxPct: ($ctx[$sid].pct // null), ctxAt: ($ctx[$sid].ts // null)}]}'
 }
 
@@ -3720,6 +4468,88 @@ cmd_loop_guard() {
     exit 2
   fi
   exit 0
+}
+
+# --- burn-guard: tell a session when it gets big or costly (PostToolUse hook) -------
+# The two largest wastes `burn` finds are calls carrying a huge context and single
+# sessions that run for days. After each tool call this reads only the part of the
+# session's log written since last time: the context of the latest call and the
+# session's usage so far at API prices. It speaks once per step: context past
+# SWAP_CTX_WARN (default 250k) and again past 1.6x that; usage past SWAP_SESSION_USD
+# (default $100) and again at each doubling. Main sessions only. On by default.
+BG_STATE="$STATE_ROOT/burn-guard.state"
+
+cmd_burn_guard() {
+  local input sid tp f size off=0 usd=0 lvl=0 ulvl=0 lastid="" part="" new ctx tot warn umax msg="" pp wk on=true since=""
+  [ "$(cat "$BG_STATE" 2>/dev/null)" = "off" ] && on=false
+  case "${1:-}" in
+    on|off) mkdir -p "$STATE_ROOT" && printf '%s\n' "$1" > "$BG_STATE"; jq -cn --argjson on "$([ "$1" = on ] && echo true || echo false)" '{burnGuard:$on}'; exit 0;;
+    status|"") jq -cn --argjson on "$on" --arg c "${SWAP_CTX_WARN:-250000}" --arg u "${SWAP_SESSION_USD:-100}" \
+      '{burnGuard:$on, contextWarn:($c|tonumber? // 250000), sessionUsdWarn:($u|tonumber? // 100)}'; exit 0;;
+    --hook) :;;
+    *) echo "usage: swap-guard burn-guard on|off|status" >&2; exit 1;;
+  esac
+  input="$(cat 2>/dev/null)" || input=""
+  [ "$on" = true ] || exit 0
+  command -v jq >/dev/null 2>&1 || exit 0
+  [ -n "$(printf '%s' "$input" | jq -r '.agent_id // empty' 2>/dev/null)" ] && exit 0
+  sid="$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null | tr -cd 'A-Za-z0-9_-')"
+  tp="$(printf '%s' "$input" | jq -r '.transcript_path // empty' 2>/dev/null)"
+  [ -n "$sid" ] && [ -f "$tp" ] || exit 0
+  mkdir -p "$CTX_DIR" 2>/dev/null || exit 0
+  f="$CTX_DIR/$sid.burn"
+  { read -r off usd lvl ulvl lastid part < "$f"; } 2>/dev/null
+  [ "$lastid" = "-" ] && lastid=""
+  case "$off" in ''|*[!0-9]*) off=0;; esac
+  case "$lvl" in ''|*[!0-9]*) lvl=0;; esac
+  case "$ulvl" in ''|*[!0-9]*) ulvl=0;; esac
+  case "$usd" in ''|*[!0-9.]*) usd=0;; esac
+  size="$(stat -f %z "$tp" 2>/dev/null || echo 0)"
+  [ "$size" -lt "$off" ] && { off=0; usd=0; lastid=""; }   # a rewritten log: start again
+  # A log first seen already huge (an old session resumed): reading it all would outrun
+  # the hook's timeout, so count from here on and say so.
+  if [ ! -f "$f" ] && [ "$size" -gt "${SWAP_BG_MAXREAD:-40000000}" ]; then
+    { printf '%s 0 0 0 - p\n' "$size" > "$f"; } 2>/dev/null; exit 0
+  fi
+  [ "$size" -gt "$off" ] || exit 0
+  # New calls since last time (a streamed message repeats its id: count it once), then
+  # "<context of the latest call> <usage so far> <last id>".
+  new="$(tail -c "+$((off + 1))" "$tp" 2>/dev/null | /usr/bin/grep '"type":"assistant"' \
+    | jq -R -r 'fromjson? | select(.isSidechain != true and (.message.usage | type) == "object") | .message as $m | $m.usage as $u
+      | [($m.id // ""), ($m.model // ""), ($u.input_tokens // 0), ($u.cache_creation_input_tokens // 0), ($u.cache_read_input_tokens // 0), ($u.output_tokens // 0)] | @tsv' 2>/dev/null \
+    | awk -F '\t' -v prev="$lastid" -v usd0="$usd" "$SPEND_PRICE_AWK"'
+      function flush(   q, x, pr) { if (!pend) return; split(last, q, "\t"); x = price(q[2], "standard", q[3] + q[4] + q[5])
+        if (x != "") { split(x, pr, " "); usd0 += (q[3] * pr[1] + q[6] * pr[2] + q[4] * pr[3] + q[5] * pr[5]) / 1e6 }
+        ctx = q[3] + q[4] + q[5]; pend = 0 }
+      # Lines that continue a message already counted last time are skipped too.
+      BEGIN { cur = prev; pend = 0 }
+      { if ($1 != "" && $1 == cur) { last = $0; next } flush(); cur = $1; last = $0; pend = 1 }
+      END { flush(); printf "%d %.4f %s\n", ctx, usd0, (cur != "" ? cur : prev) }')"
+  [ -n "$new" ] || exit 0
+  read -r ctx tot lastid <<< "$new"
+  case "$ctx" in ''|*[!0-9]*) ctx=0;; esac
+  warn="${SWAP_CTX_WARN:-250000}"; case "$warn" in ''|*[!0-9]*) warn=250000;; esac
+  umax="${SWAP_SESSION_USD:-100}"; case "$umax" in ''|*[!0-9]*|0) umax=100;; esac
+  pp="$(jq -r '.week.usdPerPct // empty' "$STATE_ROOT/cache/burn.14.json" 2>/dev/null)"
+  wk=""; [ -n "$pp" ] && wk="$(awk -v u="$tot" -v p="$pp" 'BEGIN { if (p > 0) printf " (about %.0f%% of one account week)", u / p }')"
+  # Context: warn past the line, again past 1.6x it; after a compaction it can warn again.
+  if [ "$ctx" -gt 0 ] && [ "$ctx" -lt "$warn" ]; then lvl=0
+  elif [ "$lvl" -lt 1 ] && [ "$ctx" -ge "$warn" ] && [ "$ctx" -lt $((warn * 16 / 10)) ]; then lvl=1
+    msg="overclaude burn guard: this session's context is now $((ctx / 1000))k tokens, and every call pays to re-read all of it. If the next task is new, finish this step, write a short handoff, and continue in a fresh session; otherwise /compact at the next safe point."
+  elif [ "$lvl" -lt 2 ] && [ "$ctx" -ge $((warn * 16 / 10)) ]; then lvl=2
+    msg="overclaude burn guard: this session's context is $((ctx / 1000))k tokens, so each call now costs several times what it did at the start. At the next safe point, save progress and continue in a fresh session (or /compact)."
+  fi
+  # Usage: warn at the line, then at each doubling.
+  if awk -v t="$tot" -v s="$(( umax * (1 << ulvl) ))" 'BEGIN { exit !(t >= s) }'; then
+    while awk -v t="$tot" -v s="$(( umax * (1 << (ulvl + 1)) ))" 'BEGIN { exit !(t >= s) }'; do ulvl=$((ulvl + 1)); done
+    ulvl=$((ulvl + 1))
+    [ "$part" = p ] && since=" since the guard started watching it"
+    msg="${msg:+$msg }overclaude burn guard: this session has used about \$$(printf '%.0f' "$tot") at API prices${since}${wk}. Long sessions get dearer per call; if the work can be split, hand the rest to a fresh session."
+  fi
+  { printf '%s %s %s %s %s %s\n' "$size" "$tot" "$lvl" "$ulvl" "${lastid:--}" "$part" > "$f"; } 2>/dev/null
+  [ -n "$msg" ] || exit 0
+  _auto_log "$(jq -cn --arg s "$sid" --argjson c "$ctx" --arg u "$tot" '{ts:(now|todate), source:"burn-guard", session:$s, context:$c, usd:($u|tonumber? // 0)}')"
+  jq -cn --arg m "$msg" '{hookSpecificOutput:{hookEventName:"PostToolUse", additionalContext:$m}}'
 }
 
 # --- checkpoint: wrap up before the account runs out (PostToolUse hook) -------------
@@ -5598,6 +6428,7 @@ main() {
     usage-history) cmd_usage_history "$@";;
     dash)          cmd_dash "$@";;
     insights)      cmd_insights "$@";;
+    burn)          cmd_burn "$@";;
     artifacts)
       case "${1:-}" in
         find|list) shift; _art_find "$@"; exit $?;;
@@ -5610,6 +6441,7 @@ main() {
     ratelimit)     cmd_ratelimit "$@";;
     server-retry)  cmd_server_retry "$@";;
     loop-guard)    cmd_loop_guard "$@";;
+    burn-guard)    cmd_burn_guard "$@";;
     checkpoint)    cmd_checkpoint "$@";;
     budget)        cmd_budget "$@";;
     mem)           cmd_mem "$@";;

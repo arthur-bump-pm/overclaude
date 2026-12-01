@@ -25,6 +25,10 @@ final class AppModel: ObservableObject {
     @Published var moving: String?            // "mac→to" while a move runs
     @Published var undo: UndoRecord?
     @Published var toast: String?
+    /// The toast reports a failure (red), not a done move (green).
+    @Published var toastIsError = false
+    /// The panel is on screen (its character only moves then).
+    @Published var panelVisible = false
     @Published var expandedMac: String?
     @Published var settings: AlertSettings { didSet { save() } }
     @Published var crewChoices: [String: Character] { didSet { save() } }
@@ -32,26 +36,44 @@ final class AppModel: ObservableObject {
     @Published var now = Date()
     /// The usage history; read only while the dashboard is open, dropped when it closes.
     @Published var history: History?
-    var dashboardOpen = false { didSet { if !dashboardOpen { history = nil; insights = nil } } }
+    var dashboardOpen = false { didSet { if !dashboardOpen { history = nil; insights = nil; burn = nil; burnShown = false } } }
     /// History across every Mac, for the dashboard's History tab (read on demand).
     @Published var insights: Insights?
     @Published var loadingInsights = false
-    @Published var insightsDays = 14 { didSet { if insightsDays != oldValue { insights = nil; loadInsights() } } }
+    /// A new range keeps the old numbers on screen (dimmed) until the new ones arrive.
+    @Published var insightsDays = 14 { didSet { if insightsDays != oldValue { loadInsights(); if burnShown { loadBurn() } } } }
+    /// When the read now running began (for the elapsed time while loading).
+    @Published var insightsSince: Date?
+    @Published var burnSince: Date?
+    /// The last read of the History / Burn tab came back empty (the tab shows why and
+    /// offers to try again, instead of a skeleton that never resolves).
+    @Published var insightsFailed = false
+    @Published var burnFailed = false
+    /// The Burn tab is the one showing (so a range change reads it too).
+    var burnShown = false
 
     /// Shows the last result at once, then reads fresh (each Mac's logs; the first
     /// read of a Mac can take minutes, later ones reuse its cache).
+    /// Debug renders of a fixed state: the tabs' own reads stay off.
+    var holdLoads = false
+
     func loadInsights(force: Bool = false) {
-        guard !loadingInsights else { return }
+        guard !loadingInsights, !holdLoads else { return }
+        insightsFailed = false
         if !force, let i = insights, i.days == insightsDays,
            let g = i.generatedAt, Date().timeIntervalSince1970 - g < 600 { return }
         loadingInsights = true
+        insightsSince = Date()
         let days = insightsDays
         Task {
-            if insights == nil, let c = await SwapGuard.insights(days: days, cached: true),
+            if insights?.days != days, let c = await SwapGuard.insights(days: days, cached: true),
                c.days == days, days == insightsDays { insights = c }
+            var got = false
             if days == insightsDays, let fresh = await SwapGuard.insights(days: days, cached: false, fresh: force),
-               days == insightsDays { insights = fresh }
+               days == insightsDays { insights = fresh; got = true }
+            if days == insightsDays, !got, insights?.days != days { insightsFailed = true }
             loadingInsights = false
+            insightsSince = nil
             // The range changed while this read ran: read the one now picked.
             if days != insightsDays { insightsRetries = 0; loadInsights(); return }
             // A Mac that hasn't answered yet is usually still reading its logs for the
@@ -67,6 +89,38 @@ final class AppModel: ObservableObject {
         }
     }
     private var insightsRetries = 0
+
+    /// Where the usage went and what wasted it, for the dashboard's Burn tab; it uses
+    /// the History tab's range.
+    @Published var burn: Burn?
+    @Published var loadingBurn = false
+    private var burnRetries = 0
+
+    func loadBurn(force: Bool = false) {
+        guard !loadingBurn, !holdLoads else { return }
+        burnFailed = false
+        if !force, let b = burn, b.days == insightsDays,
+           let g = b.generatedAt, Date().timeIntervalSince1970 - g < 600 { return }
+        loadingBurn = true
+        burnSince = Date()
+        let days = insightsDays
+        Task {
+            if burn?.days != days, let c = await SwapGuard.burn(days: days, cached: true), c.days == days, days == insightsDays { burn = c }
+            var got = false
+            if days == insightsDays, let fresh = await SwapGuard.burn(days: days, cached: false, fresh: force),
+               days == insightsDays { burn = fresh; got = true }
+            if days == insightsDays, !got, burn?.days != days { burnFailed = true }
+            loadingBurn = false
+            burnSince = nil
+            if days != insightsDays { burnRetries = 0; loadBurn(); return }
+            // A Mac reading its logs for the first time: ask again in a while.
+            if let b = burn, (b.macs ?? []).contains(where: { $0.answered == false }), burnRetries < 6, dashboardOpen {
+                burnRetries += 1
+                try? await Task.sleep(nanoseconds: 90_000_000_000)
+                if dashboardOpen, days == insightsDays { loadBurn(force: true) }
+            } else { burnRetries = 0 }
+        }
+    }
 
     var alertState: AlertState
     let preview: Bool
@@ -279,9 +333,11 @@ final class AppModel: ObservableObject {
             toast = nil
             ok = true
         } else if r.switched == true {
+            toastIsError = false
             toast = "\(mac) moved to \(to). Undo isn't offered: the switch didn't say where it came from."
             ok = true
         } else {
+            toastIsError = true
             toast = "\(mac) didn't move: \(Self.explain(r))"
         }
         await refresh()
@@ -295,6 +351,7 @@ final class AppModel: ObservableObject {
         defer { moving = nil }
         if preview { undo = nil; return }
         let r = await SwapGuard.move(mac: u.moveTarget, to: u.fromEmail, expect: u.toEmail, by: "undo")
+        toastIsError = r.switched != true
         toast = r.switched == true ? "\(u.mac) is back on \(u.from)." : "Undo didn't run: \(Self.explain(r))"
         undo = nil
         await refresh()
@@ -330,7 +387,7 @@ final class AppModel: ObservableObject {
         set {
             wantsLogin = newValue
             do { newValue ? try SMAppService.mainApp.register() : try SMAppService.mainApp.unregister() }
-            catch { toast = "Login item: \(error.localizedDescription)" }
+            catch { toastIsError = true; toast = "Login item: \(error.localizedDescription)" }
             objectWillChange.send()
         }
     }

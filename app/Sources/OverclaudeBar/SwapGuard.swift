@@ -140,6 +140,14 @@ enum SwapGuard {
         return try? Insights.decode(data)
     }
 
+    /// Where the usage went and what wasted it, on every Mac (`burn`).
+    static func burn(days: Int, cached: Bool, fresh: Bool = false) async -> Burn? {
+        var args = ["burn", "--days", "\(days)"]
+        if cached { args.append("--cached") } else if fresh { args.append("--fresh") }
+        guard let data = try? await run(args, timeout: cached ? 20 : 420) else { return nil }
+        return try? Burn.decode(data)
+    }
+
     /// Tells keepalive the app is showing login alerts, so its own pop-ups stay off.
     static func heartbeat() {
         let dir = "\(stateRoot)/cache"

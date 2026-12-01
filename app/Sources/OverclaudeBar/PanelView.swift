@@ -42,14 +42,27 @@ struct PanelView: View {
                 footer(s)
             } else {
                 Group {
-                    if let e = model.error {
-                        Text(e).font(DS.font(12.5, .medium)).foregroundStyle(DS.bad)
+                    if let e = model.error, !model.loading {
+                        VStack(spacing: 8) {
+                            Image(systemName: "wifi.exclamationmark").font(.system(size: 15, weight: .semibold)).foregroundStyle(DS.warn)
+                                .frame(width: 34, height: 34).background(Circle().fill(DS.warn.opacity(0.12)))
+                            Text("Couldn't read your Macs").font(DS.font(13, .heavy))
+                            Text(e).font(DS.font(10.5, .medium)).foregroundStyle(DS.muted).multilineTextAlignment(.center)
+                                .lineLimit(4).padding(.horizontal, 18)
+                            Button { Task { await model.refresh() } } label: {
+                                Text("Try again").font(DS.font(12, .heavy)).foregroundStyle(.white)
+                                    .padding(.horizontal, 14).frame(height: 26).background(Capsule().fill(DS.button))
+                            }.buttonStyle(.press).padding(.top, 2)
+                        }
                     } else {
-                        HStack { ProgressView().controlSize(.small); Text("Reading your Macs…").font(DS.font(12.5)) }
-                            .foregroundStyle(DS.muted)
+                        VStack(spacing: 10) {
+                            PixelLoader(dot: 5, gap: 2.5)
+                            Text("Reading your Macs…").font(DS.font(12.5, .semibold)).foregroundStyle(DS.muted)
+                        }
                     }
                 }
-                .frame(maxWidth: .infinity).padding(.vertical, 28)
+                .frame(maxWidth: .infinity).padding(.vertical, 24)
+                .transition(.opacity)
                 Divider().overlay(DS.line)
                 footer(nil)
             }
@@ -77,7 +90,7 @@ struct PanelView: View {
             let st = status(a, s)
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
-                    Face(character: c, mood: m, size: 36)
+                    Face(character: c, mood: m, size: 36, live: model.panelVisible)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(a.alias).font(DS.font(15, .heavy)).lineLimit(1)
                         HStack(spacing: 5) {
@@ -175,16 +188,19 @@ struct PanelView: View {
     }
 
     private func toastView(_ t: String) -> some View {
-        HStack(alignment: .top) {
+        let bad = model.toastIsError
+        return HStack(alignment: .top, spacing: 7) {
+            Image(systemName: bad ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                .font(.system(size: 11)).foregroundStyle(bad ? DS.bad : DS.good)
             Text(t).font(DS.font(11.5, .semibold)).fixedSize(horizontal: false, vertical: true)
             Spacer()
             Button { animate { model.toast = nil } } label: {
                 Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).frame(width: 16, height: 16).contentShape(Rectangle())
             }
-            .buttonStyle(.press).foregroundStyle(DS.muted)
+            .buttonStyle(.press).foregroundStyle(DS.muted).help("Dismiss")
         }
         .padding(9)
-        .background(RoundedRectangle(cornerRadius: 10).fill(DS.bad.opacity(0.08)))
+        .background(RoundedRectangle(cornerRadius: 10).fill((bad ? DS.bad : DS.good).opacity(0.08)))
     }
 
     // MARK: accounts
@@ -248,7 +264,13 @@ struct PanelView: View {
         }
         .padding(.horizontal, 14).padding(.vertical, 6)
         .opacity(idle ? 0.6 : 1)
-        .hoverRow(radius: 10, inset: -6)
+        // A row with Macs on it opens its first Mac's sessions (the chips pick others);
+        // a row with none has nothing to open, so it doesn't light up.
+        .modifier(RowOpen(on: macs.first.map { first in {
+            animate(Motion.soft) {
+                model.expandedMac = macs.contains { $0.id == model.expandedMac } ? nil : first.id
+            }
+        } }))
     }
 
     private func nameLine<C: View>(_ u: UsageEntry, _ note: (text: String, color: Color), @ViewBuilder chips: () -> C) -> some View {
@@ -310,8 +332,26 @@ struct PanelView: View {
         }
         return HStack(spacing: 6) {
             if s != nil {
-                Circle().fill(ok ? DS.good : DS.bad).frame(width: 6, height: 6)
-                Text(line).lineLimit(1).foregroundStyle(ok ? DS.muted : DS.bad).help(detail)
+                if model.error != nil && !model.loading {
+                    Button { Task { await model.refresh() } } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 9))
+                            Text("Couldn't update · Try again").lineLimit(1)
+                        }.foregroundStyle(DS.warn)
+                    }.buttonStyle(.press).help(model.error ?? "")
+                } else if ok {
+                    Circle().fill(DS.good).frame(width: 6, height: 6)
+                    Text(line).lineLimit(1).foregroundStyle(DS.muted).help(detail)
+                } else {
+                    // A problem line leads to where it can be fixed.
+                    Button(action: openDashboard) {
+                        HStack(spacing: 5) {
+                            Circle().fill(DS.bad).frame(width: 6, height: 6)
+                            Text(line).lineLimit(1)
+                            Image(systemName: "chevron.right").font(.system(size: 8, weight: .bold))
+                        }.foregroundStyle(DS.bad)
+                    }.buttonStyle(.press).help(detail + "\nClick for how to fix it")
+                }
             }
             Spacer(minLength: 4)
             Button { Task { await model.refresh() } } label: {
@@ -432,7 +472,11 @@ struct SessionList: View {
                     Text(s.ctxPct.map { "\(Int($0))% ctx" } ?? "–").foregroundStyle(DS.muted)
                 }
             }
-            if (mac.sessionList ?? []).isEmpty { Text("No sessions").foregroundStyle(DS.muted) }
+            if (mac.sessionList ?? []).isEmpty {
+                Text(mac.online == false
+                     ? "Not answering" + (mac.dataAgeSec.map { " · last read \(Fmt.age($0)) ago" } ?? "")
+                     : "No sessions open").foregroundStyle(mac.online == false ? DS.bad : DS.muted)
+            }
         }
         .font(DS.font(10.5, .medium))
         .padding(7)
@@ -440,3 +484,19 @@ struct SessionList: View {
     }
 }
 
+
+/// A row that does something when clicked: it tints under the pointer and shows the
+/// pointing hand. Without an action it is left plain.
+private struct RowOpen: ViewModifier {
+    let on: (() -> Void)?
+    func body(content: Content) -> some View {
+        if let on {
+            content.hoverRow(radius: 10, inset: -6)
+                .contentShape(Rectangle())
+                .onTapGesture(perform: on)
+                .pointingHand()
+        } else {
+            content
+        }
+    }
+}

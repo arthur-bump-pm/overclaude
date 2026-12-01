@@ -55,6 +55,11 @@ bash "$REPO/install.sh" > "$HOME/i2.log" 2>&1
 assert_absent "$(cat "$HOME/i2.log")" "Instant swap is ON" "and only the first time"
 assert_eq "$(jq -S . "$S")" "$AFTER1" "a second install changes nothing"
 assert_contains "$(cat "$HOME/i2.log")" "keepalive agent already on" "a re-install only reloads the keepalive agent"
+# An upgrade from a version without the burn guard: its hook is added beside the old ones.
+jq '.hooks.PostToolUse |= map(select(([.hooks[]?.command // ""] | any(contains("burn-guard"))) | not))' "$S" > "$S.t" && mv "$S.t" "$S"
+bash "$REPO/install.sh" >/dev/null 2>&1
+assert_eq "$(jq '[.hooks.PostToolUse[].hooks[].command | select(contains("burn-guard --hook"))] | length' "$S")" "1" "an upgrade adds the burn guard hook once"
+assert_eq "$(jq -S . "$S")" "$AFTER1" "and ends where a fresh install does"
 "$HOME/.local/bin/swap-guard" keepalive on --interval 3600 >/dev/null
 bash "$REPO/install.sh" >/dev/null 2>&1
 assert_eq "$(plutil -extract StartInterval raw "$KA")" "3600" "a re-install keeps a custom keepalive interval"

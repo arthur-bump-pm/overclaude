@@ -14,11 +14,13 @@ struct DashboardView: View {
 
     /// Now = what to act on; History = how the past weeks went, across every Mac.
     @State private var tab: Tab = {
-        CommandLine.arguments.contains("--dashboard-history") ? .history : .now
+        CommandLine.arguments.contains("--dashboard-burn") ? .burn : CommandLine.arguments.contains("--dashboard-history") ? .history : .now
     }()
-    enum Tab: String, CaseIterable { case now = "Now", history = "History" }
+    enum Tab: String, CaseIterable { case now = "Now", history = "History", burn = "Burn" }
     /// Which way the content slides when the tab changes (History is to the right).
     @State private var slideFrom: Edge = .trailing
+    /// When the window opened (the first read's timer counts from here).
+    @State private var openedAt = Date()
 
     /// Set when rendered to an image: lay out at this width without measuring.
     var fixedWidth: CGFloat? = nil
@@ -43,24 +45,41 @@ struct DashboardView: View {
                             nowView(s, w).transition(tabTransition)
                         case .history:
                             HistoryView(model: model, width: w).transition(tabTransition)
+                        case .burn:
+                            BurnView(model: model, width: w).transition(tabTransition)
                         }
                     }
                     if scrolls { ScrollView { content } } else { content }
+                } else if let err = model.error, !model.loading {
+                    VStack(spacing: 12) {
+                        Image(systemName: "wifi.exclamationmark").font(.system(size: 22, weight: .semibold)).foregroundStyle(DS.warn)
+                            .frame(width: 48, height: 48).background(Circle().fill(DS.warn.opacity(0.12)))
+                        Text("Couldn't read your Macs").font(DS.font(15, .heavy))
+                        Text(err).font(DS.font(12, .medium)).foregroundStyle(DS.muted).multilineTextAlignment(.center).frame(maxWidth: 420)
+                        Button { Task { await model.refresh() } } label: {
+                            Text("Try again").font(DS.font(12.5, .heavy)).foregroundStyle(.white)
+                                .padding(.horizontal, 16).frame(height: 32).background(Capsule().fill(DS.button))
+                        }
+                        .buttonStyle(.press)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transition(.opacity)
                 } else {
-                    Spacer()
-                    Text(model.error ?? "Reading your Macs…").font(DS.font(13, .medium)).foregroundStyle(DS.muted)
-                        .frame(maxWidth: .infinity)
-                    Spacer()
+                    ScrollView {
+                        FirstLoad(width: w, title: "Reading your Macs", since: openedAt, macs: [], tiles: 3)
+                            .padding(Space.page(w))
+                    }
+                    .transition(.opacity)
                 }
             }
-        .background(DS.card)
+        .background(DS.canvas)
         .foregroundStyle(DS.ink)
         .environment(\.colorScheme, .light)
     }
 
     private var tabTransition: AnyTransition {
-        .asymmetric(insertion: .opacity.combined(with: .offset(x: slideFrom == .trailing ? 40 : -40)),
-                    removal: .opacity)
+        .asymmetric(insertion: .opacity.combined(with: .offset(x: slideFrom == .trailing ? 14 : -14)),
+                    removal: .opacity.animation(.easeOut(duration: 0.1)))
     }
 
     /// Two side-by-side blocks when the window is wide enough, else stacked.
@@ -73,18 +92,18 @@ struct DashboardView: View {
     }
 
     private func nowView(_ s: FleetStatus, _ w: CGFloat) -> some View {
-        VStack(spacing: 14) {
+        VStack(alignment: .leading, spacing: Space.gutter) {
             hero(s, w).arrive(0)
-            Self.pair(w) {
-                block("Who runs out when", sub: lanesSub(s)) { lanes(s) }
-            } _: {
-                block("Swaps and dates", sub: "Last 7 days, and what comes next") { log(s) }
+            Pair(width: w, lead: 0.6) {
+                DashCard(title: "Who runs out when", sub: lanesSub(s)) { lanes(s) }
+            } b: {
+                DashCard(title: "Swaps and dates", sub: "Last 7 days, and what comes next") { log(s) }
             }
             .arrive(1)
             devicesBlock(s, w).arrive(2)
-            block("Sessions", sub: sessionsSub(s)) { sessions(s, w) }.arrive(3)
+            DashCard(title: "Sessions", sub: sessionsSub(s)) { sessions(s, w) }.arrive(3)
         }
-        .padding(w < 600 ? 12 : 18)
+        .padding(Space.page(w))
     }
 
     // MARK: header
@@ -94,23 +113,37 @@ struct DashboardView: View {
             if w >= 560 { Text("overclaude").font(DS.font(15, .heavy)) }
             Segmented(options: Tab.allCases.map { ($0, $0.rawValue) },
                       selection: Binding(get: { tab }, set: { t in
-                          slideFrom = t == .history ? .trailing : .leading
+                          let order = Tab.allCases
+                          slideFrom = (order.firstIndex(of: t) ?? 0) > (order.firstIndex(of: tab) ?? 0) ? .trailing : .leading
                           tab = t
+                          model.burnShown = t == .burn
                       }),
                       look: .light, height: 26, fontSize: 12, track: DS.row) { t in
                 if t == .history { model.loadInsights() }
+                if t == .burn { model.loadBurn() }
             }
             Spacer()
-            if w >= 640 {
+            if model.error != nil && model.status != nil && !model.loading {
+                // A refresh failed while older numbers are on screen: say so, don't just
+                // let "Updated" age.
+                HStack(spacing: 5) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10))
+                    Text(w >= 640 ? "Couldn't update · numbers from \(model.lastRead.map { Fmt.age(model.now.timeIntervalSince($0)) + " ago" } ?? "earlier")" : "Couldn't update")
+                }
+                .font(DS.font(11.5, .bold)).foregroundStyle(DS.warn)
+                .help(model.error ?? "")
+                .transition(.opacity)
+            } else if w >= 640 {
                 Text(model.lastRead.map { "Updated \(Fmt.age(model.now.timeIntervalSince($0)))" } ?? "")
                     .font(DS.font(11.5, .semibold)).foregroundStyle(DS.muted)
             }
             Button {
                 Task { await model.refresh() }
                 if tab == .history { model.loadInsights(force: true) }
+                if tab == .burn { model.loadBurn(force: true) }
             } label: {
                 HStack(spacing: 6) {
-                    SpinningIcon(name: "arrow.clockwise", spinning: model.loading || model.loadingInsights, size: 10.5)
+                    SpinningIcon(name: "arrow.clockwise", spinning: model.loading || model.loadingInsights || model.loadingBurn, size: 10.5)
                     Text("Refresh").font(DS.font(11.5, .bold))
                 }
                 .padding(.horizontal, 11).frame(height: 26)
@@ -118,7 +151,8 @@ struct DashboardView: View {
             }
             .buttonStyle(.press)
         }
-        .padding(.leading, 84).padding(.trailing, 16).frame(height: 44)
+        .padding(.leading, fixedWidth == nil ? 84 : Space.page(w)).padding(.trailing, Space.page(w)).frame(height: 48)
+        .background(DS.card)
     }
 
     // MARK: hero
@@ -168,13 +202,33 @@ struct DashboardView: View {
                         SmallButton("Undo") { Task { await model.undoMove() } }
                     }
                 }
-                if let t = model.toast { Text(t).font(DS.font(11.5, .medium)).foregroundStyle(DS.bad) }
+                if let t = model.toast {
+                    let bad = model.toastIsError
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: bad ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                            .foregroundStyle(bad ? DS.bad : DS.good)
+                        Text(t).font(DS.font(11.5, .medium)).fixedSize(horizontal: false, vertical: true)
+                        Button { animate { model.toast = nil } } label: {
+                            Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).frame(width: 16, height: 16).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.press).foregroundStyle(DS.muted).help("Dismiss")
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill((bad ? DS.bad : DS.good).opacity(0.08)))
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
             }
             Spacer(minLength: 0)
             if w >= 760 { ZStack(alignment: .bottom) {
-                RoundedRectangle(cornerRadius: 22, style: .continuous).fill(DS.tint(c))
+                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(DS.tint(c))
                 if let img = Art.crew(c, mood) {
-                    Image(nsImage: img).resizable().interpolation(.high).scaledToFit().padding(.horizontal, 22).padding(.top, 18)
+                    Image(nsImage: img).resizable().interpolation(.high).scaledToFit()
+                        // Drawn once into a bitmap; the motion then moves that, so the SVG
+                        // isn't redrawn every frame.
+                        .drawingGroup()
+                        .characterIdle(mood, on: true)
+                        .characterReact(key: "\(c.rawValue)-\(mood.rawValue)")
+                        .padding(.horizontal, 22).padding(.top, 18)
                         .id("\(c.rawValue)-\(mood.rawValue)")
                         .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
                 }
@@ -184,12 +238,14 @@ struct DashboardView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
             .frame(width: w >= 1000 ? 300 : 220, height: w >= 1000 ? 250 : 190)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .animation(Motion.soft, value: "\(c.rawValue)-\(mood.rawValue)")
-            .hoverLift(1.012)
             }
         }
-        .padding(w < 600 ? 14 : 20)
-        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(DS.row))
+        .padding(w < 600 ? 16 : 24)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: DS.radius, style: .continuous).fill(DS.card))
+        .overlay(RoundedRectangle(cornerRadius: DS.radius, style: .continuous).strokeBorder(DS.line, lineWidth: 1))
     }
 
     private func headline(_ a: UsageEntry, _ s: FleetStatus) -> String {
@@ -303,7 +359,7 @@ struct DashboardView: View {
         let now = model.now
         let span: TimeInterval = 7 * 86400
         let rows = Rules.sortedAccounts(s)
-        return VStack(alignment: .leading, spacing: 11) {
+        return VStack(alignment: .leading, spacing: 14) {
             ForEach(rows) { u in
                 let c = model.character(u.alias)
                 let reset = u.resetsAt
@@ -360,20 +416,14 @@ struct DashboardView: View {
     // MARK: devices on each account
 
     private func devicesBlock(_ s: FleetStatus, _ w: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Devices on each account").font(DS.font(15, .heavy))
-                    Text(byAccount ? "Who is using each account now, who is signed in, and where it needs a login"
-                                   : "Which account each Mac is on, and its logins")
-                        .font(DS.font(11.5, .semibold)).foregroundStyle(DS.muted)
-                }
-                Spacer()
-                Segmented(options: [(true, "By account"), (false, "Grid")], selection: $byAccount)
-            }
+        DashCard(title: "Devices on each account",
+                 sub: byAccount ? "Who is using each account now, who is signed in, and where it needs a login"
+                                : "Which account each Mac is on, and its logins") {
+            Segmented(options: [(true, "By account"), (false, "Grid")], selection: $byAccount, height: 26, track: DS.row)
+        } content: {
             Group {
                 if byAccount {
-                    accountCards(s).transition(.opacity.combined(with: .scale(scale: 0.99, anchor: .top)))
+                    accountCards(s, w).transition(.opacity.combined(with: .scale(scale: 0.99, anchor: .top)))
                 } else {
                     ScrollView(.horizontal, showsIndicators: false) { matrix(s) }
                         .transition(.opacity.combined(with: .scale(scale: 0.99, anchor: .top)))
@@ -382,15 +432,20 @@ struct DashboardView: View {
             Text("Shows the Macs in your fleet. Use on claude.ai or the phone app counts toward an account's week but isn't listed here.")
                 .font(DS.font(10.5, .medium)).foregroundStyle(DS.faint)
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(DS.row))
     }
 
-    private func accountCards(_ s: FleetStatus) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 340), spacing: 12, alignment: .top)],
-                  alignment: .leading, spacing: 12) {
-            ForEach(Rules.sortedAccounts(s).filter { !$0.isCodex }) { u in accountCard(u, s) }
+    private func accountCards(_ s: FleetStatus, _ w: CGFloat) -> some View {
+        let list = Rules.sortedAccounts(s).filter { !$0.isCodex }
+        let per = Space.inner(w) >= 760 ? 2 : 1
+        let rows = stride(from: 0, to: list.count, by: per).map { Array(list[$0..<min($0 + per, list.count)]) }
+        return VStack(spacing: 12) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, r in
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(r) { u in accountCard(u, s) }
+                    if r.count < per { Color.clear.frame(maxWidth: .infinity) }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -439,11 +494,6 @@ struct DashboardView: View {
                             Label("Its live login reads another account: the switch there didn't take", systemImage: "exclamationmark.triangle.fill")
                                 .font(DS.font(10.5, .bold)).foregroundStyle(DS.bad)
                         }
-                        let list = e.mac.sessionList ?? []
-                        if !list.isEmpty {
-                            FlowText(items: list.map { ($0.label, $0.isBusy) })
-                                .padding(.leading, 14)
-                        }
                     }
                 }
             }
@@ -458,8 +508,13 @@ struct DashboardView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10)).foregroundStyle(DS.bad)
                         Text(e.mac.displayName).font(DS.font(11.5, .bold)).foregroundStyle(DS.bad)
-                        Text(e.acct?.number.map { "swap-guard login \($0) there" } ?? "sign in again there")
-                            .font(.system(size: 10.5, design: .monospaced)).foregroundStyle(DS.muted)
+                        if let n = e.acct?.number {
+                            Text("swap-guard login \(n)").font(.system(size: 10.5, design: .monospaced)).foregroundStyle(DS.muted)
+                            Spacer(minLength: 4)
+                            CopyButton(text: "swap-guard login \(n)")
+                        } else {
+                            Text("sign in again there").font(DS.font(10.5, .medium)).foregroundStyle(DS.muted)
+                        }
                     }
                 }
             }
@@ -468,15 +523,14 @@ struct DashboardView: View {
                     .font(DS.font(10.5, .medium)).foregroundStyle(DS.faint)
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(using.isEmpty ? Color.clear : DS.main(c).opacity(0.5), lineWidth: 1.5))
-        .hoverLift()
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(using.isEmpty ? DS.canvas : DS.card))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(using.isEmpty ? DS.line : DS.main(c).opacity(0.55), lineWidth: using.isEmpty ? 1 : 1.5))
     }
 
     private func section(_ t: String) -> some View {
-        Text(t).font(DS.font(9, .bold)).tracking(0.6).foregroundStyle(DS.faint).padding(.top, 2)
+        GroupLabel(text: t).padding(.top, 2)
     }
 
     // MARK: accounts × Macs
@@ -560,36 +614,56 @@ struct DashboardView: View {
     }
 
     private func sessions(_ s: FleetStatus, _ w: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            ForEach(s.allMacs) { m in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Text(m.displayName).font(DS.font(11.5, .heavy))
-                        if let a = m.activeAlias {
-                            Text(a).font(DS.font(10, .bold)).foregroundStyle(DS.ink(model.character(a)))
-                                .padding(.horizontal, 7).frame(height: 18)
-                                .background(Capsule().fill(DS.tint(model.character(a))))
-                        }
-                        Spacer()
-                    }
-                    let list = m.sessionList ?? []
-                    if list.isEmpty {
-                        Text(m.online == false ? "Not answering" : "No sessions").font(DS.font(10.5, .medium)).foregroundStyle(DS.faint)
-                    }
-                    ForEach(Array(list.enumerated()), id: \.offset) { _, x in
-                        HStack(spacing: 8) {
-                            Circle().strokeBorder(DS.ink.opacity(0.7), lineWidth: 1.3)
-                                .background(Circle().fill(x.isBusy ? DS.ink.opacity(0.7) : .clear))
-                                .frame(width: 8, height: 8)
-                            Text(x.label).font(DS.font(11.5, .semibold)).lineLimit(1).frame(width: w < 600 ? 120 : 220, alignment: .leading)
-                                .help(x.cwd ?? "")
-                            Text(x.isBusy ? "busy" : "idle").font(DS.font(10, .medium)).foregroundStyle(DS.muted).frame(width: 30, alignment: .leading)
-                            Meter(label: nil, used: x.ctxPct, pace: nil, tint: DS.faint, big: false)
-                        }
-                        .hoverRow()
-                        .help("\(x.label)\n\(x.cwd ?? "")\n\(x.isBusy ? "Working now" : "Idle") · \(x.ctxPct.map { "\(Int($0))% of its context used" } ?? "context unknown")")
-                    }
+        let macs = s.allMacs
+        let cols = Space.wide(w) ? max(1, min(3, macs.count)) : 1
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 24, alignment: .top), count: cols),
+                         alignment: .leading, spacing: 20) {
+            ForEach(macs) { m in macSessions(m) }
+        }
+    }
+
+    private func macSessions(_ m: MacStatus) -> some View {
+        let list = m.sessionList ?? []
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Circle().fill(m.online == false ? DS.bad : DS.good).frame(width: 7, height: 7)
+                Text(m.displayName).font(DS.font(12.5, .heavy))
+                if let a = m.activeAlias {
+                    Text(a).font(DS.font(10, .bold)).foregroundStyle(DS.ink(model.character(a)))
+                        .padding(.horizontal, 7).frame(height: 18)
+                        .background(Capsule().fill(DS.tint(model.character(a))))
                 }
+                Spacer(minLength: 4)
+                Text("\(list.filter(\.isBusy).count)/\(list.count) busy").font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
+            }
+            .padding(.bottom, 8)
+            Divider().overlay(DS.line)
+            if list.isEmpty {
+                Text(m.online == false ? "Not answering" : "No sessions").font(DS.font(11, .medium)).foregroundStyle(DS.faint).padding(.top, 10)
+            }
+            ForEach(Array(list.enumerated()), id: \.offset) { i, x in
+                HStack(spacing: 8) {
+                    Circle().strokeBorder(DS.ink.opacity(0.7), lineWidth: 1.3)
+                        .background(Circle().fill(x.isBusy ? DS.ink.opacity(0.7) : .clear))
+                        .frame(width: 8, height: 8)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(x.label).font(DS.font(11.5, .semibold)).lineLimit(1).truncationMode(.tail)
+                        if x.name != nil, let f = x.cwd ?? Optional(x.folder), f != "~", !f.isEmpty {
+                            Text(f).font(DS.font(10, .medium)).foregroundStyle(DS.faint).lineLimit(1).truncationMode(.head)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(DS.row)
+                        Capsule().fill(Meter.color(x.ctxPct, tint: DS.faint)).frame(width: max(2, 56 * min(1, (x.ctxPct ?? 0) / 100)))
+                    }
+                    .frame(width: 56, height: 5)
+                    Text(x.ctxPct.map { "\(Int($0))%" } ?? "–").font(DS.font(10.5, .bold)).foregroundStyle(DS.muted).monospacedDigit()
+                        .frame(width: 32, alignment: .trailing)
+                }
+                .padding(.vertical, 7)
+                .help("\(x.label)\n\(x.cwd ?? "")\n\(x.isBusy ? "Working now" : "Idle") · \(x.ctxPct.map { "\(Int($0))% of its context used" } ?? "context unknown")")
+                if i < list.count - 1 { Divider().overlay(DS.line.opacity(0.6)) }
             }
         }
     }
@@ -612,20 +686,34 @@ struct DashboardView: View {
         }
         let ahead = items.filter(\.3).sorted { $0.0 < $1.0 }
         let past = items.filter { !$0.3 }.sorted { $0.0 > $1.0 }
-        return VStack(alignment: .leading, spacing: 7) {
-            if !ahead.isEmpty { Text("COMING UP").font(DS.font(9.5, .bold)).tracking(0.6).foregroundStyle(DS.faint) }
-            ForEach(Array(ahead.prefix(6).enumerated()), id: \.offset) { _, i in logRow(i.0, i.1, i.2, now) }
-            Text("SWAPS").font(DS.font(9.5, .bold)).tracking(0.6).foregroundStyle(DS.faint).padding(.top, ahead.isEmpty ? 0 : 6)
+        return VStack(alignment: .leading, spacing: 8) {
+            if !ahead.isEmpty { GroupLabel(text: "Coming up") }
+            ForEach(Array(ahead.prefix(4).enumerated()), id: \.offset) { _, i in logRow(i.0, i.1, i.2, now) }
+            GroupLabel(text: "Swaps").padding(.top, ahead.isEmpty ? 0 : 8)
             if past.isEmpty { Text("None in the last 7 days.").font(DS.font(11, .medium)).foregroundStyle(DS.muted) }
-            ForEach(Array(past.prefix(8).enumerated()), id: \.offset) { _, i in logRow(i.0, i.1, i.2, now) }
+            ForEach(Array(past.prefix(max(2, 6 - min(4, ahead.count))).enumerated()), id: \.offset) { _, i in logRow(i.0, i.1, i.2, now) }
+            if past.count > max(2, 6 - min(4, ahead.count)) {
+                Button {
+                    slideFrom = .trailing
+                    tab = .history
+                    model.loadInsights()
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("All swaps in History")
+                        Image(systemName: "chevron.right").font(.system(size: 8, weight: .bold))
+                    }
+                    .font(DS.font(11, .bold)).foregroundStyle(DS.muted)
+                }
+                .buttonStyle(.press)
+            }
         }
     }
 
     private func logRow(_ at: Date, _ title: String, _ detail: String, _ now: Date) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Text(Fmt.when(at, now: now)).font(DS.font(10.5, .bold)).foregroundStyle(DS.muted).frame(width: 96, alignment: .leading)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(title).font(DS.font(11.5, .bold))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(DS.font(12, .bold)).lineLimit(1)
                 Text(detail).font(DS.font(10, .medium)).foregroundStyle(DS.muted)
             }
         }
@@ -673,20 +761,6 @@ struct DashboardView: View {
         return Color(hex: 0x2F86B8)
     }
 
-    // MARK: blocks
-
-    private func block<C: View>(_ title: String, sub: String, @ViewBuilder content: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(DS.font(15, .heavy))
-                Text(sub).font(DS.font(11.5, .semibold)).foregroundStyle(DS.muted)
-            }
-            content()
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(DS.row))
-    }
 }
 
 private extension Optional where Wrapped == String {
