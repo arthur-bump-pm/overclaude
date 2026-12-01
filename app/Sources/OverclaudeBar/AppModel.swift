@@ -33,6 +33,10 @@ final class AppModel: ObservableObject {
     @Published var settings: AlertSettings { didSet { save() } }
     @Published var crewChoices: [String: Character] { didSet { save() } }
     @Published var pollMinutes: Double { didSet { save(); schedule() } }
+    /// The menu bar character in one colour, following light and dark (off: in its own colours).
+    @Published var plainMenuIcon: Bool { didSet { save() } }
+    /// A battery-style meter beside the number in the menu bar.
+    @Published var menuMeter: Bool { didSet { save() } }
     @Published var now = Date()
     /// The usage history; read only while the dashboard is open, dropped when it closes.
     @Published var history: History?
@@ -139,17 +143,31 @@ final class AppModel: ObservableObject {
 
     init(preview: Bool = false) {
         self.preview = preview
+        Self.carryOldSettings()
         settings = (defaults.data(forKey: "alertSettings")).flatMap { try? JSONDecoder().decode(AlertSettings.self, from: $0) } ?? AlertSettings()
         crewChoices = (defaults.data(forKey: "crew")).flatMap { try? JSONDecoder().decode([String: Character].self, from: $0) } ?? [:]
         let p = defaults.double(forKey: "pollMinutes")
         pollMinutes = p > 0 ? p : 2
+        plainMenuIcon = defaults.bool(forKey: "plainMenuIcon")
+        menuMeter = defaults.object(forKey: "menuMeter") as? Bool ?? false
         alertState = (try? Data(contentsOf: Self.stateURL)).flatMap { try? JSONDecoder().decode(AlertState.self, from: $0) } ?? AlertState()
+    }
+
+    /// The app was "overclaude" (local.overclaude.bar) before 1.13: on the first launch as
+    /// Huddle, take its settings over (characters, alerts, menu bar spot) so nothing resets.
+    private static func carryOldSettings() {
+        let d = UserDefaults.standard
+        guard Bundle.main.bundleIdentifier == "local.huddle.app", d.object(forKey: "carriedOldSettings") == nil else { return }
+        for (k, v) in d.persistentDomain(forName: "local.overclaude.bar") ?? [:] where d.object(forKey: k) == nil { d.set(v, forKey: k) }
+        d.set(true, forKey: "carriedOldSettings")
     }
 
     private func save() {
         defaults.set(try? JSONEncoder().encode(settings), forKey: "alertSettings")
         defaults.set(try? JSONEncoder().encode(crewChoices), forKey: "crew")
         defaults.set(pollMinutes, forKey: "pollMinutes")
+        defaults.set(plainMenuIcon, forKey: "plainMenuIcon")
+        defaults.set(menuMeter, forKey: "menuMeter")
         onChange?()
     }
 

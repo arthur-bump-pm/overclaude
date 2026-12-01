@@ -186,6 +186,19 @@ struct SettingsView: View {
                 }
             }
             Card {
+                Row("Menu bar icon", "The active account's character") {
+                    Picker("", selection: $model.plainMenuIcon) {
+                        Text("Colour").tag(false)
+                        Text("Plain").tag(true)
+                    }
+                    .labelsHidden().pickerStyle(.segmented).frame(width: 150)
+                }
+                Divider().overlay(DS.line)
+                Row("Battery meter", model.menuMeter ? "Shows the week left, draining like a battery" : "Shows the week used as a number") {
+                    Toggle("", isOn: $model.menuMeter).labelsHidden()
+                }
+            }
+            Card {
                 Row("Open at login", nil) {
                     Toggle("", isOn: $login).labelsHidden()
                         .onChange(of: login) { _, v in if v != model.launchAtLogin { model.launchAtLogin = v } }
@@ -193,12 +206,15 @@ struct SettingsView: View {
             }
             Card {
                 Row("Notifications", notifications == true ? "Allowed" : (notifications == false ? "Off: alerts can't reach you" : "Checking…")) {
-                    SmallButton("Open") {
-                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!)
+                    HStack(spacing: 6) {
+                        if notifications == true { SmallButton("Send test") { Notifier.test() } }
+                        SmallButton("Open") {
+                            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!)
+                        }
                     }
                 }
             }
-            Text("overclaude \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "") · reads swap-guard fleet status")
+            Text("Huddle \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "") · reads swap-guard fleet status")
                 .font(DS.font(10.5, .medium)).foregroundStyle(DS.faint)
                 .frame(maxWidth: .infinity)
         }

@@ -52,6 +52,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         updateItem()
         model.start()
+        // Debug: `--test-notification` posts the sample alert at launch.
+        if CommandLine.arguments.contains("--test-notification") { Notifier.test() }
         // Debug: open the panel or Settings once the first reading is in.
         if args.contains("--open-panel") { DispatchQueue.main.asyncAfter(deadline: .now() + 6) { self.showPopover() } }
         if args.contains("--open-settings") { DispatchQueue.main.asyncAfter(deadline: .now() + 6) { self.openSettings() } }
@@ -135,7 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let host = NSHostingController(rootView: DashboardView(model: model))
             host.sizingOptions = []
             let w = NSWindow(contentViewController: host)
-            w.title = "overclaude"
+            w.title = "Huddle"
             w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
@@ -171,7 +173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         app.addItem(withTitle: "Dashboard", action: #selector(menuDashboard), keyEquivalent: "d").target = self
         app.addItem(withTitle: "Refresh", action: #selector(menuRefresh), keyEquivalent: "r").target = self
         app.addItem(.separator())
-        app.addItem(withTitle: "Quit overclaude", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        app.addItem(withTitle: "Quit Huddle", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = app
         let editItem = NSMenuItem(); main.addItem(editItem)
         let edit = NSMenu(title: "Edit")
@@ -266,7 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if settingsWindow == nil {
             let host = NSHostingController(rootView: SettingsView(model: model))
             let w = NSWindow(contentViewController: host)
-            w.title = "overclaude Settings"
+            w.title = "Huddle Settings"
             w.styleMask = [.titled, .closable, .fullSizeContentView]
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
@@ -291,14 +293,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func updateItem() {
         guard let b = item?.button else { return }
         let a = model.activeHere
-        let c = a.map { model.character($0.alias) }
+        var c = a.map { model.character($0.alias) }
+        // Debug: `--menu-character pip [--menu-plain]` shows that character in the menu bar (nothing is saved).
+        let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--menu-character"), i + 1 < args.count,
+           let o = OverclaudeCore.Character.allCases.first(where: { $0.rawValue == args[i + 1] }) { c = o }
         let used = a.flatMap { $0.sevenDay?.pct }
         let sug = model.suggestion
         // The arrow is for this Mac's own move; a move elsewhere shows as the red dot.
         let target = sug.flatMap { $0.moveTarget == "local" ? model.character($0.to) : nil }
-        b.image = MenuGlyph.image(active: c, text: used.map { "\(Int($0.rounded()))%" } ?? (model.error != nil ? "!" : "…"),
-                                  target: target, dot: model.needsYou)
-        b.toolTip = a.map { "\($0.alias): \(used.map { "\(Int($0.rounded()))%" } ?? "–") of the week used" + (sug.map { " · move \($0.mac) → \($0.to)" } ?? "") } ?? "overclaude"
+        // The meter fills with the week left, like a battery draining (or with the week used).
+        let usedMode = args.contains("--meter-used")
+        let left = used.map { max(0, 100 - $0) }
+        let shown = usedMode || !model.menuMeter ? used : left
+        let meter = model.menuMeter ? (usedMode ? used : left).map { $0 / 100 } : nil
+        b.image = MenuGlyph.image(active: c, text: shown.map { "\(Int($0.rounded()))%" } ?? (model.error != nil ? "!" : "…"),
+                                  target: target, dot: model.needsYou, plain: model.plainMenuIcon || args.contains("--menu-plain"),
+                                  meter: meter, used: used)
+        b.toolTip = a.map { "\($0.alias): \(shown.map { "\(Int($0.rounded()))%" } ?? "–") of the week \(shown == used ? "used" : "left")" + (sug.map { " · move \($0.mac) → \($0.to)" } ?? "") } ?? "Huddle"
     }
 
     /// Writes the menu bar item, light and dark, to a PNG (for checking the glyph).
@@ -309,7 +321,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let a = model.activeHere
         let sug = model.suggestion
         let img = MenuGlyph.image(active: a.map { model.character($0.alias) }, text: a.flatMap { $0.sevenDay?.pct }.map { "\(Int($0.rounded()))%" } ?? "…",
-                                  target: sug.flatMap { $0.moveTarget == "local" ? model.character($0.to) : nil }, dot: model.needsYou)
+                                  target: sug.flatMap { $0.moveTarget == "local" ? model.character($0.to) : nil }, dot: model.needsYou,
+                                  plain: CommandLine.arguments.contains("--menu-plain"))
         let scale: CGFloat = 4
         let w = Int((img.size.width + 16) * scale), h = Int((img.size.height + 8) * scale)
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h * 2, bitsPerSample: 8, samplesPerPixel: 4,
@@ -336,7 +349,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let host = NSHostingController(rootView: PanelView(model: model))
         let w = NSWindow(contentViewController: host)
-        w.title = "overclaude preview"
+        w.title = "Huddle preview"
         w.styleMask = [.titled, .closable, .resizable]
         w.setContentSize(host.view.fittingSize)
         w.center()
@@ -371,44 +384,73 @@ final class FloatingPanel: NSPanel {
 }
 
 enum MenuGlyph {
-    static func image(active: OverclaudeCore.Character?, text: String, target: OverclaudeCore.Character?, dot: Bool) -> NSImage {
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+    /// `meter`: how full to draw the battery-style meter (0…1), nil for none. `used` (0…100) picks its colour.
+    static func image(active: OverclaudeCore.Character?, text: String, target: OverclaudeCore.Character?, dot: Bool, plain: Bool = false,
+                      meter: Double? = nil, used: Double? = nil) -> NSImage {
+        // The same size and weight as the battery percentage beside it.
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         let textSize = (text as NSString).size(withAttributes: [.font: font])
-        let g: CGFloat = 16
-        var w: CGFloat = g + 4 + ceil(textSize.width)
+        // The character is drawn at nearly the full menu bar height so it reads beside the number.
+        let g: CGFloat = 21, h: CGFloat = 22
+        var w: CGFloat = g + 3 + ceil(textSize.width)
+        let mw: CGFloat = 24   // the meter: a 21 pt body and its nub, like the battery's
+        if meter != nil { w += 4 + mw }
         if target != nil { w += 4 + 10 + 3 + g }
-        let size = NSSize(width: w, height: 18)
+        let size = NSSize(width: w, height: h)
         return NSImage(size: size, flipped: false) { _ in
             let ink = NSColor.labelColor
             var x: CGFloat = 0
             func glyph(_ c: OverclaudeCore.Character?, at x: CGFloat) {
-                let r = NSRect(x: x, y: 1, width: g, height: g)
-                if let c, let img = Art.silhouette(c) {
-                    let tinted = NSImage(size: r.size, flipped: false) { rr in
-                        img.draw(in: rr)
-                        ink.set()
-                        rr.fill(using: .sourceAtop)
-                        return true
-                    }
-                    tinted.draw(in: r)
+                let r = NSRect(x: x, y: (h - g) / 2, width: g, height: g)
+                if let c, !plain, let img = Art.glyph(c) {
+                    // A small flat drawing of the character in its own colours.
+                    img.draw(in: r)
+                } else if let c, let m = Art.glyphMask(c), let ctx = NSGraphicsContext.current?.cgContext {
+                    // Plain: the character's shape in the menu bar's ink, eyes and the rest cut out.
+                    ctx.saveGState()
+                    ctx.clip(to: r, mask: m)
+                    ink.setFill()
+                    r.fill()
+                    ctx.restoreGState()
                 } else {
                     ink.setFill()
                     NSBezierPath(ovalIn: r.insetBy(dx: 2, dy: 2)).fill()
                 }
             }
+            // Like the battery: the percentage first, then the character and its meter.
+            (text as NSString).draw(at: NSPoint(x: x, y: (h - textSize.height) / 2), withAttributes: [.font: font, .foregroundColor: ink])
+            x += ceil(textSize.width) + 3
             glyph(active, at: x)
             if dot {
                 NSColor.systemRed.setFill()
-                NSBezierPath(ovalIn: NSRect(x: g - 6, y: g - 5, width: 6.5, height: 6.5)).fill()
+                NSBezierPath(ovalIn: NSRect(x: x + g - 6.5, y: h - 7, width: 6.5, height: 6.5)).fill()
             }
-            x += g + 4
-            (text as NSString).draw(at: NSPoint(x: x, y: (18 - textSize.height) / 2), withAttributes: [.font: font, .foregroundColor: ink])
-            x += ceil(textSize.width)
+            x += g
+            if let meter {
+                x += 4
+                let body = NSRect(x: x + 0.5, y: (h - 11) / 2, width: mw - 2.5, height: 11)
+                let rim = NSBezierPath(roundedRect: body, xRadius: 3.2, yRadius: 3.2)
+                rim.lineWidth = 1
+                ink.withAlphaComponent(0.45).setStroke(); rim.stroke()
+                ink.withAlphaComponent(0.45).setFill()
+                NSBezierPath(roundedRect: NSRect(x: body.maxX + 0.8, y: h / 2 - 2, width: 1.6, height: 4), xRadius: 0.8, yRadius: 0.8).fill()
+                let inner = body.insetBy(dx: 2, dy: 2)
+                let f = max(0, min(1, meter))
+                if f > 0 {
+                    // White (the menu bar's ink) like the battery; orange near the limit, red at it.
+                    let u = used ?? 0
+                    (u >= 95 ? NSColor.systemRed : u >= 85 ? NSColor.systemOrange : ink).setFill()
+                    NSBezierPath(roundedRect: NSRect(x: inner.minX, y: inner.minY, width: max(2, inner.width * f), height: inner.height),
+                                 xRadius: 1.6, yRadius: 1.6).fill()
+                }
+                x += mw
+            }
             if let target {
                 x += 4
                 let arrow = NSBezierPath()
-                arrow.move(to: NSPoint(x: x, y: 9)); arrow.line(to: NSPoint(x: x + 9, y: 9))
-                arrow.move(to: NSPoint(x: x + 5.5, y: 12.5)); arrow.line(to: NSPoint(x: x + 9, y: 9)); arrow.line(to: NSPoint(x: x + 5.5, y: 5.5))
+                let m = h / 2
+                arrow.move(to: NSPoint(x: x, y: m)); arrow.line(to: NSPoint(x: x + 9, y: m))
+                arrow.move(to: NSPoint(x: x + 5.5, y: m + 3.5)); arrow.line(to: NSPoint(x: x + 9, y: m)); arrow.line(to: NSPoint(x: x + 5.5, y: m - 3.5))
                 arrow.lineWidth = 1.6; arrow.lineCapStyle = .round; arrow.lineJoinStyle = .round
                 ink.setStroke(); arrow.stroke()
                 x += 10 + 3

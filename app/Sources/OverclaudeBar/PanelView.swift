@@ -361,7 +361,7 @@ struct PanelView: View {
             .buttonStyle(.press).foregroundStyle(DS.muted).help("Refresh")
             iconButton("chart.bar.xaxis", "Dashboard", action: openDashboard)
             iconButton("gearshape", "Settings", action: openSettings)
-            iconButton("power", "Quit overclaude") { NSApp.terminate(nil) }
+            iconButton("power", "Quit Huddle") { NSApp.terminate(nil) }
         }
         .font(DS.font(10.5, .medium))
         .padding(.leading, 14).padding(.trailing, 8).frame(height: 32)

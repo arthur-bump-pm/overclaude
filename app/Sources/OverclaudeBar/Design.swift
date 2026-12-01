@@ -59,6 +59,33 @@ enum Art {
     static func face(_ c: OverclaudeCore.Character, _ m: Mood) -> NSImage? { image("face-\(c.rawValue)-\(m.rawValue)") }
     static func crew(_ c: OverclaudeCore.Character, _ m: Mood) -> NSImage? { image("crew-\(c.rawValue)-\(m.rawValue)") }
     static func silhouette(_ c: OverclaudeCore.Character) -> NSImage? { image("sil-\(c.rawValue)") }
+    static func glyph(_ c: OverclaudeCore.Character) -> NSImage? { image("glyph-\(c.rawValue)") }
+
+    private static var masks: [OverclaudeCore.Character: CGImage] = [:]
+    /// The menu bar glyph as a mask: the drawing's dark parts are the shape, its light
+    /// parts (eyes, mouth, headband…) are holes, so any colour can fill it.
+    static func glyphMask(_ c: OverclaudeCore.Character) -> CGImage? {
+        if let m = masks[c] { return m }
+        guard let img = silhouette(c) else { return nil }
+        let px = 96
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8, samplesPerPixel: 4,
+                                         hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: px * 4, bitsPerPixel: 32),
+              let d = rep.bitmapData else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        img.draw(in: NSRect(x: 0, y: 0, width: px, height: px))
+        NSGraphicsContext.restoreGraphicsState()
+        for i in 0..<(px * px) {
+            let p = d + i * 4
+            let a = Double(p[3]) / 255
+            guard a > 0 else { continue }
+            let light = min(1, (Double(p[0]) + Double(p[1]) + Double(p[2])) / 3 / 255 / a)
+            p[0] = 0; p[1] = 0; p[2] = 0; p[3] = UInt8((a * (1 - light) * 255).rounded())
+        }
+        guard let cg = rep.cgImage else { return nil }
+        masks[c] = cg
+        return cg
+    }
 }
 
 struct Face: View {

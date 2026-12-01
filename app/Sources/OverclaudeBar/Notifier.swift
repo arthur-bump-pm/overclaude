@@ -27,6 +27,16 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         return s.authorizationStatus == .authorized || s.authorizationStatus == .provisional
     }
 
+    /// A sample alert, so you can see how alerts look (and that they arrive).
+    static func test() {
+        let content = UNMutableNotificationContent()
+        content.title = "Huddle"
+        content.body = "This is how alerts look. Real ones say which account or Mac needs you."
+        content.sound = .default
+        content.categoryIdentifier = "plain"
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "test-\(UUID().uuidString)", content: content, trigger: nil))
+    }
+
     static func post(_ a: Alert) {
         let content = UNMutableNotificationContent()
         content.title = a.title

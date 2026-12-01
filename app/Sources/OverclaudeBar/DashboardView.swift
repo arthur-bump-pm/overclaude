@@ -110,7 +110,7 @@ struct DashboardView: View {
 
     private func header(_ w: CGFloat) -> some View {
         HStack(spacing: 10) {
-            if w >= 560 { Text("overclaude").font(DS.font(15, .heavy)) }
+            if w >= 560 { Text("Huddle").font(DS.font(15, .heavy)) }
             Segmented(options: Tab.allCases.map { ($0, $0.rawValue) },
                       selection: Binding(get: { tab }, set: { t in
                           let order = Tab.allCases
