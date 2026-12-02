@@ -56,7 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if CommandLine.arguments.contains("--test-notification") { Notifier.test() }
         // Debug: open the panel or Settings once the first reading is in.
         if args.contains("--open-panel") { DispatchQueue.main.asyncAfter(deadline: .now() + 6) { self.showPopover() } }
-        if args.contains("--open-settings") { DispatchQueue.main.asyncAfter(deadline: .now() + 6) { self.openSettings() } }
+        if args.contains("--open-settings") || args.contains("--connect-grok-usage") { DispatchQueue.main.asyncAfter(deadline: .now() + 6) { self.openSettings() } }
         if let i = args.firstIndex(of: "--dashboard-png"), i + 1 < args.count {
             // Debug: the whole dashboard, unscrolled, to a PNG once the data is in.
             model.dashboardOpen = true
@@ -297,7 +297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Debug: `--menu-character pip [--menu-plain]` shows that character in the menu bar (nothing is saved).
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--menu-character"), i + 1 < args.count,
-           let o = OverclaudeCore.Character.allCases.first(where: { $0.rawValue == args[i + 1] }) { c = o }
+           let o = OverclaudeCore.Character(rawValue: args[i + 1]) { c = o }
         let used = a.flatMap { $0.sevenDay?.pct }
         let sug = model.suggestion
         // The arrow is for this Mac's own move; a move elsewhere shows as the red dot.

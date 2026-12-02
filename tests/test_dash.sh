@@ -13,6 +13,7 @@ cat > "$F" <<JSON
   {"alias":"work","email":"work@example.com","sevenDay":{"pct":96,"resetsAt":"2030-01-01T00:00:00Z","willLastToReset":false,"projectedExhaustionAt":"2029-12-31T00:00:00Z"},"fable":{"pct":40},"activeOn":["laptop"]},
   {"alias":"personal","email":"personal@example.com","sevenDay":{"pct":100,"resetsAt":"2030-01-02T00:00:00Z","willLastToReset":false}},
   {"alias":"extra","email":"extra@example.com","sevenDay":{"pct":12.4,"resetsAt":"2030-01-03T00:00:00Z","willLastToReset":true},"activeOn":["hub"]},
+  {"alias":"grok","kind":"grok","sevenDay":{"pct":0,"resetsAt":null},"usageAgeSeconds":7200},
   {"alias":"codex","kind":"codex","windows":[{"pct":30,"resetsAt":1893456000,"label":"week"},{"pct":55,"resetsAt":1893456000,"label":"5h"}]}],
  "macs":[
   {"name":"this Mac","macName":"laptop","self":true,"online":true,"kit":"1.12.0","sessions":2,"busy":1,"activeAlias":"work",
@@ -35,6 +36,8 @@ assert_contains "$(line personal)" "100%" "a full account shows 100% used"
 assert_contains "$(line personal)" "used up, back" "and when it's back"
 assert_contains "$(line extra)" " 12%" "rounded % used"
 assert_contains "$(line extra)" "resets " "an account that lasts shows its reset"
+assert_contains "$(line grok)" "  0%" "Grok displays zero used"
+assert_contains "$(line grok)" "120m old" "Grok stale snapshot is marked"
 assert_contains "$(line Codex)" " 55%" "Codex shows its fullest window as used"
 assert_contains "$(line Codex)" "(5h)" "named"
 assert_contains "$out" "laptop     on work" "this Mac by its own name, with its account"

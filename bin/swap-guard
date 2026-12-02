@@ -114,6 +114,7 @@ usage: swap-guard <subcommand> [args]
                                   which Chrome profile a re-login opens in
   login --new                     add a new account the same safe way
   version-check [--force]         newest overclaude on PyPI (cached for a day)
+  grok-usage [record --used-percent N ...]  record or read dashboard weekly quota
   codex-usage [--refresh]         Codex CLI rate limits per Codex home, live from Codex (logs as fallback)
   codex-ready                     can /handoff codex work here? (CLI, overcodex hook, limits)
   codex-route                     read-only Claude-first automatic routing decision
@@ -1245,7 +1246,110 @@ sort -t "$(printf '\t')" -k2,2n "$rows" | awk -F '\t' -v start="$start" -v swf="
 sort -u "$info"
 jq -cR --argjson cut "$start" 'fromjson? | select(type == "object" and (.ts | type) == "string")
   | select((.ts | sub("\\.[0-9]+"; "") | try fromdateiso8601 catch 0) >= $cut)' "$SR/usage-history.jsonl" 2>/dev/null | sed 's/^/H	/'
+jq -cR --argjson cut "$start" --argjson now "$now" 'fromjson? | select(.kind == "grok" and (.name | type) == "string" and (.name | length) > 0 and (.asOf | type) == "number" and .asOf >= $cut and .asOf <= $now)
+  | . as $sample | .windows[]? | select((.id == "weekly" or .windowMinutes == 10080) and (.pct | type) == "number" and .pct >= 0 and .pct <= 100)
+  | {account: $sample.name, t: $sample.asOf, pct: .pct}' "$SR/grok-usage-history.jsonl" 2>/dev/null | sed 's/^/G	/'
 rm -f "${rows:?}" "${sw:?}" "${info:?}"
+# Session metadata identifies the account independently of this Mac's profile name.
+if [ -x "$HOME/.local/bin/swap-guard" ]; then
+  "$HOME/.local/bin/swap-guard" codex-usage >/dev/null 2>&1
+fi
+python3 - "$start" "$(date +%s)" <<'PYQUOTA'
+import datetime
+import hashlib
+import json
+import os
+import pathlib
+import sys
+
+cut, end = map(int, sys.argv[1:])
+home = pathlib.Path.home()
+homes = [("primary", home / ".codex")]
+homes.extend((p.name, p) for p in (home / ".codex-accounts").glob("*") if p.is_dir() and not p.name.startswith("."))
+
+def record(account, identity, t, minutes, pct):
+    if not isinstance(t, (int, float)) or not cut <= t <= end:
+        return
+    if not isinstance(minutes, int) or minutes <= 0 or type(pct) not in (int, float) or not 0 <= pct <= 100:
+        return
+    if minutes in (10079, 10081):
+        minutes = 10080
+    readings[(account, identity, minutes, t)] = pct
+
+readings = {}
+activity = []
+for account, root in homes:
+    for folder in ("sessions", "archived_sessions"):
+        for path in (root / folder).rglob("rollout-*.jsonl"):
+            try:
+                if path.stat().st_mtime < cut:
+                    continue
+                identity = None
+                session = path.stem
+                cwd = ""
+                previous = 0
+                hourly = {}
+                with path.open("rb") as log:
+                    for line in log:
+                        if b'"token_count"' not in line and b'"session_meta"' not in line:
+                            continue
+                        try:
+                            event = json.loads(line)
+                            payload = event["payload"]
+                            if event.get("type") == "session_meta":
+                                session = payload.get("id") or session
+                                cwd = payload.get("cwd") or cwd
+                                ids = [payload.get(k) for k in ("creator_account_id", "creator_user_id")]
+                                if all(isinstance(x, str) and x for x in ids):
+                                    identity = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
+                                continue
+                            if event.get("type") != "event_msg" or payload.get("type") != "token_count":
+                                continue
+                            t = datetime.datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00")).timestamp()
+                            info = payload.get("info") or {}
+                            usage = info.get("total_token_usage") or {}
+                            total = usage.get("total_tokens")
+                            if type(total) is int and 0 <= total <= 9223372036854775807:
+                                delta = total - previous if total >= previous else total
+                                previous = total
+                                if cut <= t <= end and delta > 0:
+                                    hour = int(t // 3600) * 3600
+                                    hourly[hour] = hourly.get(hour, 0) + delta
+                            limits = payload.get("rate_limits") or {}
+                            if limits.get("limit_id") not in (None, "codex"):
+                                continue
+                            for slot in ("primary", "secondary"):
+                                window = limits.get(slot) or {}
+                                record(account, identity, t, window.get("window_minutes"), window.get("used_percent"))
+                        except (ValueError, KeyError, TypeError, AttributeError):
+                            continue
+                cwd = os.path.normpath(cwd) if cwd else ""
+                if cwd == str(home):
+                    cwd = "~"
+                elif cwd.startswith(str(home) + "/"):
+                    cwd = "~" + cwd[len(str(home)):]
+                for hour, tokens in hourly.items():
+                    activity.append(dict(account=account, identity=identity, session=session, folder=cwd, h=hour, tokens=tokens))
+            except OSError:
+                continue
+
+for path in (home / ".claude-swap-backup/cache/codex-history").glob("*.jsonl"):
+    if path.stat().st_mtime < cut:
+        continue
+    with path.open() as f:
+        for line in f:
+            try:
+                p = json.loads(line)
+                record(p["account"], p.get("identity"), p["t"], p["minutes"], p["pct"])
+            except (ValueError, KeyError, TypeError):
+                continue
+
+for row in activity:
+    print("A", json.dumps(row), sep="\t")
+
+for (account, identity, minutes, t), pct in readings.items():
+    print("Q", json.dumps(dict(account=account, identity=identity, minutes=minutes, t=t, pct=pct)), sep="\t")
+PYQUOTA
 echo 'END'
 EOF
 }
@@ -1517,7 +1621,7 @@ cat > "$ba" <<'AWK'
       b = (br[id] == "") ? "(not recorded)" : br[id]
       add("project", p, c, ctx, o[id]); add("branch", p "\t" b, c, ctx, o[id]); add("kind", kd[id], c, ctx, o[id]); add("model", fam(m[id]), c, ctx, o[id]); add("agent", (sd[id] == "" || sd[id] == "0") ? "main" : sd[id], c, ctx, o[id])
       ac = acctat(ts[id] + 0); add("account", ac, c, ctx, o[id]); add("pacct", p "\t" ac, c, ctx, o[id]); add("bacct", p "\t" b "\t" ac, c, ctx, o[id])
-      s = ses[id]; sac[s "\t" ac] += c; sq[s, ++sn[s]] = id; scost[s] += c; scalls[s]++; sproj[s] = p; sed[s] += ed[id]; srt[s] += rt[id]
+      s = ses[id]; sac[s "\t" ac] += c; sq[s, ++sn[s]] = id; scost[s] += c; stokens[s] += ctx + o[id]; scalls[s]++; sproj[s] = p; sed[s] += ed[id]; srt[s] += rt[id]
       if (ctx > maxctx[s]) maxctx[s] = ctx
       if (!(s in minctx) || ctx < minctx[s]) minctx[s] = ctx
       # Big context: what the calls over 200k cost, and the part spent re-reading above 200k.
@@ -1564,7 +1668,7 @@ cat > "$ba" <<'AWK'
     for (x in used) printf "U\t%s\t%d\n", x, used[x]
     # Each session's accounts, the costliest first ("work,personal").
     for (x in sac) { split(x, q, "\t"); if (!(q[1] in sacl) || sac[x] > sacb[q[1]]) { sacl[q[1]] = q[2] (q[1] in sacl ? "," sacl[q[1]] : ""); sacb[q[1]] = sac[x] } else sacl[q[1]] = sacl[q[1]] "," q[2] }
-    for (s in scost) printf "S\t%s\t%s\t%.4f\t%d\t%d\t%d\t%d\t%d\t%s\n", s, sproj[s], scost[s], scalls[s], maxctx[s], kn[s] + 0, sed[s], srt[s], sacl[s] > sfile
+    for (s in scost) printf "S\t%s\t%s\t%.4f\t%d\t%d\t%d\t%d\t%d\t%s\t%.0f\n", s, sproj[s], scost[s], scalls[s], maxctx[s], kn[s] + 0, sed[s], srt[s], sacl[s], stokens[s] > sfile
   }
 AWK
 # Each log's facts are kept (BD/<key>.f6; the number goes up when the facts change) and read again only when the log changed.
@@ -1648,7 +1752,7 @@ offs=$(date +%z | awk '{ s = (substr($0, 1, 1) == "-") ? -1 : 1; print s * (subs
   cut -f4 "$todo" | awk -v bd="$BD" '{ f = bd "/" $0 ".f6"; while ((getline l < f) > 0) print l; close(f) }'
 } | awk -F '\t' -v start="$start" -v sfile="$sf" "$PRICE_AWK"" $(cat "$ba")" > "$out"
 cat "$out"
-sort -t "$(printf '\t')" -k4,4gr "$sf" | head -n 25
+cat "$sf"
 # This Mac's setup, for the checks that need it: what is installed (to find what is
 # never used), the memory and CLAUDE.md files loaded into every session, and the
 # auto-compact window.
@@ -1665,19 +1769,30 @@ done
 w=$(jq -r '.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW // .autoCompactWindow // ([.modelSettings // {} | .[] | .autoCompactWindow? | numbers] | max) // empty' "$HOME/.claude/settings.json" 2>/dev/null)
 printf 'G\tautocompact\t%s\t0\n' "${w:-default}"
 # Codex sessions: tokens (Codex logs no prices) and the Codex week % as last seen.
-find "$HOME/.codex/sessions" -name 'rollout-*.jsonl' -type f -mtime "-$((DAYS + 1))" 2>/dev/null | while IFS= read -r f; do
-  /usr/bin/grep -E '"type":"(session_meta|turn_context)"|"token_count"' "$f" 2>/dev/null | jq -R -s -r --argjson cut "$start" '
+for ch in "$HOME/.codex" "$HOME"/.codex-accounts/*; do
+  [ -d "$ch/sessions" ] || [ -d "$ch/archived_sessions" ] || continue
+  account="${ch##*/}"; [ "$account" = .codex ] && account=primary
+  find "$ch/sessions" "$ch/archived_sessions" -name 'rollout-*.jsonl' -type f -mtime "-$((DAYS + 1))" 2>/dev/null | while IFS= read -r f; do
+  /usr/bin/grep -E '"type"[[:space:]]*:[[:space:]]*"(session_meta|turn_context)"|"token_count"' "$f" 2>/dev/null | jq -R -s -r --argjson cut "$start" --arg account "$account" --arg session "${f##*/}" '
     [split("\n")[] | fromjson? | select(type == "object")] as $l
     | ([$l[] | select(.type == "session_meta") | .payload][0] // {}) as $m
-    | ([$l[] | select(.payload.type == "token_count" and .payload.info != null) | .payload] | last) as $t
-    | ((($m.timestamp // ([$l[] | .timestamp] | first) // "") | sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch 0)) as $ts
-    | select($t != null and $ts >= $cut)
+    | ((($m.timestamp // ([$l[] | .timestamp] | first) // "") | sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch 0)) as $started
+    | (reduce ($l[] | select(.payload.type == "token_count" and .payload.info.total_token_usage != null)) as $e
+       ({prev: [0,0,0], sums: [0,0,0], ts: 0, week: ""};
+        [$e.payload.info.total_token_usage | .input_tokens // 0, .cached_input_tokens // 0, .output_tokens // 0] as $v
+        | (($e.timestamp // "") | sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch $started) as $ts
+        | .sums = [range(0;3) as $i | .sums[$i] + (if $ts >= $cut then (if $v[$i] >= .prev[$i] then $v[$i] - .prev[$i] else $v[$i] end) else 0 end)]
+        | .prev = $v | if $ts >= $cut then .ts = $ts
+          | .week = ([$e.payload.rate_limits.primary, $e.payload.rate_limits.secondary] | map(select(.window_minutes == 10080) | .used_percent // empty) | first //
+              (if $e.payload.rate_limits.primary.window_minutes == null and $e.payload.rate_limits.secondary.window_minutes == null then $e.payload.rate_limits.primary.used_percent else null end) // .week)
+          else . end)) as $t
+    | select($t.ts > 0)
     | ([$l[] | select(.type == "turn_context") | .payload.model // empty] | group_by(.) | max_by(length) | first // "codex") as $model
-    | ["D", $ts, ($m.cwd // ""), $model, ($t.info.total_token_usage.input_tokens // 0), ($t.info.total_token_usage.cached_input_tokens // 0),
-       ($t.info.total_token_usage.output_tokens // 0), ($t.rate_limits.primary.used_percent // "")] | @tsv' 2>/dev/null
-done | while IFS="$(printf '\t')" read -r _ ts cwd model ci cc co wp; do
+    | ["D", $t.ts, ($m.cwd // "unknown"), $model, $t.sums[0], $t.sums[1], $t.sums[2], (if $t.week == "" then "-" else ($t.week | tostring) end), $account, ($m.id // $session)] | @tsv' 2>/dev/null
+done | while IFS="$(printf '\t')" read -r _ ts cwd model ci cc co wp account session; do
   r="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)"; r="${r#/private}"
-  printf 'D\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$ts" "${r:-$cwd}" "$model" "$ci" "$cc" "$co" "$wp"
+  printf 'D\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$ts" "${r:-$cwd}" "$model" "$ci" "$cc" "$co" "${wp:--}" "$account" "$session"
+done
 done
 # The week % readings, to learn what 1% of a week is worth in usage.
 jq -R -r --argjson cut "$start" 'fromjson? | select(type == "object" and (.ts | type) == "string" and .acct != null)
@@ -1809,7 +1924,7 @@ cmd_burn() {
   case "$days" in ''|*[!0-9]*) echo "burn: --days must be a whole number" >&2; return 2;; esac
   [ "$days" -ge 1 ] && [ "$days" -le 60 ] || days=14
   cache="$STATE_ROOT/cache/burn.$days.json"
-  if [ -f "$cache" ] && jq -e --argjson d "$days" '.days == $d' "$cache" >/dev/null 2>&1; then
+  if [ -f "$cache" ] && jq -e --argjson d "$days" '.days == $d and .codexSchema == 4' "$cache" >/dev/null 2>&1; then
     if [ "$cached" -eq 1 ] || { [ "$fresh" -eq 0 ] && [ -z "$(find "$cache" -mmin +10 2>/dev/null)" ] \
        && jq -e '[.macs[]? | select(.answered == false)] | length == 0' "$cache" >/dev/null 2>&1; }; then
       _burn_out "$cache" "$text"; return 0
@@ -1873,7 +1988,7 @@ cmd_burn() {
     def num: tonumber? // 0;
     def top($k): sort_by(-.usd) | .[:$k];
     def sumrows: {usd: (map(.usd) | add // 0), calls: (map(.calls) | add // 0), ctx: (map(.ctx) | add // 0), out: (map(.out) | add // 0)}
-      | . + {avgCtx: (if .calls > 0 then (.ctx / .calls | floor) else 0 end)} | del(.ctx);
+      | . + {tokens: (.ctx + .out), avgCtx: (if .calls > 0 then (.ctx / .calls | floor) else 0 end)} | del(.ctx);
     split("\n") | map(select(. != "") | split("\t")) as $l
     | [$l[] | select(.[1] == "B" and .[2] == "pacct") | {mac: .[0], name: .[3], acct: .[4], usd: (.[5] | num), calls: (.[6] | num)}] as $pa
     | [$l[] | select(.[1] == "B" and .[2] == "bacct") | {mac: .[0], name: .[3], branch: .[4], acct: .[5], usd: (.[6] | num), calls: (.[7] | num)}] as $ba
@@ -1885,7 +2000,7 @@ cmd_burn() {
     | [$l[] | select(.[1] == "G") | {mac: .[0], kind: .[2], name: .[3], val: .[4]}] as $g
     | [$l[] | select(.[1] == "U") | {mac: .[0], kind: .[2], name: .[3], n: (.[4] | num)}] as $u
     | def dim($d): [$b[] | select(.dim == $d)] | group_by(.name) | map({name: .[0].name, macs: (map(.mac) | unique)} + sumrows) | top(30);
-    {days: $days, generatedAt: $now,
+    {days: $days, generatedAt: $now, codexSchema: 4,
      totalUsd: ([$l[] | select(.[1] == "T") | .[2] | num] | add // 0),
      calls: ([$l[] | select(.[1] == "T") | .[3] | num] | add // 0),
      macs: ([$l[] | .[0]] | unique | map(. as $m | {name: $m,
@@ -1896,17 +2011,29 @@ cmd_burn() {
      byProject: (dim("project") | map(.name as $n | . + {where: where([$pa[] | select(.name == $n)])})),
      byAccount: dim("account"), byKind: dim("kind"), byModel: dim("model"), byAgent: dim("agent"),
      # Codex: tokens per project (no prices in its logs) and its week % as last seen.
-     codex: ([$l[] | select(.[1] == "D") | {mac: .[0], ts: (.[2] | num), project: .[3], model: .[4], input: (.[5] | num), cached: (.[6] | num), output: (.[7] | num), week: .[8]}] as $d
+     codex: (([$l[] | select(.[1] == "D") | {mac: .[0], ts: (.[2] | num), project: .[3], model: .[4], input: (.[5] | num), cached: (.[6] | num), output: (.[7] | num), week: .[8], account: .[9], session: .[10]}]
+        | group_by(.session // [.mac, .ts, .project, .model]) | map(max_by((.input + .output), .ts, (.account == "primary")))) as $d
         | if ($d | length) == 0 then null else
           {sessions: ($d | length), input: ([$d[].input] | add), cached: ([$d[].cached] | add), output: ([$d[].output] | add),
-           weekPct: ([$d[] | select(.week != "")] | sort_by(.ts) | last | .week | num? // null),
-           byProject: ($d | group_by(.project) | map({name: .[0].project, sessions: length, input: ([.[].input] | add), output: ([.[].output] | add)}) | sort_by(-.input))} end),
+           weekPct: ([$d[] | select(.week != "-" and .week != "")] | sort_by(.ts) | last | .week | num? // null),
+           byProject: ($d | group_by(.project) | map({name: .[0].project, sessions: length, input: ([.[].input] | add), output: ([.[].output] | add)}) | sort_by(-.input)),
+           byModel: ($d | group_by(.model) | map({name: .[0].model, sessions: length, input: ([.[].input] | add), output: ([.[].output] | add)}) | sort_by(-.input)),
+           byAccount: ($d | group_by(.account) | map({name: .[0].account, sessions: length, input: ([.[].input] | add), output: ([.[].output] | add)}) | sort_by(-.input))} end),
+     unified: (([$l[] | select(.[1] == "D") | {mac: .[0], ts: (.[2] | num), project: .[3], model: .[4], input: (.[5] | num), output: (.[7] | num), account: .[9], session: .[10]}]
+       | group_by(.session // [.mac, .ts, .project, .model]) | map(max_by((.input + .output), .ts, (.account == "primary")))) as $d
+       | def combined($dim):
+           ([$b[] | select(.dim == $dim) | {name, source: "Claude", tokens: (.ctx + .out)}] +
+            [$d[] | {name: (if $dim == "project" then .project elif $dim == "model" then .model else .account end), source: "Codex", tokens: (.input + .output)}])
+           | group_by(.name + "\t" + .source) | map({name: .[0].name, source: .[0].source, tokens: (map(.tokens) | add)}) | sort_by(-.tokens);
+       {byProject: combined("project"), byModel: combined("model"), byAccount: combined("account"),
+        sessions: (([$l[] | select(.[1] == "S") | {source: "Claude", mac: .[0], session: .[2], project: .[3], tokens: (.[11] | num), accounts: ((.[10] // "") | split(",") | map(select(. != "")))}] +
+          [$d[] | {source: "Codex", mac, session, project, tokens: (.input + .output), accounts: [.account]}]) | sort_by(-.tokens) | .[:25])}),
      byBranch: ([$b[] | select(.dim == "branch")] | group_by(.name + "\t" + .branch)
         | map({project: .[0].name, branch: .[0].branch, macs: (map(.mac) | unique)} + sumrows) | top(40)
         | map(.project as $p | .branch as $r | . + {where: where([$ba[] | select(.name == $p and .branch == $r)])})),
      sessions: ([$l[] | select(.[1] == "S") | {mac: .[0], session: .[2], project: .[3], usd: (.[4] | num), calls: (.[5] | num),
         maxCtx: (.[6] | num), compactions: (.[7] | num), edits: (.[8] | num), retries: (.[9] | num),
-        accounts: ((.[10] // "") | split(",") | map(select(. != "")))}] | top(25)),
+        accounts: ((.[10] // "") | split(",") | map(select(. != ""))), tokens: (.[11] | num)}] | top(25)),
      # Waste: summed across Macs (the fixed setup takes the largest Mac median).
      waste: ($w | group_by(.id + "\t" + .name) | map({id: .[0].id, name: .[0].name, usd: (map(.usd) | add), count: (map(.count) | add),
         aux: (if .[0].id == "setup" then (map(.aux) | max) else (map(.aux) | add) end), macs: (map(.mac) | unique)})
@@ -2000,7 +2127,7 @@ cmd_insights() {
   case "$days" in ''|*[!0-9]*) echo "insights: --days must be a whole number" >&2; return 2;; esac
   [ "$days" -ge 1 ] && [ "$days" -le 60 ] || days=14
   cache="$STATE_ROOT/cache/insights.$days.json"
-  if [ -f "$cache" ] && jq -e --argjson d "$days" '.days == $d' "$cache" >/dev/null 2>&1; then
+  if [ -f "$cache" ] && jq -e --argjson d "$days" '.days == $d and (.codexActivity | type == "array") and (.claudeActivity | type == "array") and (.grokQuota | type == "array")' "$cache" >/dev/null 2>&1; then
     if [ "$cached" -eq 1 ]; then cat "$cache"; return 0; fi
     if [ "$fresh" -eq 0 ] && [ -z "$(find "$cache" -mmin +10 2>/dev/null)" ] \
        && jq -e '[.macs[]? | select(.answered == false)] | length == 0' "$cache" >/dev/null 2>&1; then
@@ -2070,7 +2197,22 @@ cmd_insights() {
     | [$l[] | select(.[1] == "H") | {fleet: .[0], row: (.[2:] | join("\t") | fromjson?)} | select(.row | type == "object")
         | .row + {t: (.row.ts | ep), mac: .fleet}] as $hist
     | ($r | hsum) as $tot
-    | {days: $days, generatedAt: $now, totalUsd: $tot,
+    | ([$l[] | select(.[1] == "Q") | (.[2] | fromjson?) | select(.t >= ($now - $days * 86400))]) as $quota
+    | ([$l[] | select(.[1] == "A") | .[0] as $mac | (.[2] | fromjson?) | select(.h >= (($now - $days * 86400) / 3600 | floor * 3600)) | . + {mac:$mac}]) as $activity
+    | (($quota + $activity) | group_by(.account) | map({key: .[0].account, value: (map(.identity | strings) | unique)}) | from_entries) as $ids
+    | def identified: if .identity == null and ($ids[.account] | length) == 1 then .identity = $ids[.account][0] else . end;
+    (($quota + $activity) | map(identified) | group_by(.identity // ("profile:" + .account))
+       | map((map(.account) | unique | sort_by(. == "primary", .) | first) as $name
+         | map({key: (.identity // ("profile:" + .account)), value:$name}) | first) | from_entries) as $names
+    | ($names | to_entries | group_by(.value) | map({key: .[0].value, value: length}) | from_entries) as $namecounts
+    | def canonical: identified | .account = $names[.identity // ("profile:" + .account)];
+    {days: $days, generatedAt: $now, totalUsd: $tot,
+       codexQuota: ($quota | map(canonical) | group_by(.identity // ("profile:" + .account),.minutes,.t) | map(last) | sort_by(.t)),
+       codexActivity: ($activity | map(canonical | if $namecounts[.account] > 1 then .account += " (" + ((.identity // "unknown")[:8]) + ")" else . end) | group_by(.account,.session,.h)
+         | map(max_by(.tokens) | del(.identity)) | sort_by(.h,.account,.session)),
+       grokQuota: ([$l[] | select(.[1] == "G") | (.[2] | fromjson?) | select(.t >= ($now - $days * 86400) and .t <= $now)] | group_by(.account,.t) | map(last) | sort_by(.t)),
+       claudeActivity: ($r | group_by(.mac,.acct,.ses,.h) | map({mac: .[0].mac, account: .[0].acct, session: .[0].ses, h: .[0].h,
+         folder: ($si[.[0].ses].folder // ""), title: ($si[.[0].ses].title // ""), usd: hsum})),
        macs: ([$l[] | .[0]] | unique | map(. as $m | {name: $m, answered: ([$l[] | select(.[0] == $m and .[1] == "X")] | length == 0),
               readAt: ([$l[] | select(.[0] == $m and .[1] == "T") | .[2] | tonumber] | first // null),
               usd: ([$r[] | select(.mac == $m)] | hsum),
@@ -2153,6 +2295,7 @@ cmd_dash() {
         | "  \(.alias | pad(13)) \(bar($p)) \(pct($p))"
           + (if .fable.pct != null then "  Fable \(pct(.fable.pct))" else "            " end)
           + "  \($note)"
+          + (if .kind == "grok" and (.usageAgeSeconds | type) == "number" and .usageAgeSeconds > 3600 then "  (" + ((.usageAgeSeconds / 60 | floor) | tostring) + "m old)" else "" end)
           + (if (.activeOn // []) | length > 0 then "  ← " + (.activeOn | join(", ")) else "" end)
           + (if ($dead | length) > 0 then "  ⚠ sign in again on " + ($dead | join(", ")) else "" end)),
       ( ($o.usage // [])[] | select(.kind == "codex")
@@ -2989,8 +3132,37 @@ printf 'cpus\t%s\n' "$(sysctl -n hw.ncpu 2>/dev/null)"
 # login often cannot open the keychain), login end dates, auto-swap settings, the
 # tail of auto.log and each session's context fill. Raw files only: no jq here.
 B="$HOME/.claude-swap-backup"
+# Only account slot and non-secret plan metadata leave this Mac.
+python3 - "$B/configs" <<'PYPLAN' 2>/dev/null
+import glob, json, os, re, sys
+for path in glob.glob(os.path.join(sys.argv[1], '.claude-config-*.json')):
+    match = re.match(r'^\.claude-config-(\d+)-', os.path.basename(path))
+    if not match:
+        continue
+    try:
+        with open(path) as f:
+            account = json.load(f).get('oauthAccount') or {}
+        plan = next((account.get(k) for k in ('organizationRateLimitTier', 'userRateLimitTier', 'organizationType') if account.get(k)), None)
+        if isinstance(plan, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,80}', plan):
+            print('plan\t%s\t%s' % (match.group(1), plan))
+    except (OSError, ValueError, AttributeError):
+        continue
+PYPLAN
 printf 'now\t%s\n' "$(date +%s)"
 printf 'home\t%s\n' "$HOME"
+# Profile names are configuration evidence only; no credentials or sessions are read.
+CP="$HOME/.codex-accounts"
+selected="$(head -n 1 "$CP/.active" 2>/dev/null)"
+case "$selected" in ''|*[!A-Za-z0-9_-]*) selected="";; esac
+if [ -d "$HOME/.codex" ]; then
+  printf 'codexprofile\tprimary\t%s\n' "$([ "$selected" = primary ] && echo 1 || echo 0)"
+fi
+for d in "$CP"/*/; do
+  [ -d "$d" ] || continue
+  d="${d%/}"; n="${d##*/}"
+  case "$n" in ''|primary|*[!A-Za-z0-9_-]*) continue;; esac
+  printf 'codexprofile\t%s\t%s\n' "$n" "$([ "$selected" = "$n" ] && echo 1 || echo 0)"
+done
 printf 'self\t%s\n' "$(tr -d '\n' < "$B/cache/self.json" 2>/dev/null)"
 printf 'logins\t%s\n' "$(tr -d '\n' < "$B/cache/logins.json" 2>/dev/null)"
 printf 'instantoff\t%s\n' "$([ -f "$B/instant-swap.off" ] && echo 1 || echo 0)"
@@ -2999,6 +3171,35 @@ tail -n 30 "$B/auto.log" 2>/dev/null | while IFS= read -r l; do printf 'autolog\
 find "$B/ctx" -maxdepth 1 -name '*.json' -mtime -2 2>/dev/null | while IFS= read -r f; do
   n="${f##*/}"; printf 'ctx\t%s\t%s\n' "${n%.json}" "$(tr -d '\n\t' < "$f" 2>/dev/null)"
 done
+# Recent Codex session files: filenames and mtimes only, never transcript contents.
+# Inspect just the three newest dated directories and three files per profile.
+python3 - <<'PYRECENT' 2>/dev/null
+import heapq, json, os, re, time
+from pathlib import Path
+home = Path(os.environ["HOME"])
+profiles = [("primary", home / ".codex")]
+root = home / ".codex-accounts"
+try:
+    profiles += [(p.name, p) for p in root.iterdir() if p.is_dir() and p.name != "primary" and re.fullmatch(r"[A-Za-z0-9_-]+", p.name)]
+except OSError:
+    pass
+for name, profile in profiles[:16]:
+    try:
+        years = sorted((p for p in (profile / "sessions").iterdir() if p.is_dir() and re.fullmatch(r"[0-9]{4}", p.name)), reverse=True)[:2]
+        months = sorted((p for y in years for p in y.iterdir() if p.is_dir() and re.fullmatch(r"[0-9]{2}", p.name)), reverse=True)[:2]
+        days = sorted((p for m in months for p in m.iterdir() if p.is_dir() and re.fullmatch(r"[0-9]{2}", p.name)), reverse=True)[:3]
+        files = []
+        for day in days:
+            for f in day.iterdir():
+                if re.fullmatch(r"rollout-[A-Za-z0-9T:_-]+\.jsonl", f.name) and f.is_file():
+                    modified = f.stat().st_mtime
+                    if time.time() - 86400 <= modified <= time.time() + 300:
+                        files.append((modified, f.name))
+        for modified, filename in heapq.nlargest(3, files):
+            print("codexsession\t" + json.dumps({"profile": name, "file": filename, "updatedAt": modified}, separators=(",", ":")))
+    except OSError:
+        continue
+PYRECENT
 # Each live session's names: the one given with /rename (last wins), and Claude
 # Code's own title (its latest), else the start of the first message typed (needs jq).
 # Every session is looked up, named or not: the name Claude Code keeps for a session
@@ -3046,7 +3247,7 @@ EOF
 _fleet_snapshot_json() {
   local name="$1" raw="$2" rsrc="${3:-ssh}" k v
   local host="" kit="" cl="" sgp="" ses="[]" acc="{}" ka="{}" load="" mem="" cpus=""
-  local pnow="" phome="" self="{}" logins="{}" instoff="" aargs="" alog="" ctx="" snames=""
+  local pnow="" phome="" self="{}" logins="{}" instoff="" aargs="" alog="" ctx="" snames="" cprofiles="" csessions="" plans=""
   while IFS="$(printf '\t')" read -r k v; do
     case "$k" in
       host) host="$v";; kit) kit="$v";; claude) cl="$v";; swapguard) sgp="$v";;
@@ -3063,6 +3264,12 @@ _fleet_snapshot_json() {
 ";;
       sname) snames="$snames$v
 ";;
+      codexprofile) cprofiles="$cprofiles$v
+";;
+      codexsession) csessions="$csessions$v
+";;
+      plan) plans="$plans$v
+";;
     esac
   done <<EOF
 $raw
@@ -3070,7 +3277,7 @@ EOF
   jq -cn --arg name "$name" --arg host "$host" --arg kit "$kit" --arg cl "$cl" --arg sg "$sgp" \
     --argjson ses "$ses" --argjson acc "$acc" --argjson ka "$ka" --arg load "$load" --arg mem "$mem" --arg cpus "$cpus" \
     --arg rsrc "$rsrc" --arg pnow "$pnow" --arg home "$phome" --argjson self "$self" --argjson logins "$logins" \
-    --arg instoff "$instoff" --arg aargs "$aargs" --arg alog "$alog" --arg ctxraw "$ctx" --arg snraw "$snames" --argjson hubnow "$(date +%s)" \
+    --arg cprofiles "$cprofiles" --arg csessions "$csessions" --arg plans "$plans" --arg instoff "$instoff" --arg aargs "$aargs" --arg alog "$alog" --arg ctxraw "$ctx" --arg snraw "$snames" --argjson hubnow "$(date +%s)" \
     --argjson maxage "$SELF_REPORT_MAX_AGE" \
     "$JQ_EPOCH"'
     def lc: ascii_downcase;
@@ -3091,6 +3298,7 @@ EOF
         | {key: .[0:$i], value: .[($i + 1):]}) | from_entries) as $snames
     | ($ctxraw | split("\n") | map(select(length > 0) | index("\t") as $i | select($i != null)
         | {key: .[0:$i], value: (.[($i + 1):] | fromjson? // null)}) | from_entries) as $ctx
+    | ($plans | split("\n") | map(split("\t") | select(length == 2) | {key: .[0], value: .[1]}) | from_entries) as $planmap
     | [($acc.accounts // [])[] | . as $live | ($live.email // "" | lc) as $e
         | (first($sa[] | select((.email // "" | lc) == $e)) // null) as $s
         | (if ($live.usageStatus | bad) and $s != null and (($s.usageStatus | bad) | not)
@@ -3098,7 +3306,7 @@ EOF
         | $p.a as $a
         | (((first($la[] | select((.email // "" | lc) == $e))) // {}) | .endsAt // null) as $le
         | {email: $live.email, active: ($live.active // false), status: ($a.usageStatus // "unknown"),
-           alias: ($live.alias // $a.alias // null), number: ($live.number // null),
+           alias: ($live.alias // $a.alias // null), number: ($live.number // null), plan: ($planmap[$live.number | tostring] // null),
            loginExpiresAt: ($live.loginExpiresAt // ($s // {}).loginExpiresAt // (if ($le | type) == "number" then ($le | todate) else null end)),
            sevenDay: win($a.usage.sevenDay), fable: win(fable($a.usage)),
            usageFetchedAt: ($a.usageFetchedAt // null), usageAgeSeconds: age($a.usageFetchedAt // null),
@@ -3113,6 +3321,10 @@ EOF
       overclaude:($sg == "yes"),
       sessions:($ses | length), busy:([$ses[] | select(.status == "busy")] | length),
       accounts:$accts,
+      codexProfiles: [$cprofiles | split("\n")[] | select(length > 0) | split("\t")
+        | select(length == 2 and (.[0] | test("^[A-Za-z0-9_-]+$")) and (.[1] == "0" or .[1] == "1"))
+        | {name: .[0], selected: (.[1] == "1")}],
+      codexSessions: [$csessions | split("\n")[] | fromjson? | select(type == "object")],
       dead:[$accts[] | select(.status == "relogin_required") | .email],
       keepalive:($ka.loaded // false),
       load:($load | tonumber? // null), memGB:($mem | tonumber? // null), cpus:($cpus | tonumber? // null),
@@ -3148,9 +3360,10 @@ EOF
 # `usage` marks this Mac's bestTarget. Codex limits (this Mac's codex-usage cache)
 # follow as kind "codex".
 _fleet_usage() {
-  local codex
+  local codex grok
+  grok="$(jq -c 'if type == "array" then . else [] end' "$STATE_ROOT/cache/grok-usage.json" 2>/dev/null)"; [ -n "$grok" ] || grok="[]"
   codex="$(jq -c 'if type == "array" then . else [] end' "$STATE_ROOT/cache/codex-usage.json" 2>/dev/null)"; [ -n "$codex" ] || codex="[]"
-  jq -c --argjson codex "$codex" --argjson now "$(date +%s)" --argjson min "$LOGINS_MIN" "$JQ_EPOCH"'
+  jq -c --argjson grok "$grok" --argjson codex "$codex" --argjson now "$(date +%s)" --argjson min "$LOGINS_MIN" "$JQ_EPOCH"'
     def lc: ascii_downcase;
     . as $o
     | [($o.macs // [])[] | select(.online == true) | .name as $m | (.self == true) as $h
@@ -3166,6 +3379,7 @@ _fleet_usage() {
         | (if $hb != null and (($hb.usageAgeSeconds // 1e12) - (($rd[0].usageAgeSeconds) // 0)) <= 1800 then $hb else ($rd | first) end) as $b
         | ($b.sevenDay.resetsAt | ep) as $br
         | {alias: (([$rows[] | .alias // empty] | first) // ($rows[0].email | split("@")[0])), email: $rows[0].email,
+           plan: ($b.plan // ([$rows[] | .plan | strings] | first) // null),
            sevenDay: ($b.sevenDay // null), fable: ($b.fable // null),
            usageFetchedAt: ($b.usageFetchedAt // null), usageAgeSeconds: ($b.usageAgeSeconds // null), usageFrom: ($b.mac // null),
            room: (if $b.sevenDay.pct != null then ((100 - $b.sevenDay.pct) * 10 | round / 10) else null end),
@@ -3190,10 +3404,16 @@ _fleet_usage() {
     | ((first(($o.macs // [])[] | select(.self == true and .online == true)) // null) | if . == null then null else target(.) end) as $be
     | ($u | map(. + (if $be != null and .email == $be then {best: true} else {} end)))
       + [$codex[] | select(type == "object")
-        | {alias: (if (.name // "primary") == "primary" then "codex" else "codex-" + .name end), kind: "codex",
+        | {alias: (if (.name // "primary") == "primary" then "codex" else "codex-" + .name end), kind: "codex", plan: (.plan // null),
            windows: [(.windows // [])[] | {pct, resetsAt, label}], asOf: (.asOf // null), limitReached: .limitReached,
            usageAgeSeconds: (if (.asOf | type) == "number" then ([$now - .asOf, 0] | max) else null end),
            room: ([(.windows // [])[] | .pct | numbers] | if length == 0 then null else 100 - max end)}]
+      + [$grok[] | select(type == "object") | . as $g
+        | {alias: (if (.name // "primary") == "primary" then "grok" else "grok-" + .name end), kind: "grok", plan: (.plan // null),
+           windows: (.windows // []), sevenDay: (first((.windows // [])[] | select(.id == "weekly")) // null),
+           asOf: (.asOf // null), source: (.source // null),
+           usageAgeSeconds: (if (.asOf | type) == "number" then ([$now - .asOf, 0] | max) else null end),
+           room: ([(.windows // [])[] | select(.id == "weekly") | .pct | numbers] | if length == 0 then null else 100 - max end)}]
     | ($o + {schema: 2, usage: ., macs: $macs})'
 }
 
@@ -5837,8 +6057,28 @@ try:
     if (recv(1) or {}).get('result'):
         send({'method': 'initialized'})
         send({'id': 2, 'method': 'account/rateLimits/read'})
-        rl = ((recv(2) or {}).get('result') or {}).get('rateLimits')
+        result = (recv(2) or {}).get('result') or {}
+        rl = result.get('rateLimits')
         if isinstance(rl, dict) and (rl.get('primary') or rl.get('secondary')):
+            # Tag live snapshots with the same opaque identity as scoped rollouts.
+            # Only the hash leaves this process.
+            try:
+                import base64, hashlib, stat
+                fd = os.open(os.path.join(os.environ["CODEX_HOME"], "auth.json"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as f:
+                    meta = os.fstat(f.fileno())
+                    if not stat.S_ISREG(meta.st_mode) or meta.st_size > 1048576:
+                        raise ValueError("unavailable")
+                    auth = json.loads(f.read(1048577))["tokens"]
+                if result.get("accountId") not in (None, auth["account_id"]):
+                    raise ValueError("account changed")
+                seg = auth["id_token"].split(".")[1]
+                claims = json.loads(base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4)))
+                ids = [auth["account_id"], claims["https://api.openai.com/auth"]["chatgpt_user_id"]]
+                if all(isinstance(x, str) and x for x in ids):
+                    rl["historyIdentity"] = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
+            except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+                pass
             print(json.dumps(rl))
 except BaseException:
     pass
@@ -5860,7 +6100,7 @@ _codex_usage_one() {
         else {id:$id, pct: ($w.usedPercent // null), windowMinutes: ($w.windowDurationMins // null), resetsAt: ($w.resetsAt // null),
               label: (($w.windowDurationMins // 0) as $m | if $m == 300 then "5h" elif $m == 10080 then "week"
                       elif $m >= 1440 then "\($m / 1440 | floor)d" elif $m > 0 then "\($m / 60 | floor)h" else "?" end)} end;
-      {name: $n, home: $h, active: ($h == $active), plan: (.planType // null), asOf: $now, source: "live",
+      {name: $n, home: $h, active: ($h == $active), plan: (.planType // null), asOf: $now, source: "live", identity: .historyIdentity,
        limitReached: (.rateLimitReachedType // null),
        windows: ([win(.primary; "primary"), win(.secondary; "secondary")] | map(select(. != null)))}' 2>/dev/null && return 0
   fi
@@ -6202,6 +6442,13 @@ EOF
   fi
   [ -n "$out" ] || out="[]"
   mkdir -p "$STATE_ROOT/cache" && printf '%s\n' "$out" > "$cache.tmp.$$" && mv "$cache.tmp.$$" "$cache"
+  local journal="$STATE_ROOT/cache/codex-history"
+  if mkdir -p "$journal"; then
+    printf '%s' "$out" | jq -c '.[] | select(.source == "live") as $a | .windows[] |
+      select((.pct | type) == "number" and (.windowMinutes | type) == "number") |
+      {account:$a.name,identity:$a.identity,t:$a.asOf,minutes:.windowMinutes,pct:.pct}' >> "$journal/$(date -u +%Y-%m-%d).jsonl"
+    find "$journal" -name '*.jsonl' -mtime +60 -delete
+  fi
   printf '%s\n' "$out"
 }
 
@@ -6447,6 +6694,7 @@ main() {
     mem)           cmd_mem "$@";;
     login)         cmd_login "$@";;
     version-check) cmd_version_check "$@";;
+    grok-usage)    local helper="${BASH_SOURCE[0]%/*}/overclaude-grok-usage"; python3 "$helper" "$@";;
     codex-usage)   cmd_codex_usage "$@";;
     codex-ready)   cmd_codex_ready "$@";;
     codex-route)   cmd_codex_route "$@";;

@@ -124,11 +124,30 @@ assert_eq "$(j '[.unused[] | select(.kind == "skill") | .name] | join(",")')" "n
 assert_eq "$(j '.macs[0].autoCompact')" "400000" "the auto-compact window from per-model settings"
 assert_eq "$(j '.codex | [.sessions, .input, .output, .weekPct] | join(",")')" "1,3000000,20000,42" "Codex: the session's last token totals and week %"
 assert_eq "$(j '.codex.byProject[0].name')" "~/myproject" "Codex sessions count under their git repo"
+assert_eq "$(j '.unified.byProject[] | select(.source == "Codex" and .name == "~/myproject") | .tokens')" "3020000" "combined project ranking includes Codex input and output"
+assert_eq "$(j '[.unified.byProject[] | select(.source == "Claude") | .tokens] | add')" "$(j '[.byProject[].tokens] | add')" "combined ranking uses recorded Claude tokens"
+assert_eq "$(j '[.unified.sessions[].source] | unique | sort | join(",")')" "Claude,Codex" "combined session ranking includes both providers"
+assert_eq "$(j '.unified.byAccount[] | select(.source == "Codex") | .name')" "primary" "combined accounts retain provider identity"
 assert_eq "$(j '[.. | strings | select(startswith(env.HOME))] | length')" "0" "no path carries the home folder (sent as ~)"
 t="$("$SG" burn --days 7 --text)"
 assert_contains "$t" "By kind of work" "text: the kind-of-work table"
 assert_contains "$t" "test-mac · work" "text: where each project ran"
 assert_contains "$t" "3M in, 20k out  1 sessions  ~/myproject" "text: the Codex section"
+CX2="$HOME/.codex-accounts/work/sessions/2020/01/01"; mkdir -p "$CX2"
+{ jq -cn --arg ts "$(iso $((NOW - 9 * 86400)))" --arg cwd "$P" '{type:"session_meta", timestamp:$ts, payload:{id:"old-session", timestamp:$ts, cwd:$cwd}}'
+  jq -cn '{type:"turn_context", payload:{model:"gpt-other"}}'
+  jq -cn --arg ts "$(iso $((NOW - 8 * 86400)))" '{type:"event_msg", timestamp:$ts, payload:{type:"token_count", info:{total_token_usage:{input_tokens:100, cached_input_tokens:30, output_tokens:10}}}}'
+  jq -cn --arg ts "$(iso $((NOW - 86400)))" '{type:"event_msg", timestamp:$ts, payload:{type:"token_count", info:{total_token_usage:{input_tokens:350, cached_input_tokens:80, output_tokens:30}}, rate_limits:{primary:{window_minutes:300,used_percent:99},secondary:{window_minutes:10080,used_percent:33}}}}'
+} > "$CX2/rollout-old.jsonl"
+mkdir -p "$HOME/.codex-accounts/work/archived_sessions"
+cp "$CX2/rollout-old.jsonl" "$HOME/.codex-accounts/work/archived_sessions/rollout-old.jsonl"
+mv "$CX2/rollout-old.jsonl" "$HOME/.codex-accounts/work/archived_sessions/rollout-archived-only.jsonl"
+cp "$CX/rollout-2030-01-01T00-00-00-x.jsonl" "$HOME/.codex-accounts/work/archived_sessions/rollout-2030-01-01T00-00-00-x.jsonl"
+o="$("$SG" burn --days 7 --fresh)"
+assert_eq "$(j '.codex.byAccount[] | select(.name == "work") | [.input,.output,.sessions] | join(",")')" "250,20,1" "Codex account counts only token increments inside the range"
+assert_eq "$(j '.codex.byModel[] | select(.name == "gpt-other") | .input')" "250" "Codex model breakdown includes other homes"
+assert_eq "$(j '.codex.sessions')" "2" "mirrored Codex sessions count once across homes and archived logs"
+assert_eq "$(j '.codex.weekPct')" "33" "weekly rate limit is selected by duration, not the primary slot"
 assert_contains "$t" "wrote its whole context to cache again" "text: the cache-rewrite finding in words"
 # cached: a second read within 10 minutes is served from the cache
 rm -f "$L/s2.jsonl"

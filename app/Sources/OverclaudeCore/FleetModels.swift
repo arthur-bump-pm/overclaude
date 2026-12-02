@@ -85,6 +85,16 @@ public struct CodexWindow: Decodable, Sendable {
     @Lenient public var label: String?
 }
 
+public enum CodexDisplayName {
+    static func namedAlias(_ alias: String) -> String {
+        alias.hasPrefix("codex-codex-") ? String(alias.dropFirst("codex-".count)) : alias
+    }
+
+    public static func primary(fallback: String) -> String {
+        UserDefaults.standard.string(forKey: "primaryCodexDisplayName") ?? fallback
+    }
+}
+
 /// One account (limits are per account), or Codex (`kind == "codex"`).
 public struct UsageEntry: Decodable, Sendable, Identifiable {
     public var id: String { alias }
@@ -103,7 +113,29 @@ public struct UsageEntry: Decodable, Sendable, Identifiable {
     @Lenient public var windows: [CodexWindow]?
     @Lenient public var limitReached: Bool?
 
+    public var displayName: String {
+        guard isCodex else { return alias }
+        return alias == "codex" ? CodexDisplayName.primary(fallback: alias) : CodexDisplayName.namedAlias(alias)
+    }
+
+    @Lenient public var plan: String?
+    public var planLabel: String {
+        guard let value = plan?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return "Plan unknown" }
+        let tier = value.lowercased().replacingOccurrences(of: #"^(default_)?claude_"#, with: "", options: .regularExpression)
+        switch tier {
+        case "max_5x": return "Max 5×"
+        case "max_20x": return "Max 20×"
+        case "prolite": return "Pro Lite"
+        case "plus","pro","free","ultra","max","business","enterprise","team","edu","go":
+            return tier.capitalized
+        case "teams": return "Teams"
+        default: return value
+        }
+    }
+
     public var isCodex: Bool { kind == "codex" }
+    public var isGrok: Bool { kind == "grok" }
+    public var usesWindows: Bool { isCodex || isGrok }
 
     /// For Codex, the window that binds (the fullest one).
     public var codexWindow: CodexWindow? {
@@ -111,7 +143,15 @@ public struct UsageEntry: Decodable, Sendable, Identifiable {
     }
 
     public var resetsAt: Date? {
-        isCodex ? codexWindow?.resetsAt?.date : sevenDay?.resetsAt?.date
+        usesWindows ? codexWindow?.resetsAt?.date : sevenDay?.resetsAt?.date
+    }
+
+    /// Grok readings are recorded snapshots; their age grows between fleet polls.
+    public func grokFreshness(now: Date, checkedAt: Date?) -> String {
+        let elapsed = checkedAt.map { max(0, now.timeIntervalSince($0)) } ?? 0
+        let reading = usageAgeSeconds.map { "Recorded · read \(Fmt.age($0 + elapsed)) ago" } ?? "Recorded · read time unknown"
+        let resetPassed = (windows ?? []).contains { $0.resetsAt.map { $0.date <= now } ?? false }
+        return reading + (resetPassed ? " · refresh after reset" : "")
     }
 }
 
@@ -158,6 +198,17 @@ public struct Deferred: Decodable, Sendable {
     @Lenient public var since: FlexDate?
 }
 
+public struct CodexRecentSession: Decodable, Sendable {
+    public let profile: String
+    public let file: String
+    public let updatedAt: Double
+}
+
+public struct CodexProfile: Decodable, Sendable {
+    public let name: String
+    public let selected: Bool
+}
+
 public struct MacStatus: Decodable, Sendable, Identifiable {
     public var id: String { name }
     /// "this Mac" for the Mac the status was read on; its real name is `macName`.
@@ -169,6 +220,8 @@ public struct MacStatus: Decodable, Sendable, Identifiable {
     @Lenient public var sessions: Int?
     @Lenient public var busy: Int?
     @Lenient public var accounts: [MacAccount]?
+    @Lenient public var codexProfiles: [CodexProfile]?
+    @Lenient public var codexSessions: [CodexRecentSession]?
     @Lenient public var activeAlias: String?
     @Lenient public var source: String?
     @Lenient public var reportedAt: FlexDate?
@@ -195,13 +248,14 @@ public struct FleetStatus: Decodable, Sendable {
     @Lenient public var macs: [MacStatus]?
 
     public var allMacs: [MacStatus] { macs ?? [] }
-    public var accounts: [UsageEntry] { (usage ?? []).filter { !$0.isCodex } }
+    public var accounts: [UsageEntry] { (usage ?? []).filter { !$0.usesWindows } }
     public var codex: [UsageEntry] { (usage ?? []).filter { $0.isCodex } }
+    public var windowAccounts: [UsageEntry] { (usage ?? []).filter { $0.usesWindows } }
     public var thisMac: MacStatus? { allMacs.first { $0.isThisMac } }
 
     public func usage(alias: String) -> UsageEntry? { (usage ?? []).first { $0.alias == alias } }
     public func usage(email: String) -> UsageEntry? {
-        (usage ?? []).first { ($0.email ?? "").lowercased() == email.lowercased() }
+        accounts.first { ($0.email ?? "").lowercased() == email.lowercased() }
     }
 
     /// Macs currently on an account (by alias), from each Mac's own active account.

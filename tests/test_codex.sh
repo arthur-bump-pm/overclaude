@@ -21,7 +21,7 @@ assert_eq "$(printf '%s' "$u" | jq -r '.[] | select(.name=="primary") | .active'
 
 out="$(echo '{"model":{"display_name":"M"},"context_window":{"used_percentage":1}}' | SWAP_NO_REFRESH=1 bash "$SL" | strip_ansi)"
 assert_contains "$out" "↳ codex 5h 40% · week 18%" "statusline shows the primary Codex home, shortest window first like the Claude lines"
-assert_contains "$out" "↳ codex:work week 100%" "and every other Codex account"
+assert_contains "$out" "↳ codex-work week 100%" "and every other Codex account"
 assert_contains "$out" "⚠ limit reached" "a reached limit is flagged"
 assert_absent "$(echo '{"model":{"display_name":"M"}}' | SWAP_NO_REFRESH=1 SWAP_HIDE_CODEX=1 bash "$SL" | strip_ansi)" "codex" "SWAP_HIDE_CODEX hides it"
 
@@ -33,7 +33,7 @@ assert_eq "$("$SG" codex-usage --refresh | jq -r '.[] | select(.name=="primary")
 roll "$HOME/.codex-accounts/fiveonly" "{\"primary\":{\"used_percent\":7.0,\"window_minutes\":300,\"resets_at\":$((NOW + 3000))},\"secondary\":null}"
 "$SG" codex-usage --refresh >/dev/null
 out="$(echo '{"model":{"display_name":"M"}}' | SWAP_NO_REFRESH=1 bash "$SL" | strip_ansi)"
-assert_contains "$out" "↳ codex:fiveonly 5h 7%" "a Codex home with only a 5h window renders"
+assert_contains "$out" "↳ codex-fiveonly 5h 7%" "a Codex home with only a 5h window renders"
 assert_contains "$out" "↳ codex 5h 40% · week 18%" "and does not hide the other homes"
 rm -rf "$HOME/.codex-accounts/fiveonly"; "$SG" codex-usage --refresh >/dev/null
 
@@ -51,6 +51,7 @@ for line in sys.stdin:
 PY
 chmod +x "$LIVE/codex"
 u="$(PATH="$LIVE:$PATH" OVERCLAUDE_CODEX_LIVE=on "$SG" codex-usage --refresh)"
+assert_eq "$(jq -sc '[.[] | select(.account == "primary" and .minutes == 10080 and .pct == 93)] | length' "$HOME/.claude-swap-backup/cache/codex-history/"*.jsonl)" "1" "live quota is retained for History"
 assert_eq "$(printf '%s' "$u" | jq -r '.[] | select(.name=="primary") | "\(.source) \(.windows[0].label) \(.windows[0].pct)"')" "live week 93" "live figures from Codex's server win over the logs"
 out="$(echo '{"model":{"display_name":"M"}}' | SWAP_NO_REFRESH=1 bash "$SL" | strip_ansi)"
 assert_contains "$out" "↳ codex week 93%" "the statusline shows the live figure"

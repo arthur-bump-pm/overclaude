@@ -32,8 +32,41 @@ msg() { # msg <session> <id> <epoch> <model> <in> <out>
   echo 'not json'
 } > "$ST/usage-history.jsonl"
 
+# Grok snapshots can contain several windows; only the weekly quota enters this history.
+jq -cn --argjson t "$((NOW - D))" '{kind:"grok",name:"primary",asOf:$t,plan:"super",windows:[{id:"weekly",pct:63,windowMinutes:10080},{id:"short",pct:92,windowMinutes:300}]}' > "$ST/grok-usage-history.jsonl"
+jq -cn --argjson t "$((NOW - 9 * D))" '{kind:"grok",name:"primary",asOf:$t,windows:[{id:"weekly",pct:99}]}' >> "$ST/grok-usage-history.jsonl"
+echo 'not json' >> "$ST/grok-usage-history.jsonl"
+
+for account in "$HOME/.codex" "$HOME/.codex-accounts/work"; do
+  mkdir -p "$account/sessions"
+  jq -cn --arg ts "$(iso $((NOW - D)))" '{timestamp:$ts, type:"event_msg", payload:{type:"token_count",
+    rate_limits:{primary:{window_minutes:10081,used_percent:0},secondary:{window_minutes:300,used_percent:42}}}}' > "$account/sessions/rollout-test.jsonl"
+done
+# The same login recorded under another profile on another Mac.
+for name in primary work; do
+  root="$HOME/.codex"; [ "$name" = primary ] || root="$HOME/.codex-accounts/$name"
+  { printf '{"type":"session_meta","payload":{"creator_account_id":"%s","creator_user_id":"user"}}\n' "$name"
+    cat "$root/sessions/rollout-test.jsonl"
+  } > "$root/sessions/meta.tmp"
+  mv "$root/sessions/meta.tmp" "$root/sessions/rollout-test.jsonl"
+done
+# A session carries cumulative totals: pre-range baseline and repeated snapshots do not count twice.
+CX="$HOME/.codex-accounts/work/sessions/rollout-activity.jsonl"
+{ jq -cn --arg cwd "$HOME/project" '{type:"session_meta",payload:{id:"cx-session",cwd:$cwd,creator_account_id:"work",creator_user_id:"user"}}'
+  for pair in "$((NOW - 8 * D)):100" "$((NOW - 2 * D)):150" "$((NOW - 2 * D)):150" "$((NOW - D)):190"; do
+    t="${pair%%:*}"; n="${pair##*:}"
+    jq -cn --arg ts "$(iso "$t")" --argjson n "$n" '{timestamp:$ts,type:"event_msg",payload:{type:"token_count",info:{total_token_usage:{total_tokens:$n}}}}'
+  done
+  jq -cn --arg ts "$(iso "$((NOW - D / 2))")" '{timestamp:$ts,type:"event_msg",payload:{type:"token_count",info:{total_token_usage:{total_tokens:190.5}}}}'
+} > "$CX"
 export OVERCLAUDE_MAC_NAME=test-mac
 o="$("$SG" insights --days 7)"
+assert_eq "$(printf '%s' "$o" | jq -r '[.codexActivity[] | select(.session == "cx-session") | .tokens] | add')" "90" "Codex counts only new in-range tokens and deduplicates snapshots"
+assert_eq "$(printf '%s' "$o" | jq -r '.codexActivity[] | select(.session == "cx-session") | [.account,.mac,.folder] | join("|")' | sort -u)" "work|test-mac|~/project" "Codex activity keeps account, fleet Mac and folder"
+assert_eq "$(printf '%s' "$o" | jq -c '[.grokQuota[] | [.account,.pct]]')" '[["primary",63]]' "Grok weekly readings collected and out-of-range and short windows ignored"
+assert_eq "$(printf '%s' "$o" | jq -c '[.codexQuota[] | [.account,.minutes,.pct]] | sort')" '[["primary",300,42],["primary",10080,0],["work",300,42],["work",10080,0]]' "both quota windows for each Codex home"
+assert_eq "$(printf '%s' "$o" | jq '[.claudeActivity[] | select(.session == "s1") | .usd] | add | round')" "34" "Claude session-hour records preserve dollar estimates"
+assert_eq "$(printf '%s' "$o" | jq '[.claudeActivity[] | select(.session == "s1")] | length')" "2" "Claude session-hour records group streamed messages and account hours"
 assert_eq "$(printf '%s' "$o" | jq -r '.totalUsd | round')" "36" "total = 24 + 10 + 2 (+ a tiny haiku), streamed message once"
 assert_eq "$(printf '%s' "$o" | jq -r '[.macs[] | .answered] | join(",")')" "true" "this Mac answered"
 assert_eq "$(printf '%s' "$o" | jq -r '.accounts[] | select(.alias == "work") | .usd | round')" "24" "work before the switch"
@@ -56,6 +89,15 @@ K=$(( ((TS / 3600 * 3600 + ZS) % 604800) / 3600 ))
 assert_eq "$(printf '%s' "$o" | jq -r --argjson k "$K" '[.hours[].cells[] | select(.k == $k) | .usd] | add | round')" "24" "the work sits in its own hour-of-week cell"
 assert_eq "$(( ((K / 24) + 3) % 7 )),$(( K % 24 ))" "$(( $(date -r "$TS" +%u) - 1 )),$(( 10#$(date -r "$TS" +%H) ))" \
   "that cell maps to the right weekday (Mon = 0) and hour"
+# Old cache schemas must not silently hide newly collected provider history.
+for field in claudeActivity grokQuota; do
+  printf '%s' "$o" | jq --arg field "$field" '.days = 33 | del(.[$field])' > "$ST/cache/insights.33.json"
+  stale="$("$SG" insights --days 33 --cached)"; stale_rc=$?
+  assert_eq "$stale_rc|$(printf '%s' "$stale" | jq -r '.error')" "1|no-cache" "old cache without $field is rejected"
+  rebuilt="$("$SG" insights --days 33)"
+  assert_eq "$(printf '%s' "$rebuilt" | jq -r --arg field "$field" '.[$field] | type')" "array" "old cache without $field is refreshed"
+  rm -f "$ST/cache/insights.33.json"
+done
 # cached: a second call within 10 min returns the same result without reading again
 rm -f "$T/s2.jsonl"
 assert_eq "$("$SG" insights --days 7 | jq -r '.totalUsd | round')" "36" "a fresh cache is reused"
@@ -70,7 +112,25 @@ mkdir -p "$HOME/bin2"; printf '#!/bin/bash\ncat >/dev/null; exit 255\n' > "$HOME
 jq -n '{hosts: [{name: "worker1"}]}' > "$ST/fleet.json"
 mkdir -p "$ST/cache/insights-macs"
 printf 'M\tw1\nT\t%s\nR\t%s\twork@example.com\tsx\topus\t5.00000\t1\nEND\n' "$((NOW - 3600))" "$((NOW - 7200))" > "$ST/cache/insights-macs/worker1.5.raw"
+remote="$ST/cache/insights-macs/worker1.5.raw"
+sed -i '' '$d' "$remote"
+printf '%s' "$o" | jq -r '.codexQuota[] | select(.account=="work") | "Q\t" + (. + {account:"remote-work"} | tojson)' >> "$remote"
+# Copy activity with the same hashed identity as the quota evidence on the remote Mac.
+ident="$(printf '%s' "$o" | jq -r '.codexQuota[] | select(.account=="work") | .identity' | head -n 1)"
+printf '%s' "$o" | jq -r --arg id "$ident" '.codexActivity[] | select(.session=="cx-session") | "A\t" + (. + {account:"remote-work",identity:$id} | tojson)' >> "$remote"
+printf '%s' "$o" | jq -r '.grokQuota[] | "G\t" + tojson' >> "$remote"
+echo END >> "$remote"
 o="$(PATH="$HOME/bin2:$PATH" "$SG" insights --days 5)"
+assert_eq "$(printf '%s' "$o" | jq '[.codexActivity[] | select(.session == "cx-session") | .tokens] | add')" "90" "mirrored Codex session hours are counted once across Macs and profile names"
+assert_eq "$(printf '%s' "$o" | jq '.grokQuota | length')" "1" "mirrored Grok snapshot deduplicated across Macs"
+assert_eq "$(printf '%s' "$o" | jq '[.codexQuota[] | select(.account != "primary")] | length')" "2" "deduplicate shared login and windows across Macs and profile names"
+sed -i '' '$d' "$remote"
+printf '%s' "$o" | jq -r '.codexQuota[] | select(.account != "primary" and .minutes == 300) | "Q\t" + (. + {identity:"different-identity"} | tojson)' >> "$remote"
+printf '%s' "$o" | jq -r '.codexActivity[] | select(.session == "cx-session") | "A\t" + (. + {identity:"different-identity"} | tojson)' >> "$remote"
+echo END >> "$remote"
+distinct="$(PATH="$HOME/bin2:$PATH" "$SG" insights --days 5 --fresh)"
+assert_eq "$(printf '%s' "$distinct" | jq '[.codexQuota[] | select(.account != "primary" and .minutes == 300)] | length')" "2" "different identities sharing a profile keep distinct quota rows"
+assert_eq "$(printf '%s' "$distinct" | jq '[.codexActivity[] | select(.session == "cx-session") | .account] | unique | length')" "2" "different identities sharing a profile have distinct activity names"
 assert_eq "$(printf '%s' "$o" | jq -r '.macs[] | select(.name == "worker1") | [.answered, (.readAt != null), (.usd | round)] | join(",")')" "false,true,5" \
   "a Mac that does not answer keeps its last numbers, marked with when they were read"
 msg s5 G $((NOW - D)) claude-sonnet-5-5 1000000 0 > "$T/s5.jsonl"

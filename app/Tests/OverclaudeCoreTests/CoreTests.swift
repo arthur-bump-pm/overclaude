@@ -84,7 +84,7 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(Rules.room(s.usage(alias: "codex")!), 68)
         XCTAssertEqual(Rules.mood(s.usage(alias: "personal")!, in: s, now: now), .worried)
         XCTAssertEqual(Rules.mood(s.usage(alias: "spare")!, in: s, now: now), .worried) // dead on mini
-        XCTAssertEqual(Rules.sortedAccounts(s).map(\.alias), ["extra", "personal", "spare", "codex"])
+        XCTAssertEqual(Rules.sortedAccounts(s).map(\.alias), ["extra", "personal", "codex", "spare"])
     }
 
     func testCrewAssignment() {
@@ -93,6 +93,28 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(a["codex"], .puck)
         XCTAssertEqual(a["w"], .pip)
         XCTAssertEqual(a["x"], .nibbi)
+    }
+
+    func testUniqueCharactersAcrossBothProvidersAndOverflow() throws {
+        let aliases = ["one","two","three","four"]
+        let codex = ["codex-arthur","codex"]
+        let first = Crew.assign(aliases: aliases, codexAliases: codex, saved: ["codex": .puck, "codex-arthur": .puck])
+        XCTAssertEqual(first["codex"], .puck)
+        XCTAssertEqual(first["codex-arthur"], .mochi)
+        let more = Crew.assign(aliases: aliases, codexAliases: codex + ["codex-new","codex-next"], saved: first)
+        XCTAssertEqual(Set(more.values).count, 8)
+        let restored = try JSONDecoder().decode([String: OverclaudeCore.Character].self, from: JSONEncoder().encode(more))
+        XCTAssertEqual(restored, more)
+        XCTAssertEqual(try JSONDecoder().decode(OverclaudeCore.Character.self, from: Data(#""puck""#.utf8)), .puck)
+    }
+
+    func testGrokCharacterIsDistinctAndCanBeCustomized() {
+        let crew = Crew.assign(aliases: [], codexAliases: [], grokAliases: ["grok", "grok-second"], saved: [:])
+        XCTAssertEqual(crew["grok"], .nova)
+        XCTAssertNotEqual(crew["grok-second"], .nova)
+        let customized = Crew.assign(aliases: [], codexAliases: ["codex"], grokAliases: ["grok"], saved: ["grok": .mochi])
+        XCTAssertEqual(customized["grok"], .mochi)
+        XCTAssertEqual(customized["codex"], .puck)
     }
 
     func testQuietHoursAndWrap() {
@@ -267,6 +289,88 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(ins.sessions?.first?.name, "proj")
         XCTAssertEqual(ins.macs?.first?.answered, false)
         XCTAssertEqual(ins.macs?.first?.readAt, 100)
+    }
+
+    func testWeeklyReadingRequiresAnUnambiguousWeeklyPool() {
+        XCTAssertEqual(GrokWeeklyReading.percent(in: "Weekly usage limit\n23.5% used\nResets tomorrow"), 23.5)
+        XCTAssertEqual(GrokWeeklyReading.percent(in: "Weekly allowance: 82% remaining"), 18)
+        XCTAssertEqual(GrokWeeklyReading.percent(in: "Weekly usage limit\n0%"), 0)
+        XCTAssertNil(GrokWeeklyReading.percent(in: "Monthly spending\n40% used"))
+        XCTAssertNil(GrokWeeklyReading.percent(in: "Weekly usage limit\nGrok Bot 18%"))
+        XCTAssertNil(GrokWeeklyReading.percent(in: "Weekly usage: 10% used\nWeekly usage: 81% used"))
+        XCTAssertNil(GrokWeeklyReading.percent(in: "Weekly usage: 120%"))
+    }
+
+    func testAccountPlanLabels() throws {
+        for (raw, expected) in [
+            ("default_claude_max_20x", "Max 20×"), ("claude_max", "Max"),
+            ("default_claude_pro", "Pro"), ("prolite", "Pro Lite"), ("plus", "Plus"),
+            ("Ultra", "Ultra"), ("", "Plan unknown")
+        ] {
+            let data = try JSONSerialization.data(withJSONObject: ["alias":"account", "plan":raw])
+            XCTAssertEqual(try JSONDecoder().decode(UsageEntry.self, from: data).planLabel, expected)
+        }
+    }
+
+    func testCodexActivityBreakdownsUseLoggedTokensAndDistinctHours() throws {
+        let data = Data(#"""
+        {"days":7,"codexActivity":[
+            {"account":"primary","mac":"laptop","session":"s1","folder":"~","h":0,"tokens":100},
+            {"account":"primary","mac":"laptop","session":"s2","folder":"~/project","h":0,"tokens":50},
+            {"account":"codex-arthur","mac":"desktop","session":"s3","folder":"~/project","h":86400,"tokens":20}]}
+        """#.utf8)
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let summary = CodexActivitySummary(try Insights.decode(data).codexActivity ?? [], calendar: utc)
+        XCTAssertEqual(summary.tokens, 170)
+        XCTAssertEqual(summary.days.map { $0.byMac.values.reduce(0, +) }, [150,20])
+        XCTAssertEqual(summary.sessions.map(\.tokens), [100,50,20])
+        XCTAssertEqual(summary.hours["laptop"]?["codex"]?.count, 1)
+        XCTAssertEqual(summary.hourGrid(mac: nil)[3][0], 150)
+        XCTAssertEqual(summary.hourGrid(mac: "desktop")[4][0], 20)
+        XCTAssertEqual(summary.names["codex-codex-arthur"], "codex-arthur")
+    }
+
+    func testWeeklyChartCombinesClaudeAndCodex() throws {
+        let data = Data(#"""
+        {"days":7,"accounts":[{"alias":"work","series":[{"t":1,"w":31}]}],
+         "codexQuota":[{"account":"primary","minutes":10080,"t":2,"pct":64},
+                       {"account":"primary","minutes":300,"t":3,"pct":81},
+                       {"account":"primary","minutes":10080,"t":4,"pct":2},
+                       {"account":"codex-arthur","minutes":10080,"t":5,"pct":0}],
+         "grokQuota":[{"account":"primary","t":6,"pct":72}]}
+        """#.utf8)
+        let history = try Insights.decode(data)
+        let weekly = history.weeklyAccounts
+        XCTAssertEqual(weekly.map(\.alias), ["work", "codex-codex-arthur", "codex", "codex · 5h", "grok"])
+        XCTAssertEqual(weekly[1].chartName, "codex-arthur")
+        let entry = try JSONDecoder().decode(UsageEntry.self, from: Data(#"{"alias":"codex-codex-arthur","kind":"codex"}"#.utf8))
+        XCTAssertEqual(entry.displayName, "codex-arthur")
+        XCTAssertEqual(weekly[2].series?.compactMap(\.w), [64, 2])
+        XCTAssertEqual(weekly[3].series?.compactMap(\.w), [81])
+        XCTAssertEqual(weekly[3].shortWindow, true)
+        XCTAssertEqual(weekly[3].chartAccount, weekly[2].chartAccount)
+        XCTAssertEqual(weekly.last?.chartAccount, "grok")
+        XCTAssertEqual(weekly.last?.series?.compactMap(\.w), [72])
+        XCTAssertEqual(history.accounts?.count, 1)
+    }
+
+    func testUnifiedActivityAcrossProviders() throws {
+        let data = Data(#"""
+        {"days":7,"claudeActivity":[{"account":"work","mac":"laptop","session":"c1","folder":"~/p","title":"Build","h":0,"usd":5}],
+         "codexActivity":[{"account":"primary","mac":"laptop","session":"x1","folder":"~/p","h":0,"tokens":40},
+                          {"account":"primary","mac":"laptop","session":"x1","folder":"~/p","h":3600,"tokens":60}]}
+        """#.utf8)
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let activity = ActivitySummary(try Insights.decode(data), calendar: utc)
+        XCTAssertEqual(activity.total, 3)
+        XCTAssertEqual(activity.days.first?.byAccount["work"], 1)
+        XCTAssertEqual(activity.days.first?.byAccount["codex"], 2)
+        XCTAssertEqual(activity.hours["laptop"]?["codex"], 2)
+        XCTAssertEqual(activity.grid[3][0], 2)
+        XCTAssertEqual(activity.sessions.first?.tokens, 100)
+        XCTAssertEqual(activity.sessions.last?.usd, 5)
     }
 
     func testWeekDropsWeeklyVersusEarly() throws {

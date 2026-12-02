@@ -82,6 +82,7 @@ for p in \
   "$LOCALBIN/overclaude-checkpoint" \
   "$LOCALBIN/overclaude-codex-continue" \
   "$LOCALBIN/overclaude-codex-probe" \
+  "$LOCALBIN/overclaude-grok-usage" \
   "$LOCALBIN/overclaude-codex-pool" \
   "$CLAUDE_DIR/skills/swap/SKILL.md" \
   "$CLAUDE_DIR/skills/handoff/SKILL.md" \

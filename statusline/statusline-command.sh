@@ -640,10 +640,12 @@ codex_lines() {
     fi
   fi
   [ -s "$cache" ] || return 0
-  rows=$(jq -r --argjson now "$now" '
+  local primary_label
+  primary_label=$(plutil -extract primaryCodexDisplayName raw -o - "$HOME/Library/Preferences/local.huddle.app.plist" 2>/dev/null) || primary_label=codex
+  rows=$(jq -r --arg primary "${primary_label:-codex}" --argjson now "$now" '
     .[]? | select((.windows | length) > 0)
     | . as $h
-    | [ (if .name == "primary" then "codex" else "codex:" + .name end),
+    | [ (if .name == "primary" then $primary elif (.name | startswith("codex-")) then .name else "codex-" + .name end),
         # "label|pct|reset" per window, shortest first (5h before week, as the Claude lines).
         (.windows | sort_by(.windowMinutes // 0)
          | map(.label + "|" + (if .resetsAt != null and .resetsAt <= $now then "0"
@@ -677,6 +679,45 @@ EOF
 }
 cdx=$(codex_lines 2>/dev/null) || cdx=""
 [ -n "$cdx" ] && printf "%s\n" "$cdx"
+
+# Grok readings are user-observed dashboard snapshots; never infer a reset to zero.
+grok_lines() {
+  local cache="$HOME/.claude-swap-backup/cache/grok-usage.json" now rows name pct reset age estimated seg
+  [ -z "${SWAP_HIDE_GROK:-}" ] && [ -s "$cache" ] || return 0
+  now=$(date +%s)
+  rows=$(jq -r --argjson now "$now" '
+    .[]? | select(type == "object") | . as $r
+    | first((.windows // [])[] | select(.id == "weekly" and (.pct | type) == "number")) as $w
+    | select($w != null)
+    | [(if (.name // "primary") == "primary" then "grok" else "grok:" + .name end),
+       ($w.pct | tostring), ($w.resetsAt // "" | tostring),
+       (if (.asOf | type) == "number" then ([$now - .asOf, 0] | max | tostring) else "" end), ($w.estimatedReset // false | tostring)] | join("\u001f")' "$cache" 2>/dev/null) || return 0
+  [ -n "$rows" ] || return 0
+  while IFS=$'\x1f' read -r name pct reset age estimated; do
+    [ -n "$name" ] || continue
+    seg="↳ ${BOLD}${name}${RESET} week $(fmt_pct "$pct")"
+    local stamp epoch
+    stamp=$(printf '%s' "$reset" | sed -E 's/\.[0-9]+//; s/Z$/+0000/; s/([+-][0-9]{2}):([0-9]{2})$/\1\2/')
+    if [ -n "$stamp" ] && epoch=$(date -j -f '%Y-%m-%dT%H:%M:%S%z' "$stamp" +%s 2>/dev/null); then
+      local approx=""
+      [ "$estimated" = true ] && approx="~"
+      seg="$seg ↻ ${approx}$(date -r "$epoch" '+%a %b %-d %H:%M')"
+      if [ "$epoch" -gt "$now" ]; then
+        seg="$seg ${DIM}($(fmt_left $(( epoch - now ))))${RESET}"
+      else
+        seg="$seg ${DIM}(reset passed)${RESET}"
+      fi
+    else
+      seg="$seg ${DIM}↻ reset unknown${RESET}"
+    fi
+    case "$age" in ''|*[!0-9]*) seg="$seg ${DIM}(age unknown)${RESET}" ;; *) [ "$age" -gt 3600 ] && seg="$seg ${DIM}($(fmt_left "$age") old)${RESET}" ;; esac
+    printf '%s\n' "$seg"
+  done <<EOF
+$rows
+EOF
+}
+grk=$(grok_lines 2>/dev/null) || grk=""
+[ -n "$grk" ] && printf "%s\n" "$grk"
 
 # Fleet line: only once other Macs are registered (swap-guard fleet add). A
 # background `swap-guard fleet status` refreshes the cache at most every 10

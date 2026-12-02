@@ -12,7 +12,6 @@ struct HistoryView: View {
     @State private var dailyBy = 0          // 0 = by account, 1 = by Mac
     @State private var heatMac: String? = nil
     /// The day or moment under the pointer on a chart.
-    @State private var hoverDay: Date? = nil
     @State private var hoverWeek: Date? = nil
     @State private var allSwaps = false
 
@@ -25,31 +24,30 @@ struct HistoryView: View {
                            retry: { model.loadInsights(force: true) },
                            back: model.insights.flatMap { old in old.days == model.insightsDays ? nil : ("Back to \(old.days) days", { model.insightsDays = old.days }) })
             }
-            if let ins = model.insights {
+            if let ins = model.insights, let activity = model.activitySummary {
                 VStack(alignment: .leading, spacing: Space.gutter) {
-                tiles(ins).arrive(0)
-                DashCard(title: "Week used, every account", sub: weekSub(ins)) { weekChart(ins) }.arrive(1)
+                tiles(ins, activity).arrive(0)
+                let weekly = ins.weeklyAccounts
+                DashCard(title: "Quota used, every account", sub: weekSub(weekly)) { weekChart(ins, weekly) }.arrive(1)
                 Pair(width: width, lead: 0.62) {
-                    DashCard(title: "Work per day", sub: "What each day's work would cost at API prices") {
+                    DashCard(title: "Work per day", sub: "Session-hours by account or Mac") {
                         Segmented(options: [(0, "By account"), (1, "By Mac")], selection: $dailyBy, height: 26, track: DS.row)
-                    } content: { daily(ins) }
+                    } content: { unifiedDaily(activity) }
                 } b: {
-                    DashCard(title: "Time on each account", sub: "Hours with work, per Mac") { timeOnAccounts(ins) }
-                }
-                .arrive(2)
-                DashCard(title: "Where the usage went", sub: "The sessions that did the most work, and the accounts they ran on") { sessions(ins) }.arrive(3)
+                    DashCard(title: "Time on each account", sub: "Total session-hours across all Macs") { unifiedHours(activity) }
+                }.arrive(2)
+                DashCard(title: "Where the usage went", sub: "Sessions ranked by active hours") { unifiedSessions(activity) }.arrive(3)
                 Pair(width: width, lead: 0.62) {
-                    DashCard(title: "When you work", sub: "Work by weekday and hour") {
+                    DashCard(title: "When you work", sub: "Session-hours by weekday and hour") {
                         Segmented(options: [(String?.none, "All Macs")] + (ins.macs ?? []).map { (Optional($0.name), $0.name) },
                                   selection: $heatMac, height: 26, track: DS.row)
-                    } content: { heat(ins) }
+                    } content: { heat(heatMac.map { activity.macGrids[$0] ?? Array(repeating: Array(repeating: 0.0, count: 24), count: 7) } ?? activity.grid) }
                 } b: {
-                    DashCard(title: "Swaps", sub: "Account switches in this range") { swaps(ins) }
-                }
-                .arrive(4)
+                    DashCard(title: "Claude swaps", sub: "Account switches in this range") { swaps(ins) }
+                }.arrive(4)
                 }
                 .stale(ins.days != model.insightsDays && !model.insightsFailed)
-                Footnote(text: "Work is measured as what the messages would cost at API list prices, the only figure the logs give for every session. Week % comes from the usage history, which starts when overclaude 1.11 was installed.")
+                Footnote(text: "A session-hour is one session with recorded usage in an hour. Claude value uses API list prices; Codex tokens come from session logs.")
             } else if !model.insightsFailed {
                 FirstLoad(width: width, title: "Reading the history on every Mac", since: model.insightsSince,
                           macs: (model.status?.allMacs ?? []).map { ($0.displayName, false) }, tiles: 5)
@@ -57,6 +55,9 @@ struct HistoryView: View {
         }
         .padding(Space.page(width))
         .onAppear { model.loadInsights() }
+        .onReceive(Timer.publish(every: 600, on: .main, in: .common).autoconnect()) { _ in
+            model.loadInsights()
+        }
     }
 
     // MARK: toolbar
@@ -84,32 +85,80 @@ struct HistoryView: View {
 
     // MARK: tiles
 
-    private func tiles(_ ins: Insights) -> some View {
-        let tot = max(ins.totalUsd ?? 0, 0.01)
-        let accts = (ins.accounts ?? []).filter { $0.alias != "unknown" }
-        let topA = accts.max { ($0.usd ?? 0) < ($1.usd ?? 0) }
-        let topM = (ins.macs ?? []).max { ($0.usd ?? 0) < ($1.usd ?? 0) }
-        let hours = (ins.macs ?? []).reduce(0) { $0 + ($1.activeHours ?? 0) }
-        let topS = ins.sessions?.first
+    private func tiles(_ ins: Insights, _ a: ActivitySummary) -> some View {
+        let accounts = a.hours.values.flatMap { $0 }.reduce(into: [String: Int]()) { $0[$1.key, default: 0] += $1.value }
+        let top = accounts.max { $0.value < $1.value }
+        let mac = a.hours.max { $0.value.values.reduce(0, +) < $1.value.values.reduce(0, +) }
+        let session = a.sessions.first
         return EqualRow(width: width, count: 5) {
-            StatTile(label: "Work in \(ins.days) days", value: money(ins.totalUsd), sub: "at API prices")
-            StatTile(label: "Hours with work", value: "\(hours) h", sub: "summed over \((ins.macs ?? []).filter { $0.readAt != nil || $0.answered != false }.count) Macs")
-            StatTile(label: "Most used account", value: topA?.alias ?? "–", sub: topA.map { "\(pct($0.usd, tot)) of the work · \($0.activeHours ?? 0) h" } ?? "",
-                     tint: topA.map { DS.main(model.character($0.alias)) })
-            StatTile(label: "Busiest Mac", value: topM?.name ?? "–", sub: topM.map { "\(pct($0.usd, tot)) of the work · \($0.activeHours ?? 0) h" } ?? "")
-            StatTile(label: "Biggest session", value: topS?.name ?? "–", sub: topS.map { "\($0.mac) · \(pct($0.usd, tot)) of the work" } ?? "")
+            StatTile(label: "Session-hours · \(ins.days) days", value: "\(a.total) h", sub: "across providers")
+            StatTile(label: "API value", value: money(ins.totalUsd), sub: "Claude list prices")
+            StatTile(label: "Top account", value: top.map { a.names[$0.key] ?? $0.key } ?? "–", sub: top.map { "\($0.value) h" } ?? "")
+            StatTile(label: "Busiest Mac", value: mac?.key ?? "–", sub: mac.map { "\($0.value.values.reduce(0, +)) h" } ?? "")
+            StatTile(label: "Top session", value: session.map { $0.title.isEmpty ? Self.shortFolder($0.folder) : $0.title } ?? "–", sub: session.map { "\($0.hours.count) h · \($0.mac)" } ?? "")
         }
+    }
+
+    private func unifiedDaily(_ a: ActivitySummary) -> some View {
+        let keys = Array(Set(a.days.flatMap { (dailyBy == 0 ? $0.byAccount : $0.byMac).keys })).sorted()
+        return VStack(alignment: .leading, spacing: 8) {
+            Chart {
+                ForEach(a.days) { day in
+                    ForEach(keys, id: \.self) { key in
+                        if let n = (dailyBy == 0 ? day.byAccount : day.byMac)[key] {
+                            BarMark(x: .value("Day", day.date, unit: .day), y: .value("Session-hours", n))
+                                .foregroundStyle(dailyBy == 0 ? color(key) : macColor(key, in: keys))
+                        }
+                    }
+                }
+            }.frame(height: 220)
+            if dailyBy == 0 { legend(keys) { a.names[$0] ?? $0 } } else { macLegend(keys) }
+        }
+    }
+
+    private func unifiedHours(_ a: ActivitySummary) -> some View {
+        let totals = a.hours.values.flatMap { $0 }.reduce(into: [String: Int]()) { $0[$1.key, default: 0] += $1.value }
+        let ranked = totals.sorted { lhs, rhs in
+            lhs.value == rhs.value ? lhs.key < rhs.key : lhs.value > rhs.value
+        }
+        let maximum = CGFloat(max(1, ranked.first?.value ?? 0))
+        return VStack(alignment: .leading, spacing: 10) {
+            ForEach(ranked, id: \.key) { alias, count in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(a.names[alias] ?? alias).font(DS.font(12, .heavy))
+                        Spacer()
+                        Text("\(count) h").font(DS.font(11, .medium)).foregroundStyle(DS.muted)
+                    }
+                    GeometryReader { g in
+                        RoundedRectangle(cornerRadius: 3).fill(color(alias))
+                            .frame(width: g.size.width * CGFloat(count) / maximum)
+                    }.frame(height: 10)
+                }
+            }
+        }
+    }
+
+    private func unifiedSessions(_ a: ActivitySummary) -> some View {
+        let top = Double(max(1, a.sessions.first?.hours.count ?? 0))
+        return RankTable(first: "Session / folder", columns: [("Hours", 60), ("Usage", 90)], rows: a.sessions.map { session in
+            let accounts = session.accounts.sorted { $0.value.count > $1.value.count }
+            return RankRow(id: session.id, title: session.title.isEmpty ? Self.shortFolder(session.folder) : session.title,
+                           detail: (accounts.map { a.names[$0.key] ?? $0.key } + [session.mac]).joined(separator: " · "),
+                           split: accounts.map { (Double($0.value.count) / top, color($0.key)) },
+                           values: ["\(session.hours.count) h", session.id.hasPrefix("codex|") ? "\(Burn.tokens(Double(session.tokens))) tokens" : money(session.usd)],
+                           sortKeys: [Double(session.hours.count), session.id.hasPrefix("codex|") ? Double(session.tokens) : session.usd], help: session.folder)
+        }, limit: 10, numbered: true)
     }
 
     // MARK: week chart
 
-    private func weekSub(_ ins: Insights) -> String {
-        let first = (ins.accounts ?? []).compactMap { $0.series?.first?.date }.min()
-        return first.map { "Each account's week %, as read every hour since \(Fmt.day($0))" } ?? "No readings yet"
+    private func weekSub(_ accts: [Insights.Account]) -> String {
+        let first = accts.compactMap { $0.series?.first?.date }.min()
+        return first.map { "Quota used by account and window · readings since \(Fmt.day($0))" } ?? "No readings yet"
     }
 
-    private func weekChart(_ ins: Insights) -> some View {
-        let accts = (ins.accounts ?? []).filter { !($0.series ?? []).isEmpty }
+    private func weekChart(_ ins: Insights, _ accts: [Insights.Account]) -> some View {
         // The chart spans the picked range, so 7, 14 and 30 days look different even
         // where the week readings (kept since overclaude 1.11) start later; the part
         // before the first reading is shaded and says so.
@@ -123,25 +172,28 @@ struct HistoryView: View {
                     RectangleMark(xStart: .value("from", start), xEnd: .value("to", f), yStart: .value("lo", 0), yEnd: .value("hi", 100))
                         .foregroundStyle(DS.row.opacity(0.8))
                         .annotation(position: .overlay, alignment: .center) {
-                            Text("No week readings before \(Fmt.day(f))")
+                            Text("No quota readings before \(Fmt.day(f))")
                                 .font(DS.font(10.5, .semibold)).foregroundStyle(DS.faint)
                                 .multilineTextAlignment(.center).padding(.horizontal, 6)
                         }
                 }
                 ForEach(accts) { a in
+                    if a.series?.count == 1, let p = a.series?.first, let w = p.w {
+                        PointMark(x: .value("t", p.date), y: .value("week", w)).foregroundStyle(color(a.chartAccount ?? a.alias))
+                    }
                     ForEach(Array((a.series ?? []).enumerated()), id: \.offset) { _, p in
                         if let w = p.w {
                             LineMark(x: .value("t", p.date), y: .value("week", w), series: .value("a", a.alias))
-                                .foregroundStyle(color(a.alias))
-                                .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+                                .foregroundStyle(color(a.chartAccount ?? a.alias))
+                                .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round, dash: a.shortWindow == true ? [5, 4] : []))
                                 .interpolationMethod(.stepEnd)
                         }
                     }
                 }
                 ForEach(accts) { a in
-                    ForEach(Array(Insights.drops(a.series ?? []).enumerated()), id: \.offset) { _, d in
+                    ForEach(Array((a.shortWindow == true ? [] : Insights.drops(a.series ?? [])).enumerated()), id: \.offset) { _, d in
                         PointMark(x: .value("t", d.at), y: .value("week", d.to))
-                            .symbol(symbol: { resetDot(color(a.alias), kind: d.kind) })
+                            .symbol(symbol: { resetDot(color(a.chartAccount ?? a.alias), kind: d.kind) })
                     }
                 }
                 RuleMark(y: .value("full", 100)).foregroundStyle(DS.bad.opacity(0.35)).lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 4]))
@@ -162,7 +214,17 @@ struct HistoryView: View {
             }
             .frame(height: width < 600 ? 180 : 240)
             HStack(spacing: 16) {
-                legend(accts.map(\.alias))
+                FlowLayout(spacing: 10) {
+                    ForEach(accts) { a in
+                        let account = a.chartAccount ?? a.alias
+                        let name = a.chartName ?? a.alias
+                        HStack(spacing: 5) {
+                            quotaKey(color(account), dashed: a.shortWindow == true)
+                            Text(model.status?.usage(alias: account).map { "\(name) · \($0.planLabel)" } ?? name)
+                                .font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
+                        }
+                    }
+                }
                 Spacer(minLength: 8)
                 HStack(spacing: 5) { Circle().fill(DS.muted).frame(width: 8, height: 8); Text("weekly reset") }
                 HStack(spacing: 5) { Circle().strokeBorder(DS.muted, lineWidth: 1.6).frame(width: 8, height: 8); Text("reset coupon") }
@@ -185,8 +247,9 @@ struct HistoryView: View {
             Text(t.formatted(.dateTime.weekday(.abbreviated).day().hour().minute())).font(DS.font(10.5, .heavy))
             ForEach(rows, id: \.0) { r in
                 HStack(spacing: 6) {
-                    Circle().fill(color(r.0)).frame(width: 7, height: 7)
-                    Text(r.0).font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
+                    let a = accts.first { $0.alias == r.0 }
+                    quotaKey(color(a?.chartAccount ?? r.0), dashed: a?.shortWindow == true)
+                    Text(accts.first { $0.alias == r.0 }?.chartName ?? r.0).font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
                     Spacer(minLength: 10)
                     Text("\(Int(r.1.rounded()))%").font(DS.font(10.5, .bold)).monospacedDigit()
                 }
@@ -195,6 +258,12 @@ struct HistoryView: View {
         .padding(9).frame(width: 160, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DS.card).shadow(color: .black.opacity(0.12), radius: 10, y: 4))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(DS.line))
+    }
+
+    private func quotaKey(_ color: Color, dashed: Bool) -> some View {
+        Path { path in path.move(to: CGPoint(x: 0, y: 4)); path.addLine(to: CGPoint(x: 16, y: 4)) }
+            .stroke(color, style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: dashed ? [4, 3] : []))
+            .frame(width: 16, height: 8)
     }
 
     /// Filled circle = weekly reset, open circle = reset coupon, open diamond = Fable reset.
@@ -210,125 +279,6 @@ struct HistoryView: View {
         }
     }
 
-    // MARK: daily
-
-    private func daily(_ ins: Insights) -> some View {
-        let days = ins.daily ?? []
-        let keys: [String] = dailyBy == 0
-            ? (ins.accounts ?? []).map(\.alias)
-            : (ins.macs ?? []).map(\.name)
-        return VStack(alignment: .leading, spacing: 8) {
-            Chart {
-                ForEach(days) { d in
-                    let parts = dailyBy == 0 ? (d.byAccount ?? [:]) : (d.byMac ?? [:])
-                    ForEach(keys, id: \.self) { k in
-                        if let v = parts[k], v > 0, let date = d.date {
-                            BarMark(x: .value("day", date, unit: .day), y: .value("usd", v))
-                                .foregroundStyle(dailyBy == 0 ? color(k) : macColor(k, in: keys))
-                                .cornerRadius(3)
-                                .opacity(hoverDay.map { Calendar.current.isDate($0, inSameDayAs: date) ? 1 : 0.35 } ?? 1)
-                        }
-                    }
-                }
-            }
-            .chartYAxis { AxisMarks { v in AxisGridLine(); AxisValueLabel { Text(money(v.as(Double.self))) } } }
-            .chartXAxis { AxisMarks(values: .stride(by: .day, count: days.count > 14 ? 3 : 1)) { _ in AxisValueLabel(format: .dateTime.day().month(.abbreviated)) } }
-            .chartXSelection(value: $hoverDay)
-            .overlay(alignment: .topLeading) { dayTip(days, keys: keys) }
-            .frame(height: 220)
-            Spacer(minLength: 0)
-            if dailyBy == 0 { legend(keys) } else { macLegend(keys) }
-        }
-    }
-
-    /// The day under the pointer: its total and each part, in a small card.
-    @ViewBuilder private func dayTip(_ days: [Insights.Day], keys: [String]) -> some View {
-        let cal = Calendar.current
-        if let h = hoverDay, let d = days.first(where: { $0.date.map { cal.isDate($0, inSameDayAs: h) } ?? false }) {
-            let parts = (dailyBy == 0 ? d.byAccount : d.byMac) ?? [:]
-            VStack(alignment: .leading, spacing: 4) {
-                Text(d.date.map { $0.formatted(.dateTime.weekday(.wide).day().month(.abbreviated)) } ?? d.day).font(DS.font(11, .heavy))
-                Text(money(d.usd)).font(DS.font(16, .heavy)).monospacedDigit()
-                ForEach(keys.filter { (parts[$0] ?? 0) > 0 }.sorted { (parts[$0] ?? 0) > (parts[$1] ?? 0) }, id: \.self) { k in
-                    HStack(spacing: 6) {
-                        RoundedRectangle(cornerRadius: 2).fill(dailyBy == 0 ? color(k) : macColor(k, in: keys)).frame(width: 8, height: 8)
-                        Text(k).font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
-                        Spacer(minLength: 10)
-                        Text(money(parts[k])).font(DS.font(10.5, .bold)).monospacedDigit()
-                    }
-                }
-            }
-            .padding(10).frame(width: 190, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DS.card).shadow(color: .black.opacity(0.12), radius: 10, y: 4))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(DS.line))
-            .padding(6)
-            .allowsHitTesting(false)
-            .transition(.opacity)
-        }
-    }
-
-    // MARK: time on each account
-
-    private func timeOnAccounts(_ ins: Insights) -> some View {
-        let macs = ins.macs ?? []
-        let maxH = max(1, macs.map { ($0.byAccount ?? []).reduce(0) { $0 + ($1.hours ?? 0) } }.max() ?? 1)
-        return VStack(alignment: .leading, spacing: 14) {
-            ForEach(macs) { m in
-                let parts = (m.byAccount ?? []).sorted { ($0.hours ?? 0) > ($1.hours ?? 0) }
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text(m.name).font(DS.font(12, .heavy))
-                        Spacer()
-                        Text("\(m.activeHours ?? 0) h with work").font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
-                    }
-                    GeometryReader { g in
-                        HStack(spacing: 2) {
-                            ForEach(Array(parts.enumerated()), id: \.offset) { _, p in
-                                let w = CGFloat(p.hours ?? 0) / CGFloat(maxH) * g.size.width
-                                RoundedRectangle(cornerRadius: 4).fill(color(p.acct ?? "unknown"))
-                                    .frame(width: max(2, w - 2))
-                                    .help("\(p.acct ?? "?"): \(p.hours ?? 0) h")
-                            }
-                        }
-                    }
-                    .frame(height: 14)
-                    Text(parts.prefix(4).map { "\($0.acct ?? "?") \($0.hours ?? 0) h" }.joined(separator: " · "))
-                        .font(DS.font(10.5, .medium)).foregroundStyle(DS.muted).lineLimit(2)
-                }
-            }
-            Text("An hour with work on two accounts counts for both.").font(DS.font(10, .medium)).foregroundStyle(DS.faint)
-        }
-    }
-
-    // MARK: sessions and folders
-
-    private func sessions(_ ins: Insights) -> some View {
-        let list = ins.sessions ?? []
-        let tot = max(ins.totalUsd ?? 0, 0.01)
-        let top = max(list.first?.usd ?? 1, 0.01)
-        let wide = Space.wide(width)
-        return RankTable(first: "Session", columns: (wide ? [("Mac", 80), ("Hours", 60), ("Fable", 56)] : []) + [("Share", 56)],
-                         rows: list.enumerated().map { i, x in
-                             let accts = (x.accounts ?? []).sorted { ($0.usd ?? 0) > ($1.usd ?? 0) }
-                             let fable = x.fableUsd.flatMap { f in x.usd.map { $0 > 0 ? "\(Int((f / $0 * 100).rounded()))%" : "–" } } ?? "–"
-                             return RankRow(id: "\(i)\(x.session)", title: x.name,
-                                            detail: accts.map { "\($0.acct ?? "?") \(money($0.usd))" }.joined(separator: " · "),
-                                            split: accts.map { (($0.usd ?? 0) / top, color($0.acct ?? "unknown")) },
-                                            values: (wide ? [x.mac, "\(x.hours ?? 0) h", fable] : []) + [pct(x.usd, tot)],
-                                            sortKeys: (wide ? [0, Double(x.hours ?? 0), (x.fableUsd ?? 0) / max(x.usd ?? 1, 0.01)] : []) + [x.usd ?? 0],
-                                            help: "\(x.folder.map(Self.shortFolder) ?? "") · \(x.session)")
-                         }, limit: 10, numbered: true)
-    }
-
-    private func sessionLine(_ x: Insights.Session) -> String {
-        var parts = [x.mac]
-        parts.append("\(x.hours ?? 0) h")
-        let accts = (x.accounts ?? []).compactMap(\.acct)
-        parts.append(accts.count == 1 ? accts[0] : "\(accts.count) accounts")
-        if let f = x.fableUsd, let u = x.usd, u > 0, f / u >= 0.05 { parts.append("Fable \(Int((f / u * 100).rounded()))%") }
-        return parts.joined(separator: " · ")
-    }
-
     /// The last two parts of a folder; a session scratchpad reads "scratchpad".
     static func shortFolder(_ f: String) -> String {
         if f.isEmpty { return "no folder" }
@@ -340,8 +290,7 @@ struct HistoryView: View {
 
     // MARK: heat and swaps
 
-    private func heat(_ ins: Insights) -> some View {
-        let g = ins.hourGrid(mac: heatMac)
+    private func heat(_ g: [[Double]]) -> some View {
         let peak = max(0.01, g.flatMap { $0 }.max() ?? 0.01)
         let days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
         return VStack(alignment: .leading, spacing: 6) {
@@ -352,7 +301,7 @@ struct HistoryView: View {
                         RoundedRectangle(cornerRadius: 3, style: .continuous)
                             .fill(heatColor(g[d][h] / peak))
                             .frame(height: 22)
-                            .help(String(format: "%@ %02d:00 · %@", days[d], h, money(g[d][h])))
+                            .help(String(format: "%@ %02d:00 · %@", days[d], h, "\(Int(g[d][h])) session-hours"))
                     }
                 }
             }
@@ -419,12 +368,12 @@ struct HistoryView: View {
         return palette[(all.firstIndex(of: mac) ?? 0) % palette.count]
     }
 
-    private func legend(_ aliases: [String]) -> some View {
+    private func legend(_ aliases: [String], name: @escaping (String) -> String = { $0 }) -> some View {
         FlowLayout(spacing: 10) {
             ForEach(aliases, id: \.self) { a in
                 HStack(spacing: 5) {
                     RoundedRectangle(cornerRadius: 3).fill(color(a)).frame(width: 10, height: 10)
-                    Text(a == "unknown" ? "unknown account" : a).font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
+                    Text(a == "unknown" ? "unknown account" : name(a)).font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
                 }
             }
         }
@@ -448,9 +397,6 @@ struct HistoryView: View {
         return String(format: "$%.0f", v)
     }
 
-    private func pct(_ v: Double?, _ tot: Double) -> String {
-        let p = (v ?? 0) / tot * 100
-        return p < 1 ? "<1%" : "\(Int(p.rounded()))%"
-    }
+
 
 }

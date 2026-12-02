@@ -48,6 +48,9 @@ public struct Insights: Decodable, Sendable {
     public struct Account: Decodable, Sendable, Identifiable {
         public var id: String { alias }
         public let alias: String
+        public var chartName: String? = nil
+        public var shortWindow: Bool? = nil
+        public var chartAccount: String? = nil
         @Lenient public var usd: Double?
         @Lenient public var activeHours: Int?
         @Lenient public var byMac: [Share]?
@@ -112,6 +115,27 @@ public struct Insights: Decodable, Sendable {
         @Lenient public var by: String?
     }
 
+    public struct CodexQuota: Decodable, Sendable {
+        public let identity: String?
+        public let account: String
+        public let minutes: Int
+        public let t: Double
+        public let pct: Double
+    }
+    public struct GrokQuota: Decodable, Sendable {
+        public let account: String
+        public let t: Double
+        public let pct: Double
+    }
+    public struct ClaudeActivity: Decodable, Sendable {
+        public let account, mac, session, folder, title: String
+        public let h: Double
+        public let usd: Double
+    }
+    @Lenient public var claudeActivity: [ClaudeActivity]?
+    @Lenient public var grokQuota: [GrokQuota]?
+    @Lenient public var codexQuota: [CodexQuota]?
+    @Lenient public var codexActivity: [CodexActivity]?
     public let days: Int
     @Lenient public var generatedAt: Double?
     @Lenient public var totalUsd: Double?
@@ -122,6 +146,52 @@ public struct Insights: Decodable, Sendable {
     @Lenient public var sessions: [Session]?
     @Lenient public var folders: [Folder]?
     @Lenient public var swaps: [Swap]?
+
+    /// Account series for the shared weekly quota chart. Spend reports use the
+    /// original account list because Codex quota percentages have no dollar value.
+    public var weeklyAccounts: [Account] {
+        var result = (accounts ?? []).filter { !($0.series ?? []).isEmpty }
+        let quota = codexQuota ?? []
+        for (name, readings) in Dictionary(grouping: quota, by: \.account).sorted(by: { $0.key < $1.key }) {
+            let identities = Dictionary(grouping: readings) { $0.identity ?? "" }
+            for (identity, readings) in identities.sorted(by: { $0.key < $1.key }) {
+              for (minutes, samples) in Dictionary(grouping: readings, by: \.minutes).sorted(by: { $0.key > $1.key }) {
+                let accountAlias = name == "primary" ? "codex" : "codex-\(name)"
+                var alias = accountAlias
+                if identities.count > 1 { alias += " (\(identity.isEmpty ? "unidentified" : String(identity.prefix(6))))" }
+                if minutes != 10080 { alias += " · \(minutes == 300 ? "5h" : "\(minutes) min")" }
+                while result.contains(where: { $0.alias == alias }) { alias += " (Codex)" }
+                let sorted = samples.sorted { $0.t < $1.t }
+                // The endpoints of a plateau draw the same step as every identical sample.
+                let points = sorted.indices.compactMap { i -> Point? in
+                    let p = sorted[i]
+                    if i > 0 && i + 1 < sorted.count && sorted[i - 1].pct == p.pct && sorted[i + 1].pct == p.pct { return nil }
+                    return Point(t: p.t, w: p.pct)
+                }
+                var row = Account(alias: alias, series: points)
+                row.shortWindow = minutes != 10080
+                row.chartAccount = accountAlias
+                if name == "primary" {
+                    row.chartName = CodexDisplayName.primary(fallback: "codex") + String(alias.dropFirst("codex".count))
+                } else {
+                    row.chartName = CodexDisplayName.namedAlias(alias)
+                }
+                result.append(row)
+              }
+            }
+        }
+        for (name, samples) in Dictionary(grouping: grokQuota ?? [], by: \.account).sorted(by: { $0.key < $1.key }) {
+            let accountAlias = name == "primary" ? "grok" : "grok-\(name)"
+            var alias = accountAlias
+            while result.contains(where: { $0.alias == alias }) { alias += " (Grok)" }
+            let points = samples.sorted { $0.t < $1.t }.map { Point(t: $0.t, w: $0.pct) }
+            var row = Account(alias: alias, series: points)
+            row.chartName = "Grok · \(name)"
+            row.chartAccount = accountAlias
+            result.append(row)
+        }
+        return result
+    }
 
     /// Points where an account's week % fell by 10 points or more: a weekly reset
     /// (the reset date moved on), or a coupon or Fable reset (same reset date; see Kind).

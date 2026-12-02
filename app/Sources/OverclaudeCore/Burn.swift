@@ -4,6 +4,40 @@ import Foundation
 /// work, model), the costliest sessions, and the waste checks. Dollars are API prices,
 /// the measure of how hard a plan's limits were used.
 public struct Burn: Decodable, Sendable {
+    public struct Codex: Decodable, Sendable {
+        public struct Row: Decodable, Sendable {
+            @Lenient public var name: String?
+            @Lenient public var sessions: Int?
+            @Lenient public var input: Double?
+            @Lenient public var output: Double?
+        }
+        @Lenient public var sessions: Int?
+        @Lenient public var input: Double?
+        @Lenient public var cached: Double?
+        @Lenient public var output: Double?
+        @Lenient public var byProject: [Row]?
+        @Lenient public var byModel: [Row]?
+        @Lenient public var byAccount: [Row]?
+    }
+    public struct Unified: Decodable, Sendable {
+        public struct Row: Decodable, Sendable {
+            @Lenient public var name: String?
+            @Lenient public var source: String?
+            @Lenient public var tokens: Double?
+        }
+        public struct Session: Decodable, Sendable {
+            @Lenient public var source: String?
+            @Lenient public var mac: String?
+            @Lenient public var session: String?
+            @Lenient public var project: String?
+            @Lenient public var tokens: Double?
+            @Lenient public var accounts: [String]?
+        }
+        @Lenient public var byProject: [Row]?
+        @Lenient public var byModel: [Row]?
+        @Lenient public var byAccount: [Row]?
+        @Lenient public var sessions: [Session]?
+    }
     public struct Mac: Decodable, Sendable, Identifiable {
         public var id: String { name }
         public let name: String
@@ -67,6 +101,8 @@ public struct Burn: Decodable, Sendable {
     public let days: Int
     @Lenient public var generatedAt: Double?
     @Lenient public var totalUsd: Double?
+    @Lenient public var codex: Codex?
+    @Lenient public var unified: Unified?
     @Lenient public var calls: Int?
     @Lenient public var macs: [Mac]?
     @Lenient public var byProject: [Row]?

@@ -131,8 +131,9 @@ public enum AlertEngine {
             let names = on.map(\.displayName)
             // Offer to move the Mac that is not this one (or the last), to its best target.
             let mover = on.first { !$0.isThisMac } ?? on.last!
-            let action: AlertAction = mover.bestTarget.map { .move(macTarget: mover.moveTarget, mac: mover.displayName, to: $0, expect: u.email) } ?? .none
-            let movePart = mover.bestTarget.map { " Move \(mover.displayName) → \($0)?" } ?? ""
+            let target = mover.bestTarget.flatMap { alias in s.usage(alias: alias).flatMap { $0.usesWindows ? nil : alias } }
+            let action: AlertAction = target.map { .move(macTarget: mover.moveTarget, mac: mover.displayName, to: $0, expect: u.email) } ?? .none
+            let movePart = target.map { " Move \(mover.displayName) → \($0)?" } ?? ""
             emit(Alert(key: "two:\(u.alias):\(reset.map { String(Int($0.timeIntervalSince1970)) } ?? "?")",
                        rule: .twoMacs,
                        title: "\(u.alias) is on \(names.joined(separator: " and "))",
@@ -144,7 +145,7 @@ public enum AlertEngine {
         // 3 · A swap waiting on busy sessions, or no account with room.
         for m in s.allMacs where m.online == true {
             if let d = m.deferred, let since = d.since?.date, now.timeIntervalSince(since) >= deferredAfter {
-                let target = d.to ?? m.bestTarget
+                let target = (d.to ?? m.bestTarget).flatMap { alias in s.usage(alias: alias).flatMap { $0.usesWindows ? nil : alias } }
                 emit(Alert(key: "defer:\(m.name):\(Int(since.timeIntervalSince1970))",
                            rule: .swapWaiting,
                            title: "\(m.displayName) has had a swap waiting for \(Int(now.timeIntervalSince(since) / 60)) min",
@@ -227,8 +228,12 @@ public enum AlertEngine {
         }
         let resetsToday = s.accounts.filter { $0.sevenDay?.resetsAt.map { calendar.isDate($0.date, inSameDayAs: now) } ?? false }
         for u in resetsToday { lines.append("\(u.alias) resets \(Fmt.when(u.sevenDay?.resetsAt?.date, now: now, calendar: calendar)).") }
-        for c in s.codex {
-            lines.append("\(c.alias == "codex" ? "Codex" : c.alias): \(Fmt.pct(Rules.room(c).map { 100 - $0 })) used, resets \(Fmt.when(c.resetsAt, now: now, calendar: calendar)).")
+        for c in s.windowAccounts {
+            let name = c.alias == "codex" ? CodexDisplayName.primary(fallback: "Codex") : c.displayName
+            if let room = Rules.room(c) {
+                let reset = c.resetsAt.map { ", resets \(Fmt.when($0, now: now, calendar: calendar))" } ?? ""
+                lines.append("\(name): \(Fmt.pct(100 - room)) used\(reset).")
+            }
         }
         state.held = []
         return Alert(key: "summary:\(day)", rule: .summary, title: title, body: lines.joined(separator: " "), at: now)

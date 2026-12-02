@@ -18,6 +18,8 @@ U() { # U <week%> <fable%> <willLast> — a cswap usage object
 # worker1: the SSH read cannot open the keychain; its own report (2 min old) can.
 W1="$HOME/hosts/worker1"; WB="$W1/.claude-swap-backup"
 mkdir -p "$W1/.local/bin" "$WB/cache" "$WB/ctx" "$W1/Library/LaunchAgents" "$W1/proj"
+mkdir -p "$WB/configs"
+printf '%s\n' '{"oauthAccount":{"organizationRateLimitTier":"default_claude_max_20x"},"secret":"must-not-leak"}' > "$WB/configs/.claude-config-1-work.json"
 printf '1.11.0' > "$WB/kit-version"
 LIVE='{"activeAccountNumber":1,"accounts":[{"number":1,"email":"work@example.com","alias":"work","active":true,"usageStatus":"token_expired","usage":null,"loginExpiresAt":null},{"number":2,"email":"personal@example.com","alias":"personal","active":false,"usageStatus":"keychain_unavailable","loginExpiresAt":null},{"number":3,"email":"dead@example.com","alias":"dead","active":false,"usageStatus":"relogin_required"}]}'
 SELFL="{\"accounts\":[{\"number\":1,\"email\":\"work@example.com\",\"alias\":\"work\",\"active\":true,\"usageStatus\":\"ok\",\"usage\":$(U 40 12 true),\"loginExpiresAt\":\"$(iso -864000)\",\"usageFetchedAt\":\"$(iso 150)\",\"usageAgeSeconds\":1},{\"number\":2,\"email\":\"personal@example.com\",\"alias\":\"personal\",\"active\":false,\"usageStatus\":\"ok\",\"usage\":$(U 90 70 false),\"usageFetchedAt\":\"$(iso 400)\"}]}"
@@ -66,9 +68,14 @@ EOF
 chmod +x "$STUB/ssh" "$STUB/cswap"
 export PATH="$STUB:$PATH"
 B="$HOME/.claude-swap-backup"
-printf '[{"name":"primary","asOf":%s,"windows":[{"pct":30,"resetsAt":%s,"label":"week"}]}]\n' "$NOW" "$(( NOW + 3600 ))" > "$B/cache/codex-usage.json"
+printf '[{"name":"primary","plan":"plus","asOf":%s,"windows":[{"pct":30,"resetsAt":%s,"label":"week"}]}]\n' "$NOW" "$(( NOW + 3600 ))" > "$B/cache/codex-usage.json"
 printf '{"hosts":[{"name":"worker1"},{"name":"worker2"},{"name":"gone"}]}\n' > "$B/fleet.json"
 
+mkdir -p "$HOME/.codex" "$W1/.codex" "$W1/.codex-accounts/team" "$W1/.codex-accounts/bad.name"
+printf 'team\n' > "$W1/.codex-accounts/.active"
+
+mkdir -p "$W1/.codex-accounts/team/sessions/2026/12/02"
+printf '%s\n' 'PRIVATE PROMPT SHOULD NEVER LEAVE FILE' > "$W1/.codex-accounts/team/sessions/2026/12/02/rollout-test-session.jsonl"
 st="$(SWAP_FLEET_DEADLINE=10 "$SG" fleet status)"
 assert_eq "$(printf '%s' "$st" | jq -r .schema)" "2" "status says schema 2"
 assert_eq "$(printf '%s' "$st" | jq -r '[(.checkedAt | type), (.macs | length)] | join(",")')" "number,4" "checkedAt and one row per Mac, as before"
@@ -79,9 +86,17 @@ done
 assert_eq "$(printf '%s' "$st" | jq -r '.macs[] | select(.name == "gone") | .online')" "false" "an unreachable Mac is still just offline"
 me="$(printf '%s' "$st" | jq -c '.macs[0]')"
 assert_eq "$(printf '%s' "$me" | jq -r '[.self, .source, .macName] | join(",")')" "true,self,testmac" "this Mac: read in place, with its fleet name"
+assert_eq "$(printf '%s' "$me" | jq -c .codexProfiles)" '[{"name":"primary","selected":false}]' "local profile evidence does not invent a selection"
+assert_eq "$(printf '%s' "$st" | jq -c '.macs[] | select(.name == "worker1") | .codexProfiles')" '[{"name":"primary","selected":false},{"name":"team","selected":true}]' "remote profile names are sanitized and marker selection is reported"
 
 w="$(printf '%s' "$st" | jq -c '.macs[] | select(.name == "worker1")')"
+assert_eq "$(printf '%s' "$w" | jq -r '.codexSessions[] | [.profile, .file, (.updatedAt | type)] | join(",")')" "team,rollout-test-session.jsonl,number" "recent Codex session metadata names the profile and file"
+assert_eq "$(printf '%s' "$st" | grep -c 'PRIVATE PROMPT SHOULD NEVER LEAVE FILE')" "0" "recent session probe never emits transcript contents"
 a1="$(printf '%s' "$w" | jq -c '.accounts[] | select(.email == "work@example.com")')"
+assert_eq "$(printf '%s' "$a1" | jq -r .plan)" "default_claude_max_20x" "remote account plan comes from its config metadata"
+assert_eq "$(printf '%s' "$st" | jq -r '.usage[] | select(.email == "work@example.com") | .plan')" "default_claude_max_20x" "fleet account retains available plan"
+assert_eq "$(printf '%s' "$st" | jq -r '.usage[] | select(.kind == "codex") | .plan')" "plus" "Codex plan comes from its usage cache"
+assert_eq "$(printf '%s' "$st" | grep -c 'must-not-leak')" "0" "config secrets never appear in fleet output"
 assert_eq "$(printf '%s' "$a1" | jq -r '[.status, .source, .liveStatus] | join(",")')" "ok,self-report,token_expired" "a keychain-blind SSH read gives way to the Mac's own report"
 assert_eq "$(printf '%s' "$a1" | jq -r '[.sevenDay.pct, .fable.pct, .sevenDay.willLastToReset, .sevenDay.expectedPct] | join(",")')" "40,12,true,50" "week %, Fable % and pace from that report"
 assert_eq "$(printf '%s' "$a1" | jq -r '[.alias, .active, .number] | join(",")')" "work,true,1" "alias and active state from the live read"

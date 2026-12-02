@@ -84,6 +84,7 @@ struct PanelView: View {
 
     @ViewBuilder
     private func summary(_ s: FleetStatus) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
         if let a = model.activeHere {
             let c = model.character(a.alias)
             let m = mood(a)
@@ -92,7 +93,7 @@ struct PanelView: View {
                 HStack(spacing: 10) {
                     Face(character: c, mood: m, size: 36, live: model.panelVisible)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(a.alias).font(DS.font(15, .heavy)).lineLimit(1)
+                        Text("\(a.displayName) · \(a.planLabel)").font(DS.font(15, .heavy)).lineLimit(1)
                         HStack(spacing: 5) {
                             Circle().fill(st.color).frame(width: 6, height: 6)
                             Text(st.text).font(DS.font(11.5, .semibold)).foregroundStyle(st.color == DS.good ? DS.muted : st.color)
@@ -116,7 +117,9 @@ struct PanelView: View {
                     .font(DS.font(10.5, .medium)).foregroundStyle(DS.muted)
             }
         } else {
-            Text("This Mac isn't on an account overclaude knows.").font(DS.font(13, .bold))
+            Text("This Mac isn't on a Claude account overclaude knows.").font(DS.font(13, .bold))
+        }
+
         }
     }
 
@@ -210,7 +213,7 @@ struct PanelView: View {
             HStack {
                 Text("ALL ACCOUNTS")
                 Spacer()
-                Text("WEEK USED")
+                Text("LIMIT USED")
             }
             .font(DS.font(9.5, .bold)).tracking(0.6).foregroundStyle(DS.faint)
             .padding(.horizontal, 14).padding(.top, 9).padding(.bottom, 2)
@@ -221,10 +224,10 @@ struct PanelView: View {
 
     private func accountRow(_ u: UsageEntry, _ s: FleetStatus) -> some View {
         let c = model.character(u.alias)
-        let macs = s.macs(on: u.alias)
-        let idle = macs.isEmpty && !u.isCodex
+        let macs = u.usesWindows ? [] : s.macs(on: u.alias)
+        let idle = macs.isEmpty && !u.usesWindows
         let m = Rules.mood(u, in: s, now: model.now)
-        let used = u.isCodex ? u.codexWindow?.pct : u.sevenDay?.pct
+        let used = u.usesWindows ? u.codexWindow?.pct : u.sevenDay?.pct
         let note = rowNote(u, s, macs)
         return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .center, spacing: 9) {
@@ -245,7 +248,7 @@ struct PanelView: View {
                     }
                     HStack(spacing: 8) {
                         Meter(label: nil, used: used, pace: nil, tint: DS.main(c), big: false)
-                        if u.isCodex {
+                        if u.usesWindows {
                             Text(u.codexWindow?.label ?? "").font(DS.font(10, .semibold)).foregroundStyle(DS.muted)
                                 .frame(width: 58, alignment: .leading)
                         } else {
@@ -255,6 +258,19 @@ struct PanelView: View {
                         }
                     }
                 }
+            }
+            if u.usesWindows {
+                ForEach(Array((u.windows ?? []).enumerated()), id: \.offset) { _, window in
+                    HStack {
+                        Meter(label: window.label ?? "Limit", used: window.pct, pace: nil, tint: DS.main(c), big: false)
+                        Text(window.resetsAt.map { "resets \(Fmt.when($0.date, now: model.now))" } ?? "reset unknown")
+                            .font(DS.font(10, .medium)).foregroundStyle(DS.muted)
+                    }.padding(.leading, 35)
+                }
+            }
+            if u.isGrok {
+                Text(u.grokFreshness(now: model.now, checkedAt: s.checkedAt?.date))
+                    .font(DS.font(10, .medium)).foregroundStyle(DS.muted).padding(.leading, 35)
             }
             if let open = macs.first(where: { $0.id == model.expandedMac }) {
                 SessionList(mac: open).padding(.leading, 35)
@@ -275,7 +291,7 @@ struct PanelView: View {
 
     private func nameLine<C: View>(_ u: UsageEntry, _ note: (text: String, color: Color), @ViewBuilder chips: () -> C) -> some View {
         HStack(spacing: 5) {
-            Text(u.alias).font(DS.font(12.5, .bold)).lineLimit(1).fixedSize()
+            Text("\(u.displayName) · \(u.planLabel)").font(DS.font(12.5, .bold)).lineLimit(1)
             chips()
             Spacer(minLength: 4)
             Text(note.text).font(DS.font(10.5, note.color == DS.muted ? .medium : .bold))
@@ -299,7 +315,7 @@ struct PanelView: View {
     /// or when it resets.
     private func rowNote(_ u: UsageEntry, _ s: FleetStatus, _ macs: [MacStatus]) -> (text: String, color: Color) {
         let now = model.now
-        if u.isCodex { return ("resets \(Fmt.when(u.codexWindow?.resetsAt?.date, now: now))", DS.muted) }
+        if u.usesWindows { return (u.resetsAt.map { "resets \(Fmt.when($0, now: now))" } ?? "reset unknown", DS.muted) }
         if !Rules.deadOn(u.email, in: s, now: now).isEmpty { return ("needs a login", DS.bad) }
         if let r = Rules.room(u), r <= 1 { return ("back \(Fmt.when(u.sevenDay?.resetsAt?.date, now: now))", DS.muted) }
         if u.sevenDay?.willLastToReset == false, let o = u.sevenDay?.projectedExhaustionAt?.date, !macs.isEmpty {

@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Record user-observed Grok weekly quota readings, without accessing credentials."""
+import argparse
+import datetime as dt
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import tempfile
+
+
+def timestamp(value):
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace('Z', '+00:00'))
+        if parsed.tzinfo is None:
+            raise ValueError('timezone required')
+        return parsed
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError('use an ISO 8601 timestamp with timezone') from exc
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    sub = parser.add_subparsers(dest='command')
+    record = sub.add_parser('record', allow_abbrev=False)
+    record.add_argument('--used-percent', required=True, type=float)
+    record.add_argument('--plan')
+    record.add_argument('--reset', type=timestamp)
+    record.add_argument('--estimated-reset', action='store_true', help='mark a reset inferred from a rounded countdown')
+    record.add_argument('--as-of', type=timestamp)
+    record.add_argument('--account', default='primary')
+    record.add_argument('--source', choices=('manual', 'dashboard'), default='manual')
+    args = parser.parse_args()
+    root = Path.home() / '.claude-swap-backup'
+    cache = root / 'cache' / 'grok-usage.json'
+    if args.command is None:
+        try:
+            result = json.loads(cache.read_text())
+            print(json.dumps(result if isinstance(result, list) else []))
+        except (OSError, ValueError):
+            print('[]')
+        return
+    if not math.isfinite(args.used_percent) or not 0 <= args.used_percent <= 100:
+        record.error('--used-percent must be between 0 and 100')
+    if not args.account.strip() or any(ord(c) < 32 for c in args.account):
+        record.error('--account must be a nonempty name')
+    if args.estimated_reset and not args.reset:
+        record.error('--estimated-reset requires --reset')
+    now = dt.datetime.now(dt.timezone.utc)
+    as_of = args.as_of or now
+    if as_of > now + dt.timedelta(minutes=5):
+        record.error('--as-of cannot be in the future')
+    row = {'kind': 'grok', 'name': args.account, 'plan': args.plan or None,
+           'asOf': int(as_of.timestamp()), 'source': args.source,
+           'windows': [{'id': 'weekly', 'label': 'week', 'pct': args.used_percent,
+                        'resetsAt': args.reset.isoformat() if args.reset else None, 'windowMinutes': 10080}]}
+    if args.estimated_reset:
+        row['windows'][0]['estimatedReset'] = True
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    with (root / 'grok-usage.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            readings = json.loads(cache.read_text())
+            if not isinstance(readings, list): readings = []
+        except (OSError, ValueError):
+            readings = []
+        previous = next((r for r in readings if isinstance(r, dict) and r.get('name') == args.account), None)
+        if previous and row['asOf'] >= previous.get('asOf', 0):
+            row['plan'] = row['plan'] or previous.get('plan')
+            if args.reset is None:
+                last_window = next((w for w in previous.get('windows', []) if w.get('id') == 'weekly'), {})
+                last_reset = last_window.get('resetsAt')
+                if last_reset and timestamp(last_reset) > as_of:
+                    row['windows'][0]['resetsAt'] = last_reset
+                    if last_window.get('estimatedReset'):
+                        row['windows'][0]['estimatedReset'] = True
+        with (root / 'grok-usage-history.jsonl').open('a') as history:
+            history.write(json.dumps(row, separators=(',', ':')) + '\n')
+        if previous is None or row['asOf'] >= previous.get('asOf', 0):
+            readings = [r for r in readings if isinstance(r, dict) and r.get('name') != args.account] + [row]
+        fd, tmp = tempfile.mkstemp(dir=cache.parent, prefix='.grok-usage-')
+        try:
+            with os.fdopen(fd, 'w') as output:
+                json.dump(readings, output)
+            os.replace(tmp, cache)
+        finally:
+            if os.path.exists(tmp): os.unlink(tmp)
+    print(json.dumps(row))
+
+
+if __name__ == '__main__':
+    main()

@@ -10,6 +10,7 @@ from pathlib import Path
 FILES = (
     ("bin/overclaude-codex-continue", ".local/bin/overclaude-codex-continue", 0o755),
     ("bin/overclaude-codex-probe", ".local/bin/overclaude-codex-probe", 0o755),
+    ("bin/overclaude-grok-usage", ".local/bin/overclaude-grok-usage", 0o755),
     ("bin/overclaude-codex-pool", ".local/bin/overclaude-codex-pool", 0o755),
     ("bin/overclaude-checkpoint", ".local/bin/overclaude-checkpoint", 0o755),
     ("bin/swap-guard", ".local/bin/swap-guard", 0o755),

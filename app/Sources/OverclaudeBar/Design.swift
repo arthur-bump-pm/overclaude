@@ -56,10 +56,36 @@ enum Art {
         return img
     }
 
-    static func face(_ c: OverclaudeCore.Character, _ m: Mood) -> NSImage? { image("face-\(c.rawValue)-\(m.rawValue)") }
-    static func crew(_ c: OverclaudeCore.Character, _ m: Mood) -> NSImage? { image("crew-\(c.rawValue)-\(m.rawValue)") }
-    static func silhouette(_ c: OverclaudeCore.Character) -> NSImage? { image("sil-\(c.rawValue)") }
-    static func glyph(_ c: OverclaudeCore.Character) -> NSImage? { image("glyph-\(c.rawValue)") }
+    /// Numbered robot characters extend the illustrated crew for larger fleets.
+    private static func robot(_ c: OverclaudeCore.Character, _ mood: Mood, monochrome: Bool = false) -> NSImage? {
+        guard let number = c.robotNumber else { return nil }
+        let key = "\(c.rawValue)-\(mood.rawValue)-\(monochrome)"
+        if let cached = cache[key] { return cached }
+        let img = NSImage(size: NSSize(width: 64, height: 64), flipped: true) { _ in
+            let ink = monochrome ? NSColor.black : NSColor(DS.main(c))
+            ink.setFill()
+            NSBezierPath(roundedRect: NSRect(x: 7, y: 13, width: 50, height: 44), xRadius: 9, yRadius: 9).fill()
+            NSBezierPath(rect: NSRect(x: 30, y: 6, width: 4, height: 9)).fill()
+            NSBezierPath(ovalIn: NSRect(x: 27, y: 2, width: 10, height: 10)).fill()
+            NSColor.white.setFill()
+            for x in [18, 39] {
+                let h = mood == .sleepy ? 2 : mood == .worried ? 11 : 8
+                NSBezierPath(ovalIn: NSRect(x: x, y: 22, width: 8, height: h)).fill()
+            }
+            let label = NSAttributedString(string: String(number), attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 15, weight: .bold), .foregroundColor: NSColor.white
+            ])
+            label.draw(at: NSPoint(x: (64 - label.size().width) / 2, y: 36))
+            return true
+        }
+        cache[key] = img
+        return img
+    }
+
+    static func face(_ c: OverclaudeCore.Character, _ m: Mood) -> NSImage? { robot(c, m) ?? image("face-\(c.rawValue)-\(m.rawValue)") }
+    static func crew(_ c: OverclaudeCore.Character, _ m: Mood) -> NSImage? { robot(c, m) ?? image("crew-\(c.rawValue)-\(m.rawValue)") }
+    static func silhouette(_ c: OverclaudeCore.Character) -> NSImage? { robot(c, .happy, monochrome: true) ?? image("sil-\(c.rawValue)") }
+    static func glyph(_ c: OverclaudeCore.Character) -> NSImage? { robot(c, .happy) ?? image("glyph-\(c.rawValue)") }
 
     private static var masks: [OverclaudeCore.Character: CGImage] = [:]
     /// The menu bar glyph as a mask: the drawing's dark parts are the shape, its light

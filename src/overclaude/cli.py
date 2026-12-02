@@ -101,6 +101,8 @@ def main():
     p_resume.add_argument("--dry-run", action="store_true")
     p_pool = sub.add_parser("codex-pool", help="preview eligible Codex accounts without switching", allow_abbrev=False)
     p_pool.add_argument("--model")
+    p_grok = sub.add_parser("grok-usage", help="record or read Grok dashboard weekly quota")
+    p_grok.add_argument("args", nargs=argparse.REMAINDER)
     sub.add_parser("uninstall", help="remove exactly what install added (state in ~/.claude-swap-backup survives)")
     p_doc = sub.add_parser("doctor", help="health check of the live install, with a fix for each problem")
     p_doc.add_argument("--fix", action="store_true", help="apply the safe repairs, then check again")
@@ -148,6 +150,9 @@ def main():
         if not os.path.isfile(helper) or not os.access(helper, os.X_OK):
             sys.exit("overclaude: pool preview helper missing; run overclaude install")
         sys.exit(subprocess.call([helper, *(["--model", args.model] if args.model else [])]))
+    if args.cmd == "grok-usage":
+        helper = os.path.join(_payload_dir(), "bin", "overclaude-grok-usage")
+        sys.exit(subprocess.call([sys.executable, helper, *args.args]))
     if args.cmd == "uninstall":
         sys.exit(_run_script("uninstall.sh"))
     if args.cmd == "doctor":

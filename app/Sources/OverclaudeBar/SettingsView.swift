@@ -15,6 +15,7 @@ struct SettingsView: View {
     }()
     @State private var login = false
     @State private var notifications: Bool?
+    @State private var showGrokUsage = CommandLine.arguments.contains("--connect-grok-usage")
 
     enum Tab: String, CaseIterable { case alerts = "Alerts", characters = "Characters", general = "General" }
 
@@ -47,6 +48,9 @@ struct SettingsView: View {
             Task { await checkNotifications() }
         }
         .onAppear { login = model.launchAtLogin }
+        .sheet(isPresented: $showGrokUsage) {
+            GrokUsageView(model: model).frame(minWidth: 760, minHeight: 560)
+        }
     }
 
     private var tabs: some View {
@@ -137,21 +141,27 @@ struct SettingsView: View {
                 .font(DS.font(11.5, .medium)).foregroundStyle(DS.muted)
             if let s = model.status {
                 Card(spacing: 0) {
-                    let aliases = s.accounts.map(\.alias) + s.codex.map(\.alias)
+                    let aliases = Rules.sortedAccounts(s).map(\.alias)
                     ForEach(Array(aliases.enumerated()), id: \.element) { i, alias in
                         if i > 0 { Divider().overlay(DS.line) }
                         HStack(spacing: 10) {
-                            Text(alias).font(DS.font(12.5, .bold)).lineLimit(1)
+                            let entry = s.usage(alias: alias)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry?.displayName ?? alias).font(DS.font(12.5, .bold)).lineLimit(1)
+                                Text(entry?.planLabel ?? "Plan unknown").font(DS.font(10.5, .medium)).foregroundStyle(DS.muted)
+                            }
                             Spacer(minLength: 6)
-                            ForEach(OverclaudeCore.Character.allCases, id: \.self) { c in
-                                let on = model.character(alias) == c
-                                Button { model.crewChoices[alias] = c } label: {
-                                    Face(character: c, mood: .happy, size: 26)
-                                        .overlay(Circle().strokeBorder(on ? DS.ink : .clear, lineWidth: 2).padding(-3))
-                                        .opacity(on ? 1 : 0.55)
+                            FlowLayout(spacing: 5) {
+                                ForEach(OverclaudeCore.Character.builtIns + Set(model.crew.values).filter { $0.robotNumber != nil }.sorted { $0.rawValue < $1.rawValue }, id: \.self) { c in
+                                    let on = model.character(alias) == c
+                                    Button { model.chooseCharacter(c, for: alias) } label: {
+                                        Face(character: c, mood: .happy, size: 26)
+                                            .overlay(Circle().strokeBorder(on ? DS.ink : .clear, lineWidth: 2).padding(-3))
+                                            .opacity(on ? 1 : 0.55)
+                                    }
+                                    .buttonStyle(.press)
+                                    .help(c.displayName)
                                 }
-                                .buttonStyle(.press)
-                                .help(c.displayName)
                             }
                         }
                         .padding(.vertical, 8)
@@ -196,6 +206,11 @@ struct SettingsView: View {
                 Divider().overlay(DS.line)
                 Row("Battery meter", model.menuMeter ? "Shows the week left, draining like a battery" : "Shows the week used as a number") {
                     Toggle("", isOn: $model.menuMeter).labelsHidden()
+                }
+            }
+            Card {
+                Row((model.status?.windowAccounts.contains { $0.isGrok } ?? false) ? "Grok / Cursor usage" : "Connect Grok / Cursor", nil) {
+                    SmallButton("Open") { showGrokUsage = true }
                 }
             }
             Card {

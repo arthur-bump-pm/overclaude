@@ -15,7 +15,7 @@ public enum Rules {
     /// % left on an account's week (100 − used), or Codex's binding window.
     public static func room(_ u: UsageEntry) -> Double? {
         if let r = u.room { return r }
-        if u.isCodex, let p = u.codexWindow?.pct { return max(0, 100 - p) }
+        if u.usesWindows, let p = u.codexWindow?.pct { return max(0, 100 - p) }
         if let p = u.sevenDay?.pct { return max(0, 100 - p) }
         return nil
     }
@@ -45,7 +45,7 @@ public enum Rules {
     }
 
     public static func mood(_ u: UsageEntry, in s: FleetStatus, now: Date) -> Mood {
-        if u.isCodex {
+        if u.usesWindows {
             if let r = room(u), r <= 1 { return .sleepy }
             return u.limitReached == true ? .sleepy : .happy
         }
@@ -64,7 +64,8 @@ public enum Rules {
         var picks: [(Date, Suggestion)] = []
         for m in s.allMacs where m.online == true {
             guard let from = m.activeAlias, let to = m.bestTarget, to != from,
-                  let u = s.usage(alias: from) else { continue }
+                  let u = s.usage(alias: from), !u.usesWindows,
+                  let target = s.usage(alias: to), !target.usesWindows else { continue }
             let capped = (room(u) ?? 100) <= 1
             let wontLast = u.sevenDay?.willLastToReset == false
             guard capped || wontLast else { continue }
@@ -93,11 +94,11 @@ public enum Rules {
     }
 
     public static func sortedAccounts(_ s: FleetStatus) -> [UsageEntry] {
-        let all = s.accounts
+        let all = s.usage ?? []
         func key(_ u: UsageEntry) -> (Int, Double) {
             (s.macs(on: u.alias).isEmpty ? 1 : 0, -(room(u) ?? -1))
         }
-        return all.sorted { key($0) < key($1) } + s.codex
+        return all.sorted { key($0) < key($1) }
     }
 }
 

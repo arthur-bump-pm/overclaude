@@ -42,7 +42,10 @@ final class AppModel: ObservableObject {
     @Published var history: History?
     var dashboardOpen = false { didSet { if !dashboardOpen { history = nil; insights = nil; burn = nil; burnShown = false } } }
     /// History across every Mac, for the dashboard's History tab (read on demand).
-    @Published var insights: Insights?
+    @Published var insights: Insights? {
+        didSet { activitySummary = insights.map { ActivitySummary($0) } }
+    }
+    private(set) var activitySummary: ActivitySummary?
     @Published var loadingInsights = false
     /// A new range keeps the old numbers on screen (dimmed) until the new ones arrive.
     @Published var insightsDays = 14 { didSet { if insightsDays != oldValue { loadInsights(); if burnShown { loadBurn() } } } }
@@ -180,6 +183,7 @@ final class AppModel: ObservableObject {
 
     func start() {
         guard !preview else { return }
+        GrokDashboardSync.shared.start(model: self)
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 self?.awakeSince = Date()
@@ -228,6 +232,8 @@ final class AppModel: ObservableObject {
             let data = try await SwapGuard.run(["fleet", "status"], timeout: 60)
             let s = try FleetStatus.decode(data)
             status = s
+            let assigned = crewChoices.merging(crew) { _, current in current }
+            if assigned != crewChoices { crewChoices = assigned }
             lastRead = Date()
             error = nil
             // Alerts are only judged (and used up) while they can be shown; only then
@@ -270,10 +276,21 @@ final class AppModel: ObservableObject {
 
     var crew: [String: Character] {
         guard let s = status else { return [:] }
-        return Crew.assign(aliases: s.accounts.map(\.alias), codexAliases: s.codex.map(\.alias), saved: crewChoices)
+        return Crew.assign(aliases: s.accounts.map(\.alias), codexAliases: s.codex.map(\.alias),
+                           grokAliases: s.windowAccounts.filter(\.isGrok).map(\.alias), saved: crewChoices)
     }
 
-    func character(_ alias: String) -> Character { crew[alias] ?? .kapi }
+    func character(_ alias: String) -> Character { crew[alias] ?? crewChoices[alias] ?? .kapi }
+
+    func chooseCharacter(_ choice: Character, for alias: String) {
+        var selected = crewChoices.merging(crew) { _, current in current }
+        let previous = selected[alias]
+        if let owner = selected.first(where: { $0.value == choice && $0.key != alias })?.key {
+            selected[owner] = previous
+        }
+        selected[alias] = choice
+        crewChoices = selected
+    }
 
     var thisMac: MacStatus? { status?.thisMac }
     var activeHere: UsageEntry? { thisMac?.activeAlias.flatMap { status?.usage(alias: $0) } }

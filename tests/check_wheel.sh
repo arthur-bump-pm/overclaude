@@ -7,7 +7,7 @@ whl=$(ls "$dist"/*.whl 2>/dev/null | head -1)
 [ -n "$whl" ] || { echo "no wheel in $dist"; exit 1; }
 list=$(unzip -l "$whl")
 for f in install.sh uninstall.sh doctor.sh bin/swap-guard bin/overclaude-install-transaction bin/overclaude-checkpoint \
-         bin/overclaude-codex-continue bin/overclaude-codex-probe bin/overclaude-codex-pool hooks/handoff-inject.sh \
+         bin/overclaude-codex-continue bin/overclaude-codex-probe bin/overclaude-codex-pool bin/overclaude-grok-usage hooks/handoff-inject.sh \
          hooks/ctx-watch.sh hooks/ctx-notify.sh statusline/statusline-command.sh \
          skills/swap/SKILL.md skills/handoff/SKILL.md skills/checkpoint/SKILL.md \
          settings/settings-fragment.json shell/zshrc-snippet.sh vendor/claude-swap/pyproject.toml \
