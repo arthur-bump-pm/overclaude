@@ -65,8 +65,8 @@ public struct Burn: Decodable, Sendable {
     /// "worker1 · work $9.2k, laptop · personal $230"
     public static func whereText(_ w: [Where]?, limit: Int = 3) -> String {
         let all = w ?? []
-        let shown = all.prefix(limit).map { "\($0.mac ?? "?") · \($0.acct ?? "?") \(money($0.usd ?? 0))" }.joined(separator: ",  ")
-        return all.count > limit ? shown + "  +\(all.count - limit) more" : shown
+        let shown = all.prefix(limit).map { "\($0.acct ?? "?") on \($0.mac ?? "?") \(money($0.usd ?? 0))" }.joined(separator: " · ")
+        return all.count > limit ? shown + " · +\(all.count - limit) more" : shown
     }
     public struct Session: Decodable, Sendable {
         @Lenient public var mac: String?
@@ -117,9 +117,83 @@ public struct Burn: Decodable, Sendable {
     @Lenient public var files: [File]?
     @Lenient public var week: Week?
 
-    /// What 1% of a week is worth in usage, measured from the week % readings.
+    /// What 1% of a week is worth in usage, measured from the week % readings: pooled
+    /// over every model, per model, for the separate Fable limit, and week by week.
     public struct Week: Decodable, Sendable {
         @Lenient public var usdPerPct: Double?
+        @Lenient public var byModel: [Rate]?
+        @Lenient public var fableLimit: Rate?
+        @Lenient public var fitR2: Double?
+        @Lenient public var pooledR2: Double?
+        @Lenient public var windowHours: Double?
+        @Lenient public var windows: Int?
+        @Lenient public var series: [WeekPoint]?
+        @Lenient public var verdict: Verdict?
+
+        /// A model's measured rate (nil while it is not measured).
+        public func rate(_ model: String) -> Rate? {
+            (byModel ?? []).first { $0.model == model && $0.measured == true && ($0.usdPerPct ?? 0) > 0 }
+        }
+        /// "A dollar of Fable uses about 2.8× as much of your week as a dollar of Opus",
+        /// once both are measured.
+        public var takeaway: String? {
+            guard let o = rate("opus")?.usdPerPct, let f = rate("fable")?.usdPerPct, f > 0 else { return nil }
+            let x = o / f
+            if abs(x - 1) < 0.1 { return "A dollar of Fable uses about as much of your week as a dollar of Opus" }
+            return x > 1 ? "A dollar of Fable uses about \(String(format: "%.1f", x))× as much of your week as a dollar of Opus"
+                : "A dollar of Opus uses about \(String(format: "%.1f", 1 / x))× as much of your week as a dollar of Fable"
+        }
+        /// The weeks with at least one model measured, oldest first.
+        public var measuredWeeks: [WeekPoint] {
+            (series ?? []).filter { w in ["opus", "fable", "sonnet", "haiku"].contains { w.rate($0)?.measured == true } }
+        }
+    }
+    /// What 1% (of the week, or of the Fable limit) is in one model's usage.
+    public struct Rate: Decodable, Sendable {
+        @Lenient public var model: String?
+        @Lenient public var measured: Bool?
+        @Lenient public var usdPerPct: Double?
+        @Lenient public var lo: Double?
+        @Lenient public var hi: Double?
+        /// Tokens are context + output, as in the Tokens view.
+        @Lenient public var tokensPerPct: Double?
+        @Lenient public var tokensLo: Double?
+        @Lenient public var tokensHi: Double?
+        @Lenient public var outPerPct: Double?
+        @Lenient public var windows: Int?
+        @Lenient public var usd: Double?
+        @Lenient public var reason: String?
+    }
+    public struct Pooled: Decodable, Sendable {
+        @Lenient public var usdPerPct: Double?
+        @Lenient public var lo: Double?
+        @Lenient public var hi: Double?
+    }
+    /// One week (UTC, from Monday) fitted on its own.
+    public struct WeekPoint: Decodable, Sendable, Identifiable {
+        public var id: String { weekStart ?? "" }
+        @Lenient public var weekStart: String?
+        @Lenient public var windows: Int?
+        @Lenient public var resets: [String]?
+        @Lenient public var pooled: Pooled?
+        @Lenient public var opus: Rate?
+        @Lenient public var fable: Rate?
+        @Lenient public var sonnet: Rate?
+        @Lenient public var haiku: Rate?
+        @Lenient public var fableLimit: Rate?
+        public func rate(_ model: String) -> Rate? {
+            switch model { case "opus": return opus; case "fable": return fable; case "sonnet": return sonnet; case "haiku": return haiku; default: return nil }
+        }
+        public var date: Date? {
+            guard let weekStart else { return nil }
+            let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.timeZone = TimeZone(identifier: "UTC"); f.dateFormat = "yyyy-MM-dd"
+            return f.date(from: weekStart)
+        }
+    }
+    /// The latest measured week against the weeks before it.
+    public struct Verdict: Decodable, Sendable {
+        @Lenient public var state: String?
+        @Lenient public var text: String?
     }
 
     /// Usage as weeks of one account ("2.4 wk"), when the readings allow it.
@@ -128,20 +202,45 @@ public struct Burn: Decodable, Sendable {
         return String(format: "%.1f wk", usd / pp / 100)
     }
 
+    /// API value as a part of one account's week: "≈ 4% of a week", "≈ 1.4 weeks of one
+    /// account". By the model's own measured rate when the figure is one model's, else
+    /// the pooled one; nil when there is no rate.
+    public func weekShare(_ usd: Double?, model: String? = nil) -> String? {
+        Burn.weekShare(usd, perPct: model.flatMap { week?.rate($0)?.usdPerPct } ?? week?.usdPerPct)
+    }
+    public static func weekShare(_ usd: Double?, perPct: Double?) -> String? {
+        guard let usd, usd > 0, let perPct, perPct > 0 else { return nil }
+        let p = usd / perPct
+        if p >= 99.5 { return String(format: "≈ %.1f weeks of one account", p / 100) }
+        if p < 0.1 { return "< 0.1% of a week" }
+        return p < 10 ? String(format: "≈ %.1f%% of a week", p) : "≈ \(Int(p.rounded()))% of a week"
+    }
+
     public static func decode(_ data: Data) throws -> Burn {
         try JSONDecoder().decode(Burn.self, from: data)
     }
 
-    /// One finding in plain words: what it cost (nil when it has no price of its own),
-    /// what happened, and what to do about it.
+    /// One finding in plain words: the habit to change, the API value it touched (nil
+    /// when it has no price of its own), the part of that which could have been avoided
+    /// (nil when there is no defensible figure), and what happened.
     public struct Finding: Sendable, Identifiable {
         public var id: String
+        /// API value of the calls affected (list prices, not money billed).
         public let usd: Double?
+        /// The part that could be avoided; nil when it can't be said.
+        public var avoidable: Double? = nil
+        /// The avoidable figure is an estimate (the log lacks the exact call).
+        public var estimate = false
+        /// Shown as a share of the API value, never as a saving (Fable).
+        public var shareOnly = false
+        /// The behaviour to change.
         public let title: String
+        /// What happened, with the numbers.
         public let advice: String
     }
 
-    /// The waste checks worth showing, costliest first, then the unpriced ones.
+    /// The waste checks worth showing: by what could be avoided, then the priced ones
+    /// without an avoidable figure, then the unpriced ones.
     public var findings: [Finding] {
         let total = totalUsd ?? 0
         var out: [Finding] = []
@@ -149,52 +248,56 @@ public struct Burn: Decodable, Sendable {
             let n = Int(w.count ?? 0), ns = Burn.count(Int(w.count ?? 0)), aux = w.aux ?? 0, usd = w.usd ?? 0, name = w.name ?? ""
             switch w.id {
             case "big-context" where n > 0:
-                out.append(.init(id: w.id, usd: usd, title: "\(ns) calls carried over 200k of context",
-                                 advice: "\(Burn.money(aux)) of it was re-reading the part above 200k. Start a fresh session for a new task, or /compact sooner."))
+                // aux: what re-reading the part above 200k cost (the kit prices it per call).
+                out.append(.init(id: w.id, usd: usd, avoidable: aux, title: "Start a fresh session or /compact before 200k of context",
+                                 advice: "\(ns) calls carried over 200k. Re-reading the part above 200k on every call is what could be avoided."))
             case "cache-rewrite" where n > 0:
-                out.append(.init(id: w.id, usd: usd, title: "Paused, then paid for the whole context again (\(ns)×)",
-                                 advice: "After 5 minutes idle the cache expires. Finish or /compact before stepping away from a long session."))
+                out.append(.init(id: w.id, usd: usd, avoidable: usd, title: "Finish or /compact before stepping away from a long session",
+                                 advice: "After 5 minutes idle the cache expires, so the whole context was written again (\(ns)×)."))
             case "fable" where n > 0 && total > 0:
-                out.append(.init(id: w.id, usd: usd, title: "Fable: \(Int((usd / total * 100).rounded()))% of the spend in \(ns) calls",
-                                 advice: "Fable is priced 2.5× Opus 5.5 per token and 5× on cache reads. Keep it for the hard parts."))
+                out.append(.init(id: w.id, usd: usd, shareOnly: true, title: "Keep Fable for the hard parts",
+                                 advice: "Fable is \(Int((usd / total * 100).rounded()))% of the API value, in \(ns) calls. Fable 5.2 is priced 2× Opus 5.5 per token (Fable 5.1: 2.5×), and a dollar of it uses more of the week."))
             case "no-edit-sessions" where n > 0:
-                out.append(.init(id: w.id, usd: usd, title: "\(ns) sessions over $3 changed no files",
-                                 advice: "Research that went long, or work that stalled. Give a session one clear deliverable."))
+                out.append(.init(id: w.id, usd: usd, title: "Give each session one clear deliverable",
+                                 advice: "\(ns) sessions over $3 changed no files: research that went long, or work that stalled."))
             case "one-hour-cache" where usd >= 1:
-                out.append(.init(id: w.id, usd: usd, title: "One-hour cache never used (\(ns) writes)",
-                                 advice: "The extra price of the 1-hour cache only pays off after a 5–60 minute pause."))
+                out.append(.init(id: w.id, usd: usd, avoidable: usd, title: "Use the 1-hour cache only before a 5–60 minute pause",
+                                 advice: "\(ns) one-hour cache writes never paid off; their extra price over the 5-minute cache is what could be avoided."))
             case "retries" where n > 0:
-                out.append(.init(id: w.id, usd: usd, title: "\(ns) edits redone after a failed run",
-                                 advice: "Turns where the first try at a file didn't hold."))
+                out.append(.init(id: w.id, usd: usd, title: "Check an edit holds before moving on",
+                                 advice: "\(ns) edits were redone after a failed run."))
             case "setup" where aux > 0:
-                out.append(.init(id: w.id, usd: nil, title: "Every session starts at \(Burn.tokens(aux)) tokens",
-                                 advice: "Tools, skills, MCP servers, memory and CLAUDE.md, paid again on every call. Trim what isn't used."))
+                out.append(.init(id: w.id, usd: nil, title: "Trim tools, skills and MCP servers you don't use",
+                                 advice: "Every session starts at \(Burn.tokens(aux)) tokens of tools, skills, MCP servers, memory and CLAUDE.md, paid again on every call."))
             case "compaction-cost" where n > 0 && usd >= 1:
-                out.append(.init(id: w.id, usd: usd, title: "Compacting cost about \(Burn.money(usd)) (\(ns)×, estimated)",
-                                 advice: "Each compaction reads the whole context once and caches the summary again. Fewer, earlier compactions or a fresh session cost less."))
+                out.append(.init(id: w.id, usd: usd, avoidable: usd, estimate: true, title: "Compact earlier and less often, or start fresh",
+                                 advice: "\(ns) compactions, each reading the whole context once and caching the summary again (estimated)."))
             case "compactions" where aux > 0:
-                out.append(.init(id: w.id, usd: nil, title: "\(Burn.count(Int(aux))) sessions compacted 3 or more times",
-                                 advice: "A fresh session with a short handoff is cheaper than compacting again and again."))
+                out.append(.init(id: w.id, usd: nil, title: "Hand off to a fresh session instead of compacting again",
+                                 advice: "\(Burn.count(Int(aux))) sessions compacted 3 or more times."))
             case "repeat-reads" where n > 0:
-                out.append(.init(id: w.id, usd: nil, title: "\(ns) files read 3+ times in one session",
-                                 advice: "\(Burn.count(Int(aux))) extra reads."))
+                out.append(.init(id: w.id, usd: nil, title: "Read a file once per session",
+                                 advice: "\(ns) files were read 3+ times in one session (\(Burn.count(Int(aux))) extra reads)."))
             case "images" where n >= 10:
-                out.append(.init(id: w.id + name, usd: nil, title: "\(ns) images read into context (\(Burn.tool(name)))",
-                                 advice: "Each screenshot stays in context for every later call."))
+                out.append(.init(id: w.id + name, usd: nil, title: "Fewer screenshots in long sessions",
+                                 advice: "\(ns) images read into context (\(Burn.tool(name))). Each stays in context for every later call."))
             case "big-output" where n >= 10:
-                out.append(.init(id: w.id + name, usd: nil, title: "\(Burn.tool(name)): \(ns) outputs over 20k characters",
-                                 advice: "Long outputs stay in context. Read a range, or filter the command's output."))
+                out.append(.init(id: w.id + name, usd: nil, title: "Read a range, or filter long output",
+                                 advice: "\(Burn.tool(name)): \(ns) outputs over 20k characters, kept in context."))
             case "tool-errors":
-                out.append(.init(id: w.id + name, usd: nil, title: "\(Burn.tool(name)) failed \(ns) of \(Burn.count(Int(aux))) times",
-                                 advice: "Failed calls still cost a turn."))
+                out.append(.init(id: w.id + name, usd: nil, title: "Fix or drop \(Burn.tool(name))",
+                                 advice: "It failed \(ns) of \(Burn.count(Int(aux))) times; failed calls still cost a turn."))
             default: break
             }
         }
-        return out.filter { $0.usd != nil }.sorted { ($0.usd ?? 0) > ($1.usd ?? 0) } + out.filter { $0.usd == nil }
+        let saving = out.filter { $0.avoidable != nil }.sorted { ($0.avoidable ?? 0) > ($1.avoidable ?? 0) }
+        let priced = out.filter { $0.avoidable == nil && $0.usd != nil }.sorted { ($0.usd ?? 0) > ($1.usd ?? 0) }
+        return saving + priced + out.filter { $0.avoidable == nil && $0.usd == nil }
     }
 
     public static func money(_ v: Double) -> String {
-        v >= 100 ? "$" + count(Int(v.rounded())) : String(format: "$%.2f", v)
+        // The app's one money format; cents only under $10.
+        v < 10 ? String(format: "$%.2f", v) : Fmt.money(v)
     }
     /// 114759 → "114,759"
     public static func count(_ n: Int) -> String {

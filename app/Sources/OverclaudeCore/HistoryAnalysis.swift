@@ -233,8 +233,8 @@ public struct HistoryFinding: Identifiable, Sendable, Equatable {
         let priced = quota.filter { $0.perPct != nil }.sorted { ($0.perPct ?? 0) > ($1.perPct ?? 0) }
         if priced.count >= 2, let best = priced.first, let worst = priced.last,
            let b = best.perPct, let w = worst.perPct, b >= w * 2 {
-            out.append(.init(id: "value", title: "\(best.name) gives the most work per 1% of its week",
-                             detail: "About \(Fmt.moneyFine(b)) of work per 1%, against \(Fmt.moneyFine(w)) on \(worst.name). A low figure means that week fills from use these Macs don't record (claude.ai, the phone app) or a smaller plan.",
+            out.append(.init(id: "value", title: "\(best.name) has the highest recorded API value per 1% of its week",
+                             detail: "About \(Fmt.moneyFine(b)) of recorded API value per 1%, against \(Fmt.moneyFine(w)) on \(worst.name). A low figure means that week fills from use these Macs don't record (claude.ai, the phone app) or a smaller plan.",
                              focus: .account(best.account)))
         }
 

@@ -82,6 +82,68 @@ public enum Rules {
         return picks.min { $0.0 < $1.0 }?.1
     }
 
+    /// The panel's lead line: stay on this Mac's account, move to another, or nothing
+    /// has room. The move target is the same one the suggestion card names.
+    public struct Advice: Equatable, Sendable {
+        public enum Kind: Equatable, Sendable { case stay, move, stuck }
+        public let kind: Kind
+        public let alias: String
+        public let left: Double?
+        public let resets: Date?
+    }
+
+    public static func advice(_ s: FleetStatus, now: Date) -> Advice? {
+        guard let here = s.thisMac, let cur = here.activeAlias.flatMap({ s.usage(alias: $0) }), !cur.usesWindows else { return nil }
+        let deadHere = deadOn(cur.email, in: s, now: now).contains(here.displayName)
+        let fine = (room(cur) ?? 100) > 1 && cur.sevenDay?.willLastToReset != false && !deadHere
+        if fine { return Advice(kind: .stay, alias: cur.alias, left: room(cur), resets: cur.sevenDay?.resetsAt?.date) }
+        let sug = suggestion(s, now: now).flatMap { $0.moveTarget == here.moveTarget ? $0.to : nil }
+        if let to = sug ?? here.bestTarget, to != cur.alias, let t = s.usage(alias: to), !t.usesWindows, (room(t) ?? 0) > 1 {
+            return Advice(kind: .move, alias: t.alias, left: room(t), resets: t.sevenDay?.resetsAt?.date)
+        }
+        return Advice(kind: .stuck, alias: cur.alias, left: room(cur), resets: cur.sevenDay?.resetsAt?.date)
+    }
+
+    /// A Claude login on one Mac that has ended or ends within `loginSoon`.
+    public struct LoginIssue: Equatable, Sendable {
+        public let mac: String        // display name
+        public let isThisMac: Bool
+        public let alias: String
+        public let email: String?
+        public let number: Int?
+        public let ends: Date?
+        public let dead: Bool
+        /// The Mac is on this account right now (swap-guard login refuses it there).
+        public let active: Bool
+
+        public init(mac: String, isThisMac: Bool, alias: String, email: String?, number: Int?, ends: Date?, dead: Bool, active: Bool) {
+            self.mac = mac; self.isThisMac = isThisMac; self.alias = alias; self.email = email
+            self.number = number; self.ends = ends; self.dead = dead; self.active = active
+        }
+    }
+
+    /// Every dead or ending Claude login, per Mac: dead first, then the soonest end.
+    public static func loginIssues(_ s: FleetStatus, now: Date) -> [LoginIssue] {
+        var out: [LoginIssue] = []
+        for m in s.allMacs {
+            for a in m.accounts ?? [] {
+                guard let u = s.accounts.first(where: { u in
+                    (u.email != nil && (a.email ?? "").lowercased() == (u.email ?? "").lowercased()) || (u.email == nil && a.alias == u.alias)
+                }) else { continue }
+                let ends = a.loginExpiresAt?.date
+                let dead = a.status == "relogin_required" || (ends.map { $0 <= now } ?? false)
+                let ending = !dead && (ends.map { $0.timeIntervalSince(now) < loginSoon } ?? false)
+                guard dead || ending else { continue }
+                out.append(LoginIssue(mac: m.displayName, isThisMac: m.isThisMac, alias: u.alias, email: u.email, number: a.number,
+                                      ends: ends, dead: dead, active: m.activeAlias == u.alias))
+            }
+        }
+        return out.sorted { a, b in
+            if a.dead != b.dead { return a.dead }
+            return (a.ends ?? .distantPast) < (b.ends ?? .distantPast)
+        }
+    }
+
     /// Accounts sorted for the panel: in use first by room, then the unused ones by room.
     /// Macs that name an account but whose live login reads another one: (Mac, alias).
     public static func wrongLogins(_ s: FleetStatus) -> [(mac: String, alias: String)] {
@@ -149,7 +211,11 @@ public enum Fmt {
     }
 
     /// A model id as shown everywhere: kept as written ("claude-opus-4-7").
-    public static func model(_ raw: String?) -> String { raw ?? "?" }
+    public static func model(_ raw: String?) -> String {
+        guard let raw else { return "?" }
+        // A bare family ("opus") reads like the History chart ("Opus"); full ids stay.
+        return raw.contains("-") ? raw : raw.prefix(1).uppercased() + raw.dropFirst()
+    }
 
     /// A session's accounts: names joined by "+", or "N accounts" past two.
     public static func accounts(_ names: [String]) -> String {

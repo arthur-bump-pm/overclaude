@@ -172,10 +172,6 @@ struct QuotaChart: View {
                                 .multilineTextAlignment(.center).padding(.horizontal, 6)
                         }
                 }
-                if let r = drag ?? range {
-                    RectangleMark(xStart: .value("from", max(r.0, start)), xEnd: .value("to", min(r.1, end)), yStart: .value("lo", 0), yEnd: .value("hi", 100))
-                        .foregroundStyle(DS.ink.opacity(drag == nil ? 0.06 : 0.09))
-                }
                 ForEach(accts) { a in
                     let c = color(a.chartAccount ?? a.alias).opacity(off(a) ? 0.15 : 1)
                     if a.series?.count == 1, let p = a.series?.first, let w = p.w {
@@ -197,6 +193,10 @@ struct QuotaChart: View {
                                 .symbol(symbol: { ResetDot(color: color(a.chartAccount ?? a.alias), kind: d.kind) })
                         }
                     }
+                }
+                if let r = drag ?? range {
+                    RectangleMark(xStart: .value("from", max(r.0, start)), xEnd: .value("to", min(r.1, end)), yStart: .value("lo", 0), yEnd: .value("hi", 100))
+                        .foregroundStyle(DS.ink.opacity(drag == nil ? 0.06 : 0.09))
                 }
                 RuleMark(y: .value("full", fullAt)).foregroundStyle(DS.bad.opacity(0.35)).lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 4]))
                 if let h = hover {
@@ -311,10 +311,6 @@ struct DayStack: View {
         let hoverDay = hover.map(dayOf)
         VStack(alignment: .leading, spacing: 8) {
             Chart {
-                if let r = drag.map({ (dayOf($0.0), next(dayOf($0.1))) }) ?? range {
-                    RectangleMark(xStart: .value("from", r.0), xEnd: .value("to", r.1))
-                        .foregroundStyle(DS.ink.opacity(drag == nil ? 0.06 : 0.09))
-                }
                 if let d = hoverDay {
                     RectangleMark(xStart: .value("from", d), xEnd: .value("to", next(d)))
                         .foregroundStyle(DS.ink.opacity(0.04))
@@ -328,6 +324,10 @@ struct DayStack: View {
                                 .foregroundStyle(color(key).opacity(off(key) ? 0.18 : (hoverDay == nil || hoverDay == col.date ? 1 : 0.55)))
                         }
                     }
+                }
+                if let r = drag.map({ (dayOf($0.0), next(dayOf($0.1))) }) ?? range {
+                    RectangleMark(xStart: .value("from", r.0), xEnd: .value("to", r.1))
+                        .foregroundStyle(DS.ink.opacity(drag == nil ? 0.06 : 0.09))
                 }
             }
             .chartXScale(domain: domain)

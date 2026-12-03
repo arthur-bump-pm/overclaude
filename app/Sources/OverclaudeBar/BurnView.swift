@@ -12,10 +12,15 @@ struct BurnView: View {
     @ObservedObject var model: AppModel
     let width: CGFloat
     @State private var by: By = .project
-    @State private var metric: Metric = .tokens
+    @State private var metric: Metric = CommandLine.arguments.contains("--burn-cost") ? .cost : .tokens
     @State private var unifiedBy: UnifiedBy = .project
+    @State private var moreFindings = false
+    /// The week-by-week trend of what 1% of a week is: in dollars or in tokens.
+    @State private var rateUnit: RateUnit = CommandLine.arguments.contains("--burn-rate-tokens") ? .tokens : .usd
 
-    enum Metric: String, CaseIterable { case tokens = "Tokens", cost = "Claude cost" }
+    enum RateUnit: String, CaseIterable { case usd = "$", tokens = "Tokens" }
+
+    enum Metric: String, CaseIterable { case tokens = "Tokens", cost = "Cost" }
     enum UnifiedBy: String, CaseIterable { case project = "Project", model = "Model", account = "Account" }
 
     enum By: String, CaseIterable { case project = "Project", branch = "Branch", kind = "Kind of work", model = "Model", agent = "Agent", account = "Account" }
@@ -32,15 +37,13 @@ struct BurnView: View {
             }
             if let b = model.burn {
                 VStack(alignment: .leading, spacing: Space.gutter) {
-                // Tokens only when the logs carry them; else Claude cost is the one view.
-                if b.unified != nil {
-                    Segmented(options: Metric.allCases.map { ($0, $0.rawValue) }, selection: $metric, height: 28, track: DS.card)
-                }
+                // Tokens only when the logs carry them; else the Cost view is the one view.
                 if metric == .tokens, let unified = b.unified {
-                    unifiedDashboard(unified).arrive(0)
+                    unifiedDashboard(unified, b).arrive(0)
                 } else {
                 summary(b).arrive(0)
-                DashCard(title: "What to fix first", sub: "Claude habits that cost the most, with how much of Claude usage each one took") { findings(b) }.arrive(1)
+                percentCard(b).arrive(1)
+                DashCard(title: "What to fix first", sub: "Claude habits to change, ordered by what could be avoided. Dollars are API-price equivalents, not money billed.") { findings(b) }.arrive(1)
                 DashCard(title: "Where Claude usage went", sub: "Claude usage at API prices, and the Mac and account each part ran on") {
                     Segmented(options: By.allCases.map { ($0, label(for: $0, b)) }, selection: $by, height: 26, track: DS.row)
                 } content: { breakdown(b) }
@@ -54,13 +57,13 @@ struct BurnView: View {
                 }
                 }
                 .stale(b.days != model.insightsDays && !model.burnFailed)
-                Footnote(text: "Tokens combine recorded input (including cached input) and output for Claude and Codex. Claude cost is what its calls would cost at API list prices. Codex models reflect the most common model in each session. 1% of a week is measured from Claude week % readings and turns usage into weeks of one account. Each Claude call's account comes from the switch log on its Mac. Branches come from the log, or from the repo's git reflog for sessions that moved into it. Kind of work is read from the tools each call used and the words of your request.")
+                Footnote(text: "Tokens combine recorded input (including cached input) and output for Claude and Codex. In the Cost view, the top tiles cover Claude and Codex at API list prices; what to fix first, the sessions, the setup and the project, branch and other breakdowns are Claude only, because only Claude's logs record each call. Codex models reflect the most common model in each session. 1% of a week is measured from Claude week % readings and turns usage into weeks of one account. Each Claude call's account comes from the switch log on its Mac. Branches come from the log, or from the repo's git reflog for sessions that moved into it. Kind of work is read from the tools each call used and the words of your request.")
             } else if !model.burnFailed {
                 loading
             }
         }
         .padding(Space.page(width))
-        .onAppear { model.burnShown = true; model.loadBurn() }
+        .onAppear { model.burnShown = true; model.loadBurn(); model.loadInsights() }
     }
 
     private var loading: some View {
@@ -79,9 +82,19 @@ struct BurnView: View {
         let age = b?.generatedAt.map { "read \(Fmt.age(model.now.timeIntervalSince1970 - $0)) ago" } ?? ""
         let note = b == nil ? "" : (missing.isEmpty ? "\(Fmt.count((b?.macs ?? []).count, "Mac")) · \(age)" : "\(missing.joined(separator: " · ")) · \(age)")
         return TabToolbar(leading: {
-            Segmented(options: [7, 14, 30].map { ($0, "\($0) days") },
-                      selection: Binding(get: { model.insightsDays }, set: { model.insightsDays = $0 }),
-                      height: 28, track: DS.card)
+            HStack(spacing: 8) {
+                PageTitle("Burn").padding(.trailing, 6)
+                // The same dates control as History (both tabs read the same period).
+                FilterDropdown(icon: "calendar", text: "Last \(model.insightsDays) days", width: 210) { _ in
+                    FilterSection(text: "Read")
+                    ForEach([7, 14, 30], id: \.self) { d in
+                        FilterOption(text: "Last \(d) days", on: model.insightsDays == d) { model.insightsDays = d }
+                    }
+                }
+                if b?.unified != nil {
+                    Segmented(options: Metric.allCases.map { ($0, $0.rawValue) }, selection: $metric, height: 28, track: DS.card)
+                }
+            }
         }, note: note, warn: !missing.isEmpty,
            reading: model.loadingBurn ? (b == nil || b?.days != model.insightsDays ? "Reading \(model.insightsDays) days" : "Refreshing") : nil,
            since: model.burnSince)
@@ -89,7 +102,7 @@ struct BurnView: View {
 
     // MARK: summary
 
-    private func unifiedDashboard(_ u: Burn.Unified) -> some View {
+    private func unifiedDashboard(_ u: Burn.Unified, _ b: Burn) -> some View {
         let rows: [Burn.Unified.Row] = {
             switch unifiedBy {
             case .project: return u.byProject ?? []
@@ -98,7 +111,6 @@ struct BurnView: View {
             }
         }()
         let total = (u.byProject ?? []).reduce(0) { $0 + ($1.tokens ?? 0) }
-        let top = max(rows.first?.tokens ?? 0, 1)
         let projects = u.byProject ?? []
         var projectParts: [Part] = projects.prefix(5).enumerated().map { i, row in
             Part(name: joined(short(row.name ?? "?"), row.source), share: (row.tokens ?? 0) / max(total, 1), color: DS.chartColor(i))
@@ -115,28 +127,53 @@ struct BurnView: View {
             case .model: name = raw
             }
             let values: [String] = [pct(value, max(total, 1)), Burn.tokens(value)]
-            return RankRow(id: "u\(i)", title: name, detail: row.source ?? "", share: value / top,
-                           tint: DS.chartColor(i), values: values, sortKeys: [value, value])
+            // The bar shows the Share column: of the whole, not of the largest row.
+            return RankRow(id: "u\(i)", title: name, detail: row.source ?? "", share: value / max(total, 1),
+                           tint: unifiedBy == .model ? DS.modelColor(raw) : DS.chartColor(i), values: values, sortKeys: [value, value])
         }
         let sessions: [Burn.Unified.Session] = u.sessions ?? []
+        let titles: [String: String] = Dictionary((model.insights?.claudeActivity ?? []).filter { !$0.title.isEmpty }.map { ($0.session, $0.title) },
+                                                  uniquingKeysWith: { a, _ in a })
+        let accountsAll = u.byAccount ?? []
+        let claudeTok = accountsAll.filter { $0.source != "Codex" }.reduce(0) { $0 + ($1.tokens ?? 0) }
+        let codexTok = accountsAll.filter { $0.source == "Codex" }.reduce(0) { $0 + ($1.tokens ?? 0) }
+        let byAcct: [Part] = accountsAll.prefix(7).map { r in
+            Part(name: accountName(r.name ?? "?", codex: r.source == "Codex"), share: (r.tokens ?? 0) / max(total, 1),
+                 color: color(accountName(r.name ?? "?", codex: r.source == "Codex")))
+        }
+        let models = u.byModel ?? []
+        let byModel: [Part] = models.prefix(5).enumerated().map { i, r in
+            Part(name: Fmt.model(r.name), share: (r.tokens ?? 0) / max(total, 1), color: DS.modelColor(r.name ?? ""))
+        }
         let peak: Double = max(sessions.first?.tokens ?? 0, 1)
         let sessionRows: [RankRow] = sessions.enumerated().map { (i: Int, session: Burn.Unified.Session) -> RankRow in
             let value: Double = session.tokens ?? 0
             let codex: Bool = session.source == "Codex"
             let accounts: [String] = (session.accounts ?? []).map { codex ? CodexDisplayName.forProfile($0) : $0 }
-            return RankRow(id: "us\(i)", title: short(session.project ?? "?"),
-                           detail: joined(session.source, session.mac, Fmt.accounts(accounts)),
+            // The session's name where it has one (same as History and the cost view).
+            let name = codex ? "" : (titles[session.session ?? ""] ?? "")
+            return RankRow(id: "us\(i)", title: name.isEmpty ? short(session.project ?? "?") : name,
+                           detail: joined(session.source, name.isEmpty ? nil : short(session.project ?? "?"), session.mac, Fmt.accounts(accounts)),
                            share: value / peak, tint: DS.button, values: [Burn.tokens(value)], sortKeys: [value], help: session.session ?? "")
         }
         return VStack(alignment: .leading, spacing: Space.gutter) {
-            DashCard(title: "Usage across Claude and Codex", sub: "Recorded input and output tokens · cached input included") {
+            EqualRow(width: width, count: 4) {
+                StatTile(label: "Tokens", value: Burn.tokens(total), sub: "Claude and Codex, cached input included")
+                StatTile(label: "Claude", value: Burn.tokens(claudeTok), sub: "\(pct(claudeTok, max(total, 1))) of tokens")
+                StatTile(label: "Codex", value: Burn.tokens(codexTok), sub: "\(pct(codexTok, max(total, 1))) of tokens")
+                StatTile(label: "Sessions", value: "\(sessions.count)", sub: "with recorded tokens")
+            }
+            DashCard(title: "Share of the usage", sub: "Of \(Burn.tokens(total)) tokens · click a bar to list it in full below") {
                 VStack(alignment: .leading, spacing: Space.stack) {
-                    Text("\(Burn.tokens(total)) tokens").font(DS.font(Self.headlineSize, .heavy)).monospacedDigit()
-                        .contentTransition(.numericText())
                     if projectParts.isEmpty { emptyLine("No token usage recorded in this range.") }
-                    else { splitBar("By project", projectParts) }
+                    else {
+                        tokenBar("By project", .project, projectParts)
+                        if !byAcct.isEmpty { tokenBar("By account", .account, byAcct) }
+                        if !byModel.isEmpty { tokenBar("By model", .model, byModel) }
+                    }
                 }
             }
+            percentCard(b)
             DashCard(title: "Where usage went", sub: "Tokens by provider and \(unifiedBy.rawValue.lowercased())") {
                 Segmented(options: UnifiedBy.allCases.map { ($0, $0.rawValue) }, selection: $unifiedBy, height: 26, track: DS.row)
             } content: {
@@ -172,41 +209,73 @@ struct BurnView: View {
         let w = { (id: String) in (b.waste ?? []).first { $0.id == id } }
         let big = w("big-context")
         let bigShare = (big?.usd ?? 0) / tot
-        let accts = (b.byAccount ?? []).count
-        let headline = VStack(alignment: .leading, spacing: 6) {
-            GroupLabel(text: "Claude usage in \(b.days) days")
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                // Lead with the dollar figure: it is read straight from the logs. The
-                // weeks figure depends on the %-to-dollars calibration, so it stays a
-                // labelled estimate beside it.
-                Text(money(b.totalUsd)).font(DS.font(Self.headlineSize, .heavy)).monospacedDigit().contentTransition(.numericText())
-                Text("at API prices").font(DS.font(15, .bold)).foregroundStyle(DS.muted)
-            }
-            Text("\(Burn.count(b.calls ?? 0)) calls · \(Fmt.count((b.macs ?? []).count, "Mac")) · \(Fmt.count(accts, "account"))"
-                 + (b.weeks(b.totalUsd).map { " · about \($0.replacingOccurrences(of: " wk", with: "")) weeks of one account (estimate)" } ?? ""))
-                .font(DS.font(12, .medium)).foregroundStyle(DS.muted)
-            FlowLayout(spacing: 8) {
-                Pill("\(pct(big?.usd, tot)) over 200k context", warn: bigShare > 0.3)
-                if let r = w("cache-rewrite"), (r.usd ?? 0) > 0 { Pill("\(money(r.usd)) paid again after pauses", warn: (r.usd ?? 0) / tot > 0.05) }
-                if let s = w("setup"), let a = s.aux { Pill("\(Burn.tokens(a)) setup per call") }
-            }
-            .padding(.top, 6)
+        let plans = planCost(b)
+        // Codex value comes from History's read of the same days (priced per hour).
+        let codexLoaded = model.insights?.days == b.days
+        let codexRows = codexLoaded ? (model.insights?.codexActivity ?? []) : []
+        let codexUsd = codexRows.reduce(0) { $0 + ($1.usd ?? 0) }
+        let codexPriced = codexRows.filter { plans?.aliases.contains($0.alias) ?? false }.reduce(0) { $0 + ($1.usd ?? 0) }
+        let claudeUsd = b.totalUsd ?? 0
+        // Claude's value as a part of one account's week, kept short for the tile.
+        let cw = b.weekShare(claudeUsd)?.replacingOccurrences(of: " weeks of one account", with: " wk")
+        let tiles = EqualRow(width: width, count: 4) {
+            // Until History's read of the same days is in, the total is Claude's alone.
+            StatTile(label: codexLoaded ? "API value" : "API value · so far", value: money(claudeUsd + codexUsd),
+                     sub: !codexLoaded ? "Claude only" + (cw.map { " (\($0))" } ?? "") + " · Codex still loading"
+                        : "Claude \(money(claudeUsd))" + (cw.map { " \($0)" } ?? "") + " · Codex \(money(codexUsd)) at list prices",
+                     valueColor: codexLoaded ? DS.ink : DS.muted)
+            StatTile(label: "Your plans", value: plans.map { money($0.usd) } ?? "–",
+                     sub: plans.map { $0.text + ($0.unpriced.isEmpty ? "" : " · \($0.unpriced.joined(separator: ", ")) not priced") } ?? "plan not known")
+            StatTile(label: "Value per $1", value: plans.map { "\(Int(((claudeUsd + codexPriced) / max($0.usd, 1)).rounded()))×" } ?? "–",
+                     sub: "API value ÷ what the priced plans cost")
+            StatTile(label: "Over 200k context", value: pct(big?.usd, tot),
+                     sub: "Claude calls · \(money(big?.usd)) of the API value", valueColor: bigShare > 0.3 ? DS.warn : DS.ink)
         }
         let bars = VStack(alignment: .leading, spacing: Space.stack) {
-            splitBar("By project", parts(b.byProject ?? [], tot: tot, name: { short($0.name ?? "?") }, color: { i, _ in DS.chartColor(i) }))
-            splitBar("By account", parts(b.byAccount ?? [], tot: tot, name: { accountName($0.name ?? "?", codex: false) }, color: { _, r in color(r.name ?? "") }))
-            splitBar("By model", parts(b.byModel ?? [], tot: tot, name: { Fmt.model($0.name) }, color: { i, _ in DS.chartColor(i) }))
+            splitBar("By project", .project, parts(b.byProject ?? [], tot: tot, name: { short($0.name ?? "?") }, color: { i, _ in DS.chartColor(i) }))
+            splitBar("By account", .account, parts(b.byAccount ?? [], tot: tot, name: { accountName($0.name ?? "?", codex: false) }, color: { _, r in color(r.name ?? "") }))
+            splitBar("By model", .model, parts(b.byModel ?? [], tot: tot, name: { Fmt.model($0.name) }, color: { _, r in DS.modelColor(r.name ?? "") }))
         }
-        return DashCard(title: "", padding: Space.pad) {
-            if Space.wide(width) {
-                HStack(alignment: .top, spacing: Space.gutter * 2) {
-                    headline.frame(width: (Space.inner(width) - 2 * Space.pad) * 0.4, alignment: .leading)
-                    bars.frame(maxWidth: .infinity)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: Space.gutter) { headline; bars }
-            }
+        return VStack(alignment: .leading, spacing: Space.gutter) {
+            tiles
+            DashCard(title: "Share of Claude usage", sub: "Of \(money(b.totalUsd))" + (b.weekShare(b.totalUsd).map { " (\($0))" } ?? "") + " · click a bar to list it in full below") { bars }
         }
+    }
+
+    /// What every account's plan costs for the read's days, priced the way
+    /// `swap-guard spend` prices them: a per-slot price in plans.json wins, then the
+    /// plan's list price (Claude Max with no size counts as Max 5×), pro-rated by
+    /// 12 months over 364 days. Plans without a price we know are named, not guessed.
+    private func planCost(_ b: Burn) -> (usd: Double, text: String, aliases: Set<String>, unpriced: [String])? {
+        // Monthly list prices (3 Dec 2026): Claude Pro, Max (5×), Ultra (was Max 20×);
+        // ChatGPT Plus, Pro Lite (Pro 5×), Pro (20×).
+        let claude: [String: Double] = ["Pro": 20, "Max": 100, "Max 5×": 100, "Max 20×": 200, "Ultra": 200]
+        let codex: [String: Double] = ["Plus": 20, "Pro Lite": 100, "Pro": 200]
+        let grok: [String: Double] = ["Premium": 30]  // the owner's price for Grok Premium
+        let overrides: [String: Double] = {
+            let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude-swap-backup/plans.json")
+            guard let d = try? Data(contentsOf: url), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return [:] }
+            return o.compactMapValues { ($0 as? NSNumber)?.doubleValue ?? Double(($0 as? String) ?? "") }
+        }()
+        var total = 0.0, aliases = Set<String>(), unpriced: [String] = []
+        var byProvider: [String: Double] = [:]
+        // This Mac's accounts first: plans.json is keyed by this Mac's slot numbers.
+        let macs = model.status?.allMacs ?? []
+        let macAccounts = (macs.filter(\.isThisMac) + macs.filter { !$0.isThisMac }).flatMap { $0.accounts ?? [] }
+        for u in model.status?.usage ?? [] {
+            let acct = u.isCodex || u.isGrok ? nil : macAccounts.first { $0.alias == u.alias }
+            if let st = acct?.status, st == "disabled" || st == "api_key" { continue }
+            let label = u.isCodex ? "Codex \(u.planLabel)" : u.isGrok ? "Grok \(u.planLabel)" : u.planLabel
+            let slot = acct?.number
+            let price = slot.flatMap { overrides[String($0)] } ?? (u.isGrok ? grok : (u.isCodex ? codex : claude))[u.planLabel]
+            guard let price, price > 0 else { unpriced.append(label); continue }
+            total += price; aliases.insert(u.alias)
+            byProvider[u.isCodex ? "ChatGPT" : u.isGrok ? "Grok" : "Claude", default: 0] += price
+        }
+        guard total > 0 else { return nil }
+        let k = Double(b.days) * 12 / 364
+        let text = byProvider.sorted { $0.value > $1.value }.map { "\($0.key) \(Burn.money($0.value * k))" }.joined(separator: " · ")
+        return (total * Double(b.days) * 12 / 364, text, aliases, unpriced)
     }
 
     private struct Part { let name: String; let share: Double; let color: Color }
@@ -220,9 +289,24 @@ struct BurnView: View {
         return out
     }
 
-    private func splitBar(_ label: String, _ parts: [Part]) -> some View {
+    private func splitBar(_ label: String, _ target: By, _ parts: [Part]) -> some View {
+        Button { animate(Motion.soft) { by = target } } label: { splitBarBody(label, selected: by == target, parts).contentShape(Rectangle()) }
+            .buttonStyle(.plain).help("List every \(target.rawValue.lowercased()) below")
+    }
+
+    private func tokenBar(_ label: String, _ target: UnifiedBy, _ parts: [Part]) -> some View {
+        Button { animate(Motion.soft) { unifiedBy = target } } label: {
+            splitBarBody(label, selected: unifiedBy == target, parts).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).help("List every \(target.rawValue.lowercased()) below")
+    }
+
+    private func splitBarBody(_ label: String, selected: Bool, _ parts: [Part]) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            GroupLabel(text: label)
+            HStack(spacing: 6) {
+                GroupLabel(text: label)
+                if selected { Text("· listed below").font(DS.font(10, .bold)).foregroundStyle(DS.faint) }
+            }
             GeometryReader { g in
                 HStack(spacing: 2) {
                     ForEach(Array(parts.enumerated()), id: \.offset) { _, p in
@@ -265,7 +349,7 @@ struct BurnView: View {
             VStack(spacing: Space.gutter) {
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, r in
                     HStack(alignment: .top, spacing: Space.gutter) {
-                        ForEach(r) { f in findingCard(f, tot: tot) }
+                        ForEach(r) { f in findingCard(f, tot: tot, b: b) }
                         ForEach(0..<(cols - r.count), id: \.self) { _ in Color.clear.frame(maxWidth: .infinity) }
                     }
                     .fixedSize(horizontal: false, vertical: true)
@@ -276,43 +360,68 @@ struct BurnView: View {
                     GroupLabel(text: "Also worth a look")
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: Space.gutter, alignment: .top), count: cols == 1 ? 1 : 2),
                               alignment: .leading, spacing: 10) {
-                        ForEach(Array(seen.prefix(10))) { f in
+                        ForEach(Array(seen.prefix(moreFindings ? 12 : 4))) { f in
                             HStack(alignment: .firstTextBaseline, spacing: 8) {
                                 Image(systemName: icon(f.id)).font(.system(size: 11, weight: .semibold)).foregroundStyle(DS.faint).frame(width: 16)
                                 VStack(alignment: .leading, spacing: 1) {
-                                    Text(f.usd.map { "\(f.title) · \(money($0))" } ?? f.title).font(DS.font(12, .bold)).lineLimit(1)
-                                    Text(f.advice).font(DS.font(10.5, .medium)).foregroundStyle(DS.muted).lineLimit(2)
+                                    Text(f.title).font(DS.font(12, .bold)).lineLimit(1)
+                                    Text(f.advice + (f.usd.map { u in " API value affected: \(money(u))" + (b.weekShare(u, model: f.id == "fable" ? "fable" : nil).map { " (\($0))" } ?? "") + "." } ?? "")).font(DS.font(10.5, .medium)).foregroundStyle(DS.muted).lineLimit(3)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
+                    if seen.count > 4 {
+                        Button { animate(Motion.soft) { moreFindings.toggle() } } label: {
+                            Text(moreFindings ? "Show fewer" : "Show \(min(seen.count, 12) - 4) more")
+                                .font(DS.font(11.5, .bold)).foregroundStyle(DS.muted).frame(height: 26).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.press)
+                    }
                 }
             }
         }
     }
 
-    private func findingCard(_ f: Burn.Finding, tot: Double) -> some View {
+    /// One habit: what to change first, then the API value it touched, and the part
+    /// that could be avoided as the headline (a share for Fable, which is a choice).
+    private func findingCard(_ f: Burn.Finding, tot: Double, b: Burn) -> some View {
         let share = min(1, (f.usd ?? 0) / tot)
-        let hot = share >= 0.1
+        let saving = f.avoidable.map { min(1, $0 / tot) }
+        let hot = (saving ?? 0) >= 0.05 || (f.shareOnly && share >= 0.25)
         let tint = hot ? DS.warn : DS.muted
+        let head: (String, String) = f.avoidable.map { (money($0), f.estimate ? "could be avoided (estimate)" : "could be avoided") }
+            ?? (f.shareOnly ? (pct(f.usd, tot), "of the API value") : (money(f.usd), "API value affected"))
+        // The headline as a part of one account's week (Fable's by Fable's own rate).
+        let ofWeek = f.avoidable.flatMap { b.weekShare($0) } ?? (f.shareOnly ? b.weekShare(f.usd, model: f.id == "fable" ? "fable" : nil) : b.weekShare(f.usd))
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 10) {
                 Image(systemName: icon(f.id)).font(.system(size: 13, weight: .bold)).foregroundStyle(tint)
                     .frame(width: 30, height: 30).background(Circle().fill(tint.opacity(0.12)))
                 Spacer(minLength: 4)
                 VStack(alignment: .trailing, spacing: 0) {
-                    Text(money(f.usd)).font(DS.font(20, .heavy)).foregroundStyle(hot ? DS.warn : DS.ink).monospacedDigit()
-                    Text("\(pct(f.usd, tot)) of usage").font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
+                    Text(head.0).font(DS.font(20, .heavy)).foregroundStyle(hot ? DS.warn : DS.ink).monospacedDigit()
+                    Text(head.1).font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
+                    if let ofWeek { Text(ofWeek).font(DS.font(10.5, .semibold)).foregroundStyle(DS.faint).lineLimit(1) }
                 }
             }
-            ZStack(alignment: .leading) {
-                Capsule().fill(DS.row)
-                GeometryReader { g in Capsule().fill(tint.opacity(0.85)).frame(width: max(4, g.size.width * share)) }
-            }
-            .frame(height: 6)
             Text(f.title).font(DS.font(12.5, .bold)).fixedSize(horizontal: false, vertical: true)
+            if f.avoidable != nil || f.shareOnly {
+                // The calls it touched, as a bar of all Claude API value.
+                VStack(alignment: .leading, spacing: 4) {
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(DS.row)
+                        GeometryReader { g in
+                            Capsule().fill(DS.muted.opacity(0.35)).frame(width: max(4, g.size.width * share))
+                            if let saving { Capsule().fill(tint.opacity(0.9)).frame(width: max(4, g.size.width * saving)) }
+                        }
+                    }
+                    .frame(height: 6)
+                    Text("API value affected: \(money(f.usd)) · \(pct(f.usd, tot)) of all")
+                        .font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
+                }
+            }
             Text(f.advice).font(DS.font(11, .medium)).foregroundStyle(DS.muted).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
@@ -369,15 +478,16 @@ struct BurnView: View {
         case .agent: src = (b.byAgent ?? []).map { (($0.name ?? "?") == "main" ? "Main sessions" : ($0.name ?? "?"), "", $0) }
         }
         let tint: (Int, String) -> Color = { i, n in
-            self.by == .account ? self.color(src[i].2.name ?? n) : (i < DS.chart.count ? DS.chartColor(i) : DS.chartOther)
+            self.by == .account ? self.color(src[i].2.name ?? n)
+                : self.by == .model ? DS.modelColor(src[i].2.name ?? n)
+                : (i < DS.chart.count ? DS.chartColor(i) : DS.chartOther)
         }
-        let top = max(src.first?.2.usd ?? 1, 0.01)
         let wks = b.week?.usdPerPct != nil
         let wideT = Space.inner(width) >= 980
         // Built step by step: one long expression is too much for older type checkers.
         var cols: [(String, CGFloat)] = []
         if wideT { cols.append(("Calls", 70)); cols.append(("Avg context", 80)) }
-        if wks { cols.append(("Weeks", 56)) }
+        if wks { cols.append(("Of a week", 72)) }
         cols.append(("Share", 48)); cols.append(("Usage", 72))
         let tableRows: [RankRow] = src.enumerated().map { (i: Int, x: (String, String, Burn.Row)) -> RankRow in
             let r: Burn.Row = x.2
@@ -388,12 +498,15 @@ struct BurnView: View {
                 keys.append(Double(r.calls ?? 0)); keys.append(r.avgCtx ?? 0)
             }
             if wks {
-                vals.append(b.weeks(r.usd)?.replacingOccurrences(of: " wk", with: "") ?? "–")
+                // A model's row by that model's own rate, when it is measured.
+                let perPct = (by == .model ? r.name.flatMap { b.week?.rate($0)?.usdPerPct } : nil) ?? b.week?.usdPerPct
+                vals.append(ofWeek(r.usd, perPct))
                 keys.append(r.usd ?? 0)
             }
             vals.append(pct(r.usd, tot)); vals.append(money(r.usd))
             keys.append(r.usd ?? 0); keys.append(r.usd ?? 0)
-            let share: Double = (r.usd ?? 0) / top
+            // The bar shows the Share column: of the whole, not of the largest row.
+            let share: Double = (r.usd ?? 0) / tot
             return RankRow(id: "\(by.rawValue)\(i)", title: x.0, detail: x.1, share: share,
                            tint: tint(i, x.0), values: vals, sortKeys: keys, help: x.1)
         }
@@ -413,7 +526,9 @@ struct BurnView: View {
             .chartLegend(.hidden)
             VStack(spacing: 0) {
                 Text(pct(src.first?.2.usd, tot)).font(DS.font(22, .heavy)).monospacedDigit()
-                Text(src.first?.0 ?? "").font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted).lineLimit(1).frame(maxWidth: 110)
+                Text((src.first?.0 ?? "").split(separator: "/").last.map(String.init) ?? "")
+                    .font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
+                    .lineLimit(2).multilineTextAlignment(.center).frame(maxWidth: 104)
             }
             .help(src.first.map { "\($0.0): \(pct($0.2.usd, tot)) of Claude usage" } ?? "")
         }
@@ -436,14 +551,18 @@ struct BurnView: View {
     private func sessions(_ b: Burn) -> some View {
         let list = b.sessions ?? []
         let top = max(list.first?.usd ?? 1, 0.01)
+        // Session names (your /rename title, else Claude Code's) from the History read.
+        let titles: [String: String] = Dictionary((model.insights?.claudeActivity ?? []).filter { !$0.title.isEmpty }.map { ($0.session, $0.title) },
+                                                  uniquingKeysWith: { a, _ in a })
         if list.isEmpty { return AnyView(emptyLine("No Claude sessions in this range.")) }
         return AnyView(RankTable(first: "Session", columns: [("Peak", 54), ("Usage", 70)],
                          rows: list.enumerated().map { i, s in
                              let peak = s.maxCtx ?? 0
                              let al = s.accounts ?? []
                              let accts = Fmt.accounts(al)
-                             return RankRow(id: "s\(i)", title: short(s.project ?? "?"),
-                                            detail: joined(s.mac, accts, "\(Burn.count(s.compactions ?? 0)) compactions"),
+                             let name = titles[s.session ?? ""] ?? ""
+                             return RankRow(id: "s\(i)", title: name.isEmpty ? short(s.project ?? "?") : name,
+                                            detail: joined(name.isEmpty ? nil : short(s.project ?? "?"), s.mac, accts, Fmt.count(s.compactions ?? 0, "compaction")),
                                             share: (s.usd ?? 0) / top, tint: DS.button,
                                             values: [Burn.tokens(peak), money(s.usd)],
                                             valueColors: [peak > 400_000 ? DS.warn : nil, nil],
@@ -466,7 +585,7 @@ struct BurnView: View {
                     ForEach(files.indices, id: \.self) { i in
                         let f = files[i]
                         HStack(spacing: 8) {
-                            Text(short(f.path ?? "")).font(DS.font(12, .semibold)).lineLimit(1).truncationMode(.head)
+                            Text(fileLabel(f.path ?? "")).font(DS.font(12, .semibold)).lineLimit(1).truncationMode(.head)
                                 .help(f.path ?? "")
                             Spacer(minLength: 6)
                             Text(f.mac ?? "").font(DS.font(10.5, .medium)).foregroundStyle(DS.faint)
@@ -526,7 +645,7 @@ struct BurnView: View {
     private func accountName(_ name: String, codex: Bool) -> String {
         let alias = codex ? (name == "primary" ? "codex" : "codex-" + name) : name
         if let entry = model.status?.usage?.first(where: { $0.alias == alias && $0.isCodex == codex }) {
-            return entry.title
+            return entry.displayName
         }
         return codex ? CodexDisplayName.forProfile(name) : name
     }
@@ -541,6 +660,12 @@ struct BurnView: View {
         }
     }
 
+    /// A setup file by name: Claude memory files say which file they are.
+    private func fileLabel(_ p: String) -> String {
+        if p.contains(".claude/projects/") { return "Claude memory · " + (p.split(separator: "/").last.map(String.init) ?? "") }
+        return short(p)
+    }
+
     /// ~/Documents/Aloud → Aloud; keeps the last two parts of deeper paths.
     private func short(_ p: String) -> String {
         if p == "~" { return "Home folder" }
@@ -548,6 +673,168 @@ struct BurnView: View {
         if p.contains(".claude/projects/") { return "Claude memory" }
         let parts = p.split(separator: "/")
         return parts.count <= 2 ? String(parts.last ?? Substring(p)) : parts.suffix(2).joined(separator: "/")
+    }
+
+    /// A table cell: usage as a part of one account's week ("62%", "1.4 wk").
+    private func ofWeek(_ usd: Double?, _ perPct: Double?) -> String {
+        guard let usd, usd > 0, let perPct, perPct > 0 else { return "–" }
+        let p = usd / perPct
+        return p >= 99.5 ? String(format: "%.1f wk", p / 100) : p < 0.1 ? "<0.1%" : p < 10 ? String(format: "%.1f%%", p) : "\(Int(p.rounded()))%"
+    }
+
+    // MARK: what 1% of a week costs
+
+    /// "$26", "$9.2"
+    private func rateMoney(_ v: Double?) -> String {
+        guard let v else { return "–" }
+        if v == 0 { return "$0" }
+        return v >= 10 ? "$\(Int(v.rounded()))" : String(format: "$%.1f", v)
+    }
+    /// "$25–28", "$8.0–10"
+    private func rateRange(_ lo: Double?, _ hi: Double?) -> String? {
+        guard let lo, let hi, hi.isFinite else { return nil }
+        let h = rateMoney(hi)
+        return rateMoney(lo) + "–" + h.dropFirst()
+    }
+
+    /// Per model: how much API value and how many tokens 1% of one account's week is,
+    /// the separate Fable limit, and week by week whether 1% is still worth the same.
+    @ViewBuilder
+    private func percentCard(_ b: Burn) -> some View {
+        if let w = b.week, w.byModel != nil || w.series != nil {
+            let weeks = w.measuredWeeks
+            DashCard(title: "What 1% of a week costs",
+                     sub: "Per model, in API value and tokens · measured from week % readings and usage on every Mac") {
+                if weeks.count >= 2 {
+                    Segmented(options: RateUnit.allCases.map { ($0, $0.rawValue) }, selection: $rateUnit, height: 26, track: DS.row)
+                }
+            } content: {
+                VStack(alignment: .leading, spacing: Space.stack) {
+                    if let v = w.verdict, let t = v.text { verdictLine(v.state ?? "", t) }
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array((w.byModel ?? []).enumerated()), id: \.offset) { i, r in
+                            if i > 0 { Divider().overlay(DS.line) }
+                            rateRow(name: Fmt.model(r.model), color: DS.modelColor(r.model ?? ""), r, lead: nil)
+                        }
+                        if let f = w.fableLimit {
+                            Divider().overlay(DS.line)
+                            rateRow(name: "Fable limit", color: DS.modelColor("fable"), f, lead: "1% of the Fable limit")
+                        }
+                    }
+                    if let t = w.takeaway {
+                        Text(t).font(DS.font(12, .semibold)).foregroundStyle(DS.ink).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if weeks.count >= 2 {
+                        let fams = ["opus", "fable", "sonnet", "haiku"].filter { f in weeks.filter { $0.rate(f)?.measured == true }.count >= 2 }
+                        EqualRow(width: width, count: max(fams.count, 1)) {
+                            ForEach(fams, id: \.self) { f in trend(f, weeks) }
+                        }
+                    } else {
+                        Text(weeks.count == 1
+                             ? "Week by week: one week of readings so far (week of \(weekLabel(weeks[0]))). The trend shows from the second week."
+                             : "Week by week: no week has enough readings yet. The trend shows once two weeks are measured.")
+                            .font(DS.font(11, .medium)).foregroundStyle(DS.muted).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let off = b.macs?.filter({ $0.answered == false }).map(\.name), !off.isEmpty {
+                        Text("\(off.joined(separator: ", ")) didn't answer this read, so its newest usage is missing and these figures may read low.")
+                            .font(DS.font(11, .semibold)).foregroundStyle(DS.warn).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text("Measured from the week % readings and Claude usage on every Mac over the last \(b.days) days, in \(Int(w.windowHours ?? 3))-hour windows\(w.windows.map { " (\($0))" } ?? ""); the range is the middle 80% of 200 resamples. Tokens are context + output, as in the Tokens view; they do not move when a price is corrected. Weeks run Monday to Sunday, UTC.")
+                        .font(DS.font(10.5, .medium)).foregroundStyle(DS.faint).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func verdictLine(_ state: String, _ text: String) -> some View {
+        let (icon, tint): (String, Color) = state == "changed" ? ("arrow.left.arrow.right", DS.warn) : state == "same" ? ("equal", DS.good) : ("hourglass", DS.muted)
+        return HStack(spacing: 8) {
+            Image(systemName: icon).font(.system(size: 11, weight: .bold)).foregroundStyle(tint)
+                .frame(width: 22, height: 22).background(Circle().fill(tint.opacity(0.12)))
+            Text(text).font(DS.font(12.5, .bold)).foregroundStyle(state == "early" ? DS.muted : DS.ink).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func rateRow(name: String, color: Color, _ r: Burn.Rate, lead: String?) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            HStack(spacing: 7) {
+                Circle().fill(color).frame(width: 8, height: 8)
+                Text(name).font(DS.font(12.5, .bold)).lineLimit(1)
+            }
+            .frame(width: 110, alignment: .leading)
+            if r.measured == true, let usd = r.usdPerPct {
+                Text("\(lead.map { $0 + " ≈ " } ?? "")\(rateMoney(usd)) of \(lead == nil ? "API value" : "Fable")")
+                    .font(DS.font(12.5, .heavy)).monospacedDigit().lineLimit(1)
+                if let t = r.tokensPerPct {
+                    Text("≈ \(Burn.tokens(t)) tokens" + (r.outPerPct.map { " (≈ \(Burn.tokens($0)) output)" } ?? ""))
+                        .font(DS.font(11.5, .medium)).foregroundStyle(DS.muted).monospacedDigit().lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                if let range = rateRange(r.lo, r.hi) {
+                    Text(range).font(DS.font(11, .medium)).foregroundStyle(DS.faint).monospacedDigit().lineLimit(1)
+                        .help("80% of resamples fall in this range")
+                }
+            } else {
+                Text(r.reason ?? "not enough use yet").font(DS.font(11.5, .medium)).foregroundStyle(DS.faint).lineLimit(1)
+                Spacer(minLength: 6)
+                if let u = r.usd, u > 0 {
+                    Text("\(money(u)) used").font(DS.font(11, .medium)).foregroundStyle(DS.faint).monospacedDigit().lineLimit(1)
+                }
+            }
+        }
+        .padding(.vertical, 9)
+    }
+
+    private func weekLabel(_ p: Burn.WeekPoint) -> String {
+        guard let d = p.date else { return p.weekStart ?? "?" }
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_GB"); f.timeZone = TimeZone(identifier: "UTC"); f.dateFormat = "d MMM"
+        return f.string(from: d)
+    }
+
+    /// One model's week-by-week rate with its range as a band, in $ or tokens.
+    private func trend(_ fam: String, _ weeks: [Burn.WeekPoint]) -> some View {
+        let tok = rateUnit == .tokens
+        let pts: [(Date, Double, Double, Double)] = weeks.compactMap { p in
+            guard let r = p.rate(fam), r.measured == true, let d = p.date else { return nil }
+            let v = tok ? r.tokensPerPct : r.usdPerPct
+            guard let v else { return nil }
+            return (d, v, (tok ? r.tokensLo : r.lo) ?? v, (tok ? r.tokensHi : r.hi) ?? v)
+        }
+        let c = DS.modelColor(fam)
+        let hi = (pts.map(\.3).max() ?? 1) * 1.15
+        let fmt: (Double) -> String = { tok ? Burn.tokens($0) : rateMoney($0) }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Circle().fill(c).frame(width: 8, height: 8)
+                Text("\(Fmt.model(fam)) · 1% of a week, week by week").font(DS.font(11.5, .bold)).lineLimit(1)
+                Spacer(minLength: 4)
+                if let last = pts.last {
+                    Text("Week of \(last.0.formatted(Date.FormatStyle(timeZone: TimeZone(identifier: "UTC")!).day().month(.abbreviated)))").font(DS.font(11, .medium)).foregroundStyle(DS.muted)
+                    Text(fmt(last.1)).font(DS.font(11.5, .heavy))
+                }
+            }
+            Chart {
+                ForEach(Array(pts.enumerated()), id: \.offset) { _, p in
+                    AreaMark(x: .value("week", p.0), yStart: .value("lo", p.2), yEnd: .value("hi", p.3))
+                        .foregroundStyle(c.opacity(0.14))
+                    LineMark(x: .value("week", p.0), y: .value("rate", p.1))
+                        .foregroundStyle(c).lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+                    PointMark(x: .value("week", p.0), y: .value("rate", p.1)).foregroundStyle(c).symbolSize(28)
+                }
+            }
+            .chartYScale(domain: 0...max(hi, 0.001))
+            // Half a week either side, so the first and last week labels fit.
+            .chartXScale(domain: (pts.first?.0 ?? Date()).addingTimeInterval(-302_400)...(pts.last?.0 ?? Date()).addingTimeInterval(302_400))
+            .chartYAxis { AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { v in
+                AxisGridLine()
+                AxisValueLabel { Text(v.as(Double.self).map(fmt) ?? "") }
+            } }
+            .chartXAxis { AxisMarks(values: pts.map(\.0)) { _ in AxisGridLine(); AxisValueLabel(format: .dateTime.day().month(.abbreviated)) } }
+            .frame(height: 110)
+        }
+        .padding(Space.stack)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .cardChrome(fill: DS.canvas, radius: DS.radiusInner)
     }
 
     private func money(_ v: Double?) -> String { Fmt.money(v) }

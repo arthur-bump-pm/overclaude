@@ -30,10 +30,19 @@ struct HistoryView: View {
             }
             if let ins = model.insights, let activity = model.activitySummary {
                 VStack(alignment: .leading, spacing: Space.gutter) {
-                    if !filter.isEmpty { chips(activity).transition(.opacity.combined(with: .offset(y: -4))) }
+                    if activity.total == 0 && !filter.isEmpty {
+                        DashCard(title: "Nothing matches these filters", sub: "No recorded work for \(filterSummary). Take a filter off above, or start again.") {
+                            Button { animate(Motion.soft) { model.historyFilter = HistoryFilter() } } label: {
+                                Text("Clear filters").font(DS.font(11.5, .heavy)).foregroundStyle(.white)
+                                    .padding(.horizontal, 14).frame(height: 28).background(Capsule().fill(DS.button))
+                            }
+                            .buttonStyle(.press)
+                        }
+                    }
                     tiles(ins, activity).arrive(0)
                     if !model.historyFindings.isEmpty {
-                        DashCard(title: "What to change", sub: "From the last \(ins.days) days. Click one to look at it.") { findings(model.historyFindings) }.arrive(1)
+                        DashCard(title: "What to change", sub: filter.isEmpty ? "From the last \(ins.days) days. Click one to look at it."
+                                 : "All accounts and Macs · last \(ins.days) days, not the filters. Click one to look at it.") { findings(model.historyFindings) }.arrive(1)
                     }
                     DashCard(title: "Quota used, every account", sub: weekSub(ins.weeklyAccounts)) { weekChart(ins) }.arrive(2)
                     Pair(width: width, lead: 0.62) {
@@ -43,7 +52,7 @@ struct HistoryView: View {
                     } b: {
                         DashCard(title: "Model mix", sub: "Each day's work value by model") { modelMix(ins) }
                     }.arrive(3)
-                    DashCard(title: "Accounts", sub: "Left at reset: the week still unused when it reset. Time full: hours at \(Int(model.fullAt))% or more. Per 1%: work value for each 1% of the week.") {
+                    DashCard(title: filter.accounts.isEmpty ? "Accounts" : "Every account, compared", sub: "Left at reset: the week still unused when it reset. Time full: hours at \(Int(model.fullAt))% or more. Per 1%: work value for each 1% of the week.") {
                         accounts(ins)
                     }.arrive(4)
                     DashCard(title: "Where the usage went", sub: "Sessions ranked by active hours · click one for its details") { sessions(activity) }.arrive(5)
@@ -81,11 +90,7 @@ struct HistoryView: View {
                 ?? "\(m.name) is still reading its logs"
         }
         let note = ins.map { i in missing.isEmpty ? "\(Fmt.count((i.macs ?? []).count, "Mac")) · \(age(i))" : "\(missing.joined(separator: " · ")) · \(age(i))" } ?? ""
-        return TabToolbar(leading: {
-            Segmented(options: [7, 14, 30].map { ($0, "\($0) days") },
-                      selection: Binding(get: { model.insightsDays }, set: { model.insightsDays = $0 }),
-                      height: 28, track: DS.card)
-        }, note: note, warn: !missing.isEmpty,
+        return TabToolbar(leading: { HStack(spacing: 14) { PageTitle("History"); filterBar } }, note: note, warn: !missing.isEmpty,
            reading: model.loadingInsights ? (ins == nil || ins?.days != model.insightsDays ? "Reading \(model.insightsDays) days" : "Refreshing") : nil,
            since: model.insightsSince)
     }
@@ -95,56 +100,143 @@ struct HistoryView: View {
         return "read \(Fmt.age(model.now.timeIntervalSince1970 - g)) ago"
     }
 
-    /// What the tab is narrowed to, one chip each; ✕ takes it off.
-    private func chips(_ a: ActivitySummary) -> some View {
+    // One row of filters, always there: every chart click sets these same menus, and
+    // the whole tab follows them. Dates hold both the period read (7/14/30 days) and
+    // any narrower stretch inside it, so there is one date control, not two.
+
+    private var filterBar: some View {
         let f = filter
-        var n = f.accounts.count + f.macs.count
-        if f.hasRange { n += 1 }
-        if f.weekday != nil || f.hours != nil { n += 1 }
-        return HStack(alignment: .center, spacing: 10) {
-            GroupLabel(text: "Looking at")
-            FlowLayout(spacing: 8) {
-                if f.hasRange, let lo = f.from, let hi = f.to {
-                    chip(HistoryText.range(lo, hi), icon: "calendar") { setRange(nil) }
+        let all = model.historyActivity(HistoryFilter())
+        // Each menu counts hours under the other filters, so a pick that leads to
+        // nothing shows 0 h before you make it.
+        var noAcc = f; noAcc.accounts = []
+        var noMac = f; noMac.macs = []
+        let accHours = model.historyActivity(noAcc).accountHours
+        let macHours = model.historyActivity(noMac).hours.mapValues { $0.values.reduce(0, +) }
+        let accounts = Set(all.accountHours.keys).union(model.quotaStats.map(\.account))
+            .sorted { (all.accountHours[$0] ?? 0, name($1).lowercased()) > (all.accountHours[$1] ?? 0, name($0).lowercased()) }
+        let allMac = all.hours.mapValues { $0.values.reduce(0, +) }
+        let macs = ((model.insights?.macs ?? []).map(\.name)).sorted { (allMac[$0] ?? 0) > (allMac[$1] ?? 0) }
+        let today = dayRange(0, 0), yesterday = dayRange(1, 1), three = dayRange(2, 0)
+        let isRange: ((Date, Date)) -> Bool = { r in f.from == r.0 && f.to == r.1 }
+        return FlowLayout(spacing: 8) {
+            FilterDropdown(icon: "calendar", text: datesText(f), active: f.hasRange, onClear: { setRange(nil) }) { close in
+                FilterSection(text: "Read")
+                ForEach([7, 14, 30], id: \.self) { d in
+                    FilterOption(text: "Last \(d) days", on: model.insightsDays == d) { setRange(nil); model.insightsDays = d }
                 }
-                ForEach(f.accounts.sorted(), id: \.self) { k in
-                    chip(name(k), dot: color(k)) { model.historyFilter.accounts.remove(k) }
+                FilterSection(text: "Look at")
+                FilterOption(text: "All \(model.insightsDays) days", on: !f.hasRange) { setRange(nil) }
+                FilterOption(text: "Today", on: isRange(today)) { setRange(today) }
+                FilterOption(text: "Yesterday", on: isRange(yesterday)) { setRange(yesterday) }
+                FilterOption(text: "Last 3 days", on: isRange(three)) { setRange(three) }
+                if f.hasRange, !isRange(today), !isRange(yesterday), !isRange(three), let lo = f.from, let hi = f.to {
+                    FilterOption(text: HistoryText.range(lo, hi), note: "from a chart", on: true) {}
                 }
-                ForEach(f.macs.sorted(), id: \.self) { m in
-                    chip(m, icon: "desktopcomputer") { model.historyFilter.macs.remove(m) }
-                }
-                if f.weekday != nil || f.hours != nil {
-                    chip(hoursText(f), icon: "clock") { setHours(nil, nil) }
-                }
-                if n >= 2 {
-                    Button { animate(Motion.soft) { model.historyFilter = HistoryFilter() } } label: {
-                        Text("Clear all").font(DS.font(11, .bold)).foregroundStyle(DS.muted).frame(height: 26).contentShape(Rectangle())
+                Text("Or drag across a chart to pick any stretch.")
+                    .font(DS.font(10.5, .medium)).foregroundStyle(DS.faint).padding(.horizontal, 6).padding(.top, 6)
+            }
+            FilterDropdown(icon: "person.2", text: accountsText(f, accounts),
+                           active: !f.accounts.isEmpty, onClear: { model.historyFilter.accounts = [] }) { _ in
+                FilterOption(text: "All accounts", on: f.accounts.isEmpty) { model.historyFilter.accounts = [] }
+                // Whole providers at once: pick-one shortcuts for the ticks below.
+                let groups: [(String, [String])] = [("All Claude", accounts.filter { kind($0) == "claude" }),
+                                                    ("All Codex", accounts.filter { kind($0) == "codex" }),
+                                                    ("Grok", accounts.filter { kind($0) == "grok" })].filter { !$0.1.isEmpty }
+                FilterSection(text: "By provider")
+                ForEach(groups, id: \.0) { label, keys in
+                    let hours = keys.reduce(0) { $0 + (accHours[$1] ?? 0) }
+                    FilterOption(text: label, note: "\(hours) h", dim: hours == 0, on: f.accounts == Set(keys)) {
+                        model.historyFilter.accounts = f.accounts == Set(keys) ? [] : Set(keys)
                     }
-                    .buttonStyle(.press)
                 }
+                FilterSection(text: "Accounts")
+                ForEach(accounts, id: \.self) { k in
+                    FilterOption(text: name(k), note: "\(accHours[k] ?? 0) h", dot: color(k), dim: (accHours[k] ?? 0) == 0,
+                                 on: f.accounts.contains(k), many: true) {
+                        if f.accounts.contains(k) { model.historyFilter.accounts.remove(k) } else { model.historyFilter.accounts.insert(k) }
+                    }
+                }
+            }
+            FilterDropdown(icon: "desktopcomputer", text: f.macs.isEmpty ? "All Macs" : f.macs.count == 1 ? f.macs.first! : "\(f.macs.count) Macs",
+                           active: !f.macs.isEmpty, onClear: { model.historyFilter.macs = [] }) { _ in
+                FilterOption(text: "All Macs", on: f.macs.isEmpty) { model.historyFilter.macs = [] }
+                FilterSection(text: "Macs")
+                ForEach(macs, id: \.self) { m in
+                    FilterOption(text: m, note: "\(macHours[m] ?? 0) h", dim: (macHours[m] ?? 0) == 0, on: f.macs.contains(m), many: true) {
+                        if f.macs.contains(m) { model.historyFilter.macs.remove(m) } else { model.historyFilter.macs.insert(m) }
+                    }
+                }
+            }
+            FilterDropdown(icon: "clock", text: (f.weekday == nil && f.hours == nil) ? "Any time" : hoursText(f),
+                           active: f.weekday != nil || f.hours != nil, onClear: { setHours(nil, nil) }) { _ in
+                FilterSection(text: "Day")
+                FilterOption(text: "Any day", on: f.weekday == nil) { setHours(nil, f.hours) }
+                ForEach(0..<7, id: \.self) { d in
+                    FilterOption(text: HeatGrid.days[d], on: f.weekday == d) { setHours(d, f.hours) }
+                }
+                FilterSection(text: "Time of day")
+                FilterOption(text: "Any hour", on: f.hours == nil) { setHours(f.weekday, nil) }
+                ForEach([("Night", "0–6h", 0..<6), ("Morning", "6–12h", 6..<12), ("Afternoon", "12–18h", 12..<18), ("Evening", "18–24h", 18..<24)], id: \.0) { label, note, r in
+                    FilterOption(text: label, note: note, on: f.hours == r) { setHours(f.weekday, r) }
+                }
+                if let h = f.hours, ![0..<6, 6..<12, 12..<18, 18..<24].contains(h) {
+                    FilterOption(text: hoursText(HistoryFilter(hours: h)), note: "from the heat map", on: true) {}
+                }
+            }
+            if !f.isEmpty {
+                Button { animate(Motion.soft) { model.historyFilter = HistoryFilter() } } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "xmark").font(.system(size: 8.5, weight: .heavy))
+                        Text("Clear filters").font(DS.font(11.5, .bold))
+                    }
+                    .foregroundStyle(DS.muted).padding(.horizontal, 6).frame(height: 28).contentShape(Rectangle())
+                }
+                .buttonStyle(.press).help("Show everything in the last \(model.insightsDays) days")
             }
         }
     }
 
-    private func chip(_ text: String, icon: String? = nil, dot: Color? = nil, clear: @escaping () -> Void) -> some View {
-        Button { animate(Motion.soft) { clear() } } label: {
-            HStack(spacing: 6) {
-                if let dot { Circle().fill(dot).frame(width: 8, height: 8) }
-                if let icon { Image(systemName: icon).font(.system(size: 10, weight: .semibold)).foregroundStyle(DS.muted) }
-                Text(text).font(DS.font(11, .bold)).lineLimit(1)
-                Image(systemName: "xmark").font(.system(size: 8.5, weight: .heavy)).foregroundStyle(DS.faint)
-            }
-            .padding(.horizontal, 10).frame(height: 26)
-            .cardChrome(radius: DS.radiusChip)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.press)
-        .help("Show all again")
+    /// The filters in words, for the empty state.
+    private var filterSummary: String {
+        let f = filter
+        var parts = [datesText(f)]
+        if !f.accounts.isEmpty { parts.append(f.accounts.map(name).sorted().joined(separator: ", ")) }
+        if !f.macs.isEmpty { parts.append(f.macs.sorted().joined(separator: ", ")) }
+        if f.weekday != nil || f.hours != nil { parts.append(hoursText(f)) }
+        return parts.joined(separator: " · ")
     }
+
+    private func accountsText(_ f: HistoryFilter, _ all: [String]) -> String {
+        if f.accounts.isEmpty { return "All accounts" }
+        if f.accounts.count == 1 { return name(f.accounts.first!) }
+        for (k, label) in [("claude", "All Claude"), ("codex", "All Codex")] where f.accounts == Set(all.filter { kind($0) == k }) { return label }
+        return "\(f.accounts.count) accounts"
+    }
+
+    /// Which provider an account key belongs to (the kit's alias convention).
+    private func kind(_ key: String) -> String {
+        key.hasPrefix("codex") ? "codex" : key.hasPrefix("grok") ? "grok" : "claude"
+    }
+
+    private func datesText(_ f: HistoryFilter) -> String {
+        if f.hasRange, let lo = f.from, let hi = f.to { return HistoryText.range(lo, hi) }
+        return "Last \(model.insightsDays) days"
+    }
+
+    /// Whole days from `first` days ago through `last` days ago (0 = today).
+    private func dayRange(_ first: Int, _ last: Int) -> (Date, Date) {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: model.now)
+        let day: (Int) -> Date = { cal.date(byAdding: .day, value: $0, to: today) ?? today }
+        return (day(-first), day(1 - last))
+    }
+
 
     private func hoursText(_ f: HistoryFilter) -> String {
         let day = f.weekday.map { HeatGrid.days[$0] }
-        let hours = f.hours.map { $0.count == 1 ? String(format: "%02d:00", $0.lowerBound) : "\($0.lowerBound)–\($0.upperBound)h" }
+        let blocks: [Range<Int>: String] = [0..<6: "Night", 6..<12: "Morning", 12..<18: "Afternoon", 18..<24: "Evening"]
+        let hours = f.hours.map { blocks[$0] ?? ( $0.count == 1 ? String(format: "%02d:00", $0.lowerBound) : "\($0.lowerBound)–\($0.upperBound)h") }
         return [day, hours].compactMap { $0 }.joined(separator: " ")
     }
 
@@ -293,16 +385,7 @@ struct HistoryView: View {
     static func modelName(_ m: String) -> String { m == "other" ? "Other" : m.prefix(1).uppercased() + m.dropFirst() }
     /// Fixed per model, so a filter never repaints one; picked so neighbours in the
     /// stack stay apart for colour-blind eyes (checked with the dataviz validator).
-    static func modelColor(_ m: String) -> Color {
-        switch m {
-        case "fable": return DS.chartColor(2)
-        case "opus": return DS.chartColor(0)
-        case "sonnet": return DS.chartColor(1)
-        case "haiku": return DS.chartColor(4)
-        case "codex": return DS.chartColor(3)
-        default: return DS.chartOther
-        }
-    }
+    static func modelColor(_ m: String) -> Color { DS.modelColor(m) }
 
     private func modelMix(_ ins: Insights) -> some View {
         let a = model.historyActivity(filter.withoutRange)

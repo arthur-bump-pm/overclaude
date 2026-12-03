@@ -37,6 +37,28 @@ extension DS {
     static let chart: [Color] = [0x2F6FDE, 0x22A39A, 0xE59A2F, 0xD8576B, 0x8A6BD8, 0x7A8496].map { Color(hex: $0) }
     static let chartOther = Color(hex: 0xD5D9E0)
     static func chartColor(_ i: Int) -> Color { chart[((i % chart.count) + chart.count) % chart.count] }
+
+    /// A model's family ("opus", "fable", "sonnet", "haiku"; every Codex model is "codex").
+    static func modelFamily(_ raw: String) -> String {
+        let m = raw.lowercased()
+        for f in ["fable", "opus", "sonnet", "haiku"] where m.contains(f) { return f }
+        if m == "codex" || m.contains("gpt") || m.contains("codex") { return "codex" }
+        return "other"
+    }
+
+    /// One colour per model family, everywhere (History's model mix, Burn's model rows),
+    /// so a model never changes colour between pages or when a filter re-ranks it.
+    /// Picked so neighbours in a stack stay apart for colour-blind eyes.
+    static func modelColor(_ raw: String) -> Color {
+        switch modelFamily(raw) {
+        case "fable": return chartColor(2)
+        case "opus": return chartColor(0)
+        case "sonnet": return chartColor(1)
+        case "haiku": return chartColor(4)
+        case "codex": return chartColor(3)
+        default: return chartOther
+        }
+    }
 }
 
 extension View {
@@ -439,5 +461,144 @@ extension Fmt {
     static func count(_ n: Int) -> String {
         let f = NumberFormatter(); f.numberStyle = .decimal; f.locale = Locale(identifier: "en_US")
         return f.string(from: NSNumber(value: n)) ?? "\(n)"
+    }
+}
+
+// MARK: filter dropdowns
+
+/// A filter button that opens the app's own dropdown under it (not a system menu):
+/// grouped rows with checkmarks, staying open while you pick several, Clear and Done
+/// at the bottom. In a picture of the page it draws the button alone.
+struct FilterDropdown<Content: View>: View {
+    let icon: String
+    let text: String
+    var active = false
+    var width: CGFloat = 248
+    var onClear: (() -> Void)? = nil
+    @ViewBuilder var content: (_ close: @escaping () -> Void) -> Content
+    @State private var open = false
+    @Environment(\.motionOff) private var still
+
+    var body: some View {
+        Button { open.toggle() } label: {
+            HStack(spacing: 6) {
+                Image(systemName: icon).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(active ? DS.ink : DS.muted)
+                Text(text).font(DS.font(11.5, .bold)).foregroundStyle(DS.ink).lineLimit(1)
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .heavy)).foregroundStyle(DS.faint)
+                    .rotationEffect(.degrees(open ? 180 : 0))
+            }
+            .padding(.horizontal, 11).frame(height: 28)
+            .cardChrome(stroke: active || open ? DS.ink.opacity(0.35) : DS.line, fill: active ? DS.row : DS.card, radius: DS.radiusChip)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.press)
+        .fixedSize()
+        .popover(isPresented: still ? .constant(false) : $open, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) { content { open = false } }
+                        .padding(Space.stack)
+                }
+                .frame(maxHeight: 420)
+                Divider().overlay(DS.line)
+                HStack {
+                    if let onClear, active {
+                        Button { onClear() } label: { Text("Clear").font(DS.font(11.5, .bold)).foregroundStyle(DS.muted) }
+                            .buttonStyle(.press)
+                    }
+                    Spacer()
+                    Button { open = false } label: {
+                        Text("Done").font(DS.font(11.5, .heavy)).foregroundStyle(.white)
+                            .padding(.horizontal, 12).frame(height: 24)
+                            .background(Capsule().fill(DS.button))
+                    }
+                    .buttonStyle(.press).keyboardShortcut(.defaultAction)
+                }
+                .padding(.horizontal, Space.stack).padding(.vertical, 8)
+            }
+            .frame(width: width)
+            .background(DS.card)
+        }
+    }
+}
+
+/// A heading inside a filter dropdown.
+struct FilterSection: View {
+    let text: String
+    var body: some View { GroupLabel(text: text).padding(.horizontal, 6).padding(.top, 8).padding(.bottom, 3) }
+}
+
+/// One choice in a filter dropdown: a tick (round for pick-one, square for pick-many),
+/// an optional colour dot, the label and an optional note on the right.
+struct FilterOption: View {
+    let text: String
+    var note: String? = nil
+    var dot: Color? = nil
+    /// Nothing there under the other filters: shown faded, still pickable.
+    var dim = false
+    let on: Bool
+    var many = false
+    let action: () -> Void
+    var body: some View {
+        Button(action: { animate(Motion.soft) { action() } }) {
+            HStack(spacing: 8) {
+                ZStack {
+                    if many {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .strokeBorder(on ? DS.button : DS.line, lineWidth: 1.5)
+                            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(on ? DS.button : .clear))
+                    } else {
+                        Circle().strokeBorder(on ? DS.button : DS.line, lineWidth: 1.5)
+                        if on { Circle().fill(DS.button).padding(3.5) }
+                    }
+                    if many && on { Image(systemName: "checkmark").font(.system(size: 8, weight: .heavy)).foregroundStyle(.white) }
+                }
+                .frame(width: 14, height: 14)
+                if let dot { Circle().fill(dot).frame(width: 8, height: 8) }
+                Text(text).font(DS.font(12, on ? .bold : .semibold)).foregroundStyle(DS.ink).lineLimit(1)
+                Spacer(minLength: 6)
+                if let note { Text(note).font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted).monospacedDigit() }
+            }
+            .opacity(dim && !on ? 0.45 : 1)
+            .padding(.horizontal, 6).frame(height: 28)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .hoverRow(radius: DS.radiusChip, inset: 0)
+    }
+}
+
+// MARK: switches and page titles
+
+/// The app's on/off switch: a capsule with a sliding knob (the system Toggle doesn't
+/// draw in a picture of the page). `busy`: the change is running; the knob dims.
+struct DSSwitch: View {
+    @Binding var isOn: Bool
+    var busy = false
+    var body: some View {
+        Button { animate(Motion.snappy) { isOn.toggle() } } label: {
+            ZStack(alignment: isOn ? .trailing : .leading) {
+                Capsule().fill(isOn ? DS.button : DS.line)
+                Circle().fill(.white).shadow(color: .black.opacity(0.18), radius: 1, y: 0.5)
+                    .padding(2.5)
+                    .overlay { if busy { Spinner(size: 8) } }
+            }
+            .frame(width: 34, height: 20)
+            .opacity(busy ? 0.7 : 1)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.press)
+        .disabled(busy)
+        .accessibilityAddTraits(.isToggle)
+        .accessibilityValue(isOn ? "On" : "Off")
+    }
+}
+
+/// A page's name at the left of its toolbar, the same on every dashboard page.
+struct PageTitle: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+    var body: some View {
+        Text(text).font(DS.font(17, .heavy)).lineLimit(1).fixedSize()
     }
 }

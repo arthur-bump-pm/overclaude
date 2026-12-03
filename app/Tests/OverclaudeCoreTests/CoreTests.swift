@@ -87,6 +87,34 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(Rules.sortedAccounts(s).map(\.alias), ["extra", "personal", "codex", "spare"])
     }
 
+    func testAdviceAndLoginIssues() {
+        let now = date("2026-11-26T05:00:00Z")
+        let s = scene(now: now)
+        // laptop's account runs out before its reset: move, to the same account the suggestion names.
+        let a = Rules.advice(s, now: now)
+        XCTAssertEqual(a?.kind, .move)
+        XCTAssertEqual(a?.alias, "extra")
+        XCTAssertEqual(a?.left, 86)
+        // Dead first (spare on mini), then the soonest end: extra's login on laptop, not on mini
+        // (where extra is in use and its login has no end).
+        let issues = Rules.loginIssues(s, now: now)
+        XCTAssertEqual(issues.map(\.mac), ["mini", "laptop"])
+        XCTAssertEqual(issues.map(\.alias), ["spare", "extra"])
+        XCTAssertTrue(issues[0].dead)
+        XCTAssertFalse(issues[1].dead)
+        XCTAssertFalse(issues[1].active)
+        XCTAssertTrue(issues[1].isThisMac)
+        XCTAssertEqual(Rules.loginEnds("extra@example.com", in: s)?.mac, "laptop")
+        // No target known for this Mac: no better account to name.
+        XCTAssertEqual(Rules.advice(s.withoutBestTargets(), now: now)?.kind, .stuck)
+        XCTAssertEqual(Rules.advice(s.withoutBestTargets(), now: now)?.alias, "personal")
+        // An account with room that lasts: stay.
+        let calm = try! FleetStatus.decode(Data(#"{"usage":[{"alias":"a","email":"a@example.com","sevenDay":{"pct":20,"resetsAt":"2026-12-09T00:00:00Z","willLastToReset":true},"room":80}],"macs":[{"name":"this Mac","self":true,"online":true,"activeAlias":"a","accounts":[{"email":"a@example.com","alias":"a","active":true,"status":"ok","loginExpiresAt":"2026-12-17T00:00:00Z"}]}]}"#.utf8))
+        XCTAssertEqual(Rules.advice(calm, now: now)?.kind, .stay)
+        XCTAssertEqual(Rules.advice(calm, now: now)?.left, 80)
+        XCTAssertTrue(Rules.loginIssues(calm, now: now).isEmpty)
+    }
+
     func testCrewAssignment() {
         let a = Crew.assign(aliases: ["w", "p", "x"], codexAliases: ["codex"], saved: ["p": .kapi])
         XCTAssertEqual(a["p"], .kapi)
@@ -461,6 +489,7 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(findings[0].detail.contains("idle is at 0% now"))
         XCTAssertEqual(findings[1].title, "idle left 94% unused at its last reset")
         XCTAssertEqual(findings[2].focus, .account("busy"))
+        XCTAssertEqual(findings[2].title, "busy has the highest recorded API value per 1% of its week")
         XCTAssertEqual(findings[3].title, "Most work happens 13–18h")
         XCTAssertEqual(findings[3].focus, .hours(13..<18))
         XCTAssertTrue(findings[3].detail.hasSuffix("busiest on Tue and Fri."))
@@ -536,10 +565,50 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(b.byBranch?.first?.branch, "main")
         XCTAssertEqual(b.macs?.first?.autoCompact, "400000")
         let f = b.findings
-        XCTAssertEqual(f.map(\.id), ["big-context", "fable", "cache-rewrite", "setup"])   // priced first, costliest first; 4 images is too few to show
-        XCTAssertEqual(f[1].title, "Fable: 30% of the spend in 9 calls")
-        XCTAssertEqual(f[3].title, "Every session starts at 64k tokens")
+        // By what could be avoided (cache rewrite 12.5, the reread above 200k 8), then
+        // priced without a saving (Fable: a share, never a saving), then unpriced; 4 images is too few.
+        XCTAssertEqual(f.map(\.id), ["cache-rewrite", "big-context", "fable", "setup"])
+        XCTAssertEqual(f[1].avoidable, 8)
+        XCTAssertEqual(f[1].usd, 40)
+        XCTAssertEqual(f[0].avoidable, 12.5)
+        XCTAssertNil(f[2].avoidable)
+        XCTAssertTrue(f[2].shareOnly)
+        XCTAssertEqual(f[2].title, "Keep Fable for the hard parts")
+        XCTAssertTrue(f[2].advice.hasPrefix("Fable is 30% of the API value, in 9 calls"))
+        XCTAssertTrue(f[3].advice.hasPrefix("Every session starts at 64k tokens"))
         XCTAssertEqual(Burn.tool("mcp__claude-in-chrome"), "claude-in-chrome")
+    }
+
+    func testBurnWeekPerModelDecodes() throws {
+        // An old cache (pooled rate only) still decodes, with no per-model figures.
+        let old = try Burn.decode(Data(#"{"days":14,"week":{"accounts":[{"acct":"work","pct":10,"usd":200}],"usdPerPct":20}}"#.utf8))
+        XCTAssertEqual(old.week?.usdPerPct, 20)
+        XCTAssertNil(old.week?.byModel)
+        XCTAssertNil(old.week?.takeaway)
+        XCTAssertEqual(old.weekShare(50), "≈ 2.5% of a week")
+        let json = #"{"days":14,"week":{"usdPerPct":21,"fitR2":0.95,"pooledR2":0.9,"windowHours":3,"windows":73,"byModel":[{"model":"opus","measured":true,"usdPerPct":26,"lo":25,"hi":28,"tokensPerPct":62000000,"outPerPct":300000,"windows":73,"usd":22000},{"model":"fable","measured":true,"usdPerPct":9.2,"lo":8,"hi":10,"tokensPerPct":12000000,"windows":73,"usd":3500},{"model":"sonnet","measured":false,"usdPerPct":null,"windows":17,"usd":586,"reason":"not enough use yet"}],"fableLimit":{"measured":true,"usdPerPct":5.8,"lo":5.6,"hi":6,"tokensPerPct":7500000},"series":[{"weekStart":"2026-11-23","windows":46,"resets":["2026-11-27"],"pooled":{"usdPerPct":21,"lo":19.5,"hi":23},"opus":{"usdPerPct":26.2,"lo":24.9,"hi":28.2,"tokensPerPct":60600000,"measured":true},"fable":{"usdPerPct":9.4,"measured":true}},{"weekStart":"2026-11-30","windows":27,"opus":{"usdPerPct":22.7,"measured":true},"fable":"garbage"}],"verdict":{"state":"same","text":"Same as before (2 weeks of readings)","byModel":[]}}}"#
+        let b = try Burn.decode(Data(json.utf8))
+        let w = try XCTUnwrap(b.week)
+        XCTAssertEqual(w.rate("opus")?.tokensPerPct, 62_000_000)
+        XCTAssertNil(w.rate("sonnet"), "a model not measured has no rate")
+        XCTAssertEqual(w.byModel?.last?.reason, "not enough use yet")
+        XCTAssertEqual(w.fableLimit?.usdPerPct, 5.8)
+        XCTAssertEqual(w.series?.count, 2)
+        XCTAssertNil(w.series?[1].fable, "a bad field is dropped, not the whole read")
+        XCTAssertEqual(w.series?[0].rate("opus")?.lo, 24.9)
+        XCTAssertNotNil(w.series?[0].date)
+        XCTAssertEqual(w.measuredWeeks.count, 2)
+        XCTAssertEqual(w.verdict?.state, "same")
+        XCTAssertEqual(w.takeaway, "A dollar of Fable uses about 2.8× as much of your week as a dollar of Opus")
+        // Dollars as a part of a week: the model's own rate when the figure is one model's.
+        XCTAssertEqual(b.weekShare(52), "≈ 2.5% of a week")
+        XCTAssertEqual(b.weekShare(46, model: "fable"), "≈ 5.0% of a week")
+        XCTAssertEqual(b.weekShare(46, model: "sonnet"), "≈ 2.2% of a week", "an unmeasured model falls back to the pooled rate")
+        XCTAssertEqual(b.weekShare(420), "≈ 20% of a week")
+        XCTAssertEqual(b.weekShare(2940), "≈ 1.4 weeks of one account")
+        XCTAssertEqual(b.weekShare(1), "< 0.1% of a week")
+        XCTAssertNil(b.weekShare(0))
+        XCTAssertNil(Burn.weekShare(10, perPct: nil))
     }
 
 }

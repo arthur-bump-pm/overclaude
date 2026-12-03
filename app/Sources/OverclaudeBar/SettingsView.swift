@@ -6,6 +6,10 @@ import UserNotifications
 /// Settings in the panel's look: three tabs, short rows on soft cards.
 struct SettingsView: View {
     @ObservedObject var model: AppModel
+    /// Shown as the dashboard's Settings page (every section at once, in cards), not
+    /// in its own small window with tabs.
+    var page = false
+    var width: CGFloat = 0
     @State private var tab: Tab = {
         // Debug: `--settings-tab characters` opens on that tab (for screenshots).
         let a = CommandLine.arguments
@@ -19,6 +23,38 @@ struct SettingsView: View {
     enum Tab: String, CaseIterable { case alerts = "Alerts", characters = "Characters", general = "General" }
 
     var body: some View {
+        Group {
+            if page { pageBody } else { windowBody }
+        }
+        .task { await checkNotifications() }
+        // Back from System Settings: show the new notification state, not the old one.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await checkNotifications() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            Task { await checkNotifications() }
+        }
+        .onAppear { login = model.launchAtLogin }
+    }
+
+    /// The dashboard page: the same rows, each section in its own card.
+    private var pageBody: some View {
+        VStack(alignment: .leading, spacing: Space.gutter) {
+            TabToolbar(leading: { PageTitle("Settings") }, note: "Changes save as you make them")
+            Pair(width: width, lead: 0.5) {
+                DashCard(title: "Alerts", sub: "What reaches you as a notification, and when") { alerts }
+            } b: {
+                DashCard(title: "General", sub: "How often the app reads your Macs, and how it shows") { general }
+            }
+            DashCard(title: "Characters", sub: "One per account, in the menu bar, the panel and here") { characters }
+            Footnote(text: "Switching settings (auto-swap, instant swap, the wrap-up warning and the burn guard) are on the Accounts page, beside the accounts they move.")
+        }
+        .padding(Space.page(width))
+        .foregroundStyle(DS.ink)
+        .environment(\.colorScheme, .light)
+    }
+
+    private var windowBody: some View {
         VStack(spacing: 0) {
             tabs.padding(.top, 34).padding(.bottom, 14)
             Group {
@@ -35,18 +71,7 @@ struct SettingsView: View {
         .background(DS.card)
         .foregroundStyle(DS.ink)
         .environment(\.colorScheme, .light)
-        .toggleStyle(.switch)
-        .tint(DS.button)
         .controlSize(.small)
-        .task { await checkNotifications() }
-        // Back from System Settings: show the new notification state, not the old one.
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            Task { await checkNotifications() }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            Task { await checkNotifications() }
-        }
-        .onAppear { login = model.launchAtLogin }
     }
 
     private var tabs: some View {
@@ -72,13 +97,13 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 12) {
             if notifications == false { notificationsOff }
             Card {
-                Row("Show alerts", "Dead or ending logins, two Macs on one account, a stuck swap, a Mac that stops") {
-                    Toggle("", isOn: $model.settings.enabled).labelsHidden()
+                Row("Show alerts", "Dead or ending logins, a stuck swap, a Mac that stops, and Macs sharing an account only once it won't last to its reset (sharing alone is fine)") {
+                    DSSwitch(isOn: $model.settings.enabled)
                 }
             }
             Card {
                 Row("Quiet hours", "Only urgent ones come through; the rest wait for the summary") {
-                    Toggle("", isOn: $model.settings.quietEnabled).labelsHidden()
+                    DSSwitch(isOn: $model.settings.quietEnabled)
                 }
                 Divider().overlay(DS.line)
                 HStack(spacing: 8) {
@@ -96,7 +121,7 @@ struct SettingsView: View {
             .disabled(!model.settings.enabled)
             Card {
                 Row("Daily summary", "Which account to use first, overnight swaps, today's resets") {
-                    Toggle("", isOn: $model.settings.summaryEnabled).labelsHidden()
+                    DSSwitch(isOn: $model.settings.summaryEnabled)
                 }
                 Divider().overlay(DS.line)
                 HStack(spacing: 8) {
@@ -132,8 +157,10 @@ struct SettingsView: View {
 
     private var characters: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Pick a character for each account. It shows in the menu bar and the panel.")
-                .font(DS.font(11.5, .medium)).foregroundStyle(DS.muted)
+            if !page {
+                Text("Pick a character for each account. It shows in the menu bar and the panel.")
+                    .font(DS.font(11.5, .medium)).foregroundStyle(DS.muted)
+            }
             if let s = model.status {
                 Card(spacing: 0) {
                     let aliases = Rules.sortedAccounts(s).map(\.alias)
@@ -192,8 +219,9 @@ struct SettingsView: View {
                         .fixedSize()
                 }
                 Divider().overlay(DS.line)
-                Row("Battery meter", model.menuMeter ? "Shows the week left, draining like a battery" : "Shows the week used as a number") {
-                    Toggle("", isOn: $model.menuMeter).labelsHidden()
+                Row("Menu bar shows", model.menuMeter ? "The week left, as a % and a draining meter" : "The week used, as a %") {
+                    Segmented(options: [(true, "Week left"), (false, "Week used")], selection: $model.menuMeter, height: 26, track: DS.row)
+                        .fixedSize()
                 }
             }
             Card {
@@ -204,7 +232,7 @@ struct SettingsView: View {
             }
             Card {
                 Row("Open at login", nil) {
-                    Toggle("", isOn: $login).labelsHidden()
+                    DSSwitch(isOn: $login)
                         .onChange(of: login) { _, v in if v != model.launchAtLogin { model.launchAtLogin = v } }
                 }
             }
@@ -284,8 +312,21 @@ struct SmallButton: View {
 /// Minutes after midnight, edited as a time.
 struct TimeField: View {
     @Binding var minutes: Int
+    @Environment(\.motionOff) private var picture
 
     var body: some View {
+        // A picture of the page can't draw the system time field: the time as text.
+        if picture {
+            Text(String(format: "%02d:%02d", minutes / 60, minutes % 60)).font(DS.font(12, .bold)).monospacedDigit()
+                .padding(.horizontal, 8).frame(height: 22)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(.white))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(DS.line))
+        } else {
+            picker
+        }
+    }
+
+    private var picker: some View {
         DatePicker("", selection: Binding(
             get: { Calendar.current.date(bySettingHour: minutes / 60, minute: minutes % 60, second: 0, of: Date()) ?? Date() },
             set: { d in

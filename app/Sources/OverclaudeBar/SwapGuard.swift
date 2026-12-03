@@ -16,7 +16,9 @@ enum SwapGuard {
     /// timeout the process and every process under it (ssh, cswap, jq) are stopped
     /// by PID and the call returns what it has.
     static func run(_ args: [String], timeout: TimeInterval = 60) async throws -> Data {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+        // Debug: with actions off, anything that changes something is printed, not run.
+        if dryRun && !isRead(args) { return dryRunResult(args) }
+        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
             let p = Process()
             p.executableURL = URL(fileURLWithPath: binary)
             p.arguments = args
@@ -54,6 +56,73 @@ enum SwapGuard {
                 finish(data.isEmpty ? .failure(Failure(description: "swap-guard timed out after \(Int(timeout)) s")) : .success(data))
             }
         }
+    }
+
+    // MARK: actions off (debug)
+
+    /// `--actions-dry-run` or HUDDLE_ACTIONS_DRY_RUN=1: every call that would change
+    /// something (switch an account, start a login, turn a switch on or off, open
+    /// Terminal) prints what it would run and does nothing. Reads still run.
+    static let dryRun: Bool = CommandLine.arguments.contains("--actions-dry-run")
+        || CommandLine.arguments.contains("--actions-selftest")
+        || ProcessInfo.processInfo.environment["HUDDLE_ACTIONS_DRY_RUN"] == "1"
+
+    /// The calls that only read: allowed with actions off. Everything else is denied.
+    static func isRead(_ a: [String]) -> Bool {
+        switch a.first ?? "" {
+        case "fleet": return a.count >= 2 && a[1] == "status"
+        case "usage-history", "insights", "preflight": return true
+        case "burn": return !a.contains("fix")
+        case "auto": return a.count == 2 && a[1] == "status" || a == ["auto", "instant", "status"]
+        case "checkpoint", "burn-guard": return a.count == 2 && a[1] == "status"
+        default: return false
+        }
+    }
+
+    /// What a denied call answers with actions off: what the real one would say had it worked.
+    static func dryRunResult(_ a: [String]) -> Data {
+        let line = "DRY RUN (not run): swap-guard " + a.map { $0.contains(" ") ? "'\($0)'" : $0 }.joined(separator: " ")
+        print(line); fflush(stdout)
+        let value: (String) -> String? = { flag in a.firstIndex(of: flag).flatMap { $0 + 1 < a.count ? a[$0 + 1] : nil } }
+        let json: String
+        switch (a.first ?? "", a.count > 1 ? a[1] : "") {
+        case ("fleet", "move"):
+            json = #"{"switched":true,"from":"\#(value("--expect") ?? "")","to":"\#(value("--to") ?? "")","dryRun":true}"#
+        case ("login", _): json = #"{"error":"dry-run","detail":"actions are off (--actions-dry-run); nothing was started"}"#
+        case ("auto", "install"): json = #"{"installed":true,"dryRun":true}"#
+        case ("auto", "uninstall"): json = #"{"uninstalled":true,"dryRun":true}"#
+        case ("auto", "instant"): json = #"{"instantSwap":\#(a.count > 2 && a[2] == "on")}"#
+        case ("checkpoint", _): json = #"{"checkpoint":\#(a.count > 1 && a[1] == "on")}"#
+        case ("burn-guard", _): json = #"{"burnGuard":\#(a.count > 1 && a[1] == "on")}"#
+        default: json = #"{"dryRun":true}"#
+        }
+        return Data(json.utf8)
+    }
+
+    /// Opens Terminal and runs `command` there (a login that needs the user at a prompt).
+    static func openInTerminal(_ command: String) {
+        if dryRun { print("DRY RUN (not run): open Terminal with: \(command)"); fflush(stdout); return }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("huddle-\(UUID().uuidString.prefix(8)).command")
+        let script = "#!/bin/zsh -l\n\(command)\necho\necho 'Done. You can close this window.'\n"
+        guard (try? script.write(to: dir, atomically: true, encoding: .utf8)) != nil else { return }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        p.arguments = ["-a", "Terminal", dir.path]
+        try? p.run()
+    }
+
+    /// `preflight <email>` on this Mac: whether a switch there may go ahead, and why not.
+    struct Preflight: Decodable {
+        let verdict: String?
+        let detail: String?
+        let busy: [BusySession]?
+        struct BusySession: Decodable { let status: String? }
+    }
+
+    static func preflight(_ target: String) async -> Preflight? {
+        guard let d = try? await run(["preflight", target], timeout: 40) else { return nil }
+        return try? JSONDecoder().decode(Preflight.self, from: d)
     }
 
     /// The output gathered so far and whether the call has returned, under a lock.

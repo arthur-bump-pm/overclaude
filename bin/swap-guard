@@ -120,7 +120,8 @@ usage: swap-guard <subcommand> [args]
   codex-route                     read-only Claude-first automatic routing decision
   spend [--days N]                API-price value of your usage (by model/account/session/day) vs plan cost
   burn [--days N] [--text] [--fresh]  where the usage goes on every Mac (project, branch, kind of work,
-                                  model, costliest sessions) and what wastes it
+                                  model, costliest sessions) and what wastes it; what 1% of a week
+                                  is per model, week by week (--days up to 90)
   codex-review [--dir D] [--model M] [--effort E] [--schema F] [--timeout S] [--raw] <prompt> [--stdin < input]
                                   cross-family second opinion: read-only, ephemeral `codex exec`
   schedule-kill <pid>             phase-2 stub
@@ -1200,7 +1201,10 @@ for j in "$HOME"/.claude/sessions/*.json; do
   jq -r 'select((.sessionId // "") != "" and (.name // "") != "") | "L\t\(.sessionId)\t\(.name | gsub("[\t\r\n]"; " "))"' "$j" 2>/dev/null
 done >> "$info"
 rm -f "${list:?}" "${todo:?}" "${keys:?}"
-grep -E ' - INFO - (Switched from account [0-9]+ to [0-9]+|Added account [0-9]+:)' "$SR/claude-swap.log" 2>/dev/null |
+# Every rotation, oldest first (as burn reads them): the newest file alone can start
+# days into the period, which charged everything before it to one account.
+swlogs() { for i in 9 8 7 6 5 4 3 2 1; do [ -f "$SR/claude-swap.log.$i" ] && cat "$SR/claude-swap.log.$i"; done; cat "$SR/claude-swap.log"; }
+swlogs 2>/dev/null | grep -E ' - INFO - (Switched from account [0-9]+ to [0-9]+|Added account [0-9]+:)' |
   while IFS= read -r a; do
     d=$(printf '%s' "$a" | cut -c1-19)
     to=$(printf '%s' "$a" | sed -nE 's/.*(Switched from account [0-9]+ to |Added account )([0-9]+).*/\2/p')
@@ -1210,7 +1214,7 @@ grep -E ' - INFO - (Switched from account [0-9]+ to [0-9]+|Added account [0-9]+:
   done | sort -n > "$sw"
 # Before the first logged switch: the account that switch left (or, with no switch
 # logged at all, the one active now).
-first=$(grep -m1 -E ' - INFO - Switched from account [0-9]+ to [0-9]+' "$SR/claude-swap.log" 2>/dev/null | sed -nE 's/.*Switched from account ([0-9]+) to.*/\1/p')
+first=$(swlogs 2>/dev/null | grep -m1 -E ' - INFO - Switched from account [0-9]+ to [0-9]+' | sed -nE 's/.*Switched from account ([0-9]+) to.*/\1/p')
 [ -n "$first" ] || first=$(jq -r '.activeAccountNumber // empty' "$SR/sequence.json" 2>/dev/null)
 if [ -n "$first" ]; then
   em=$(jq -r --arg n "$first" '.accounts[$n].email // empty' "$SR/sequence.json" 2>/dev/null)
@@ -1277,10 +1281,15 @@ def record(account, identity, t, minutes, pct):
         minutes = 10080
     readings[(account, identity, minutes, t)] = pct
 
-# API list prices per 1M tokens (input, cached input, output). Third-party listings
-# (Dec 2026); a model not listed here gets no dollar value.
-CODEX_PRICES = {"gpt-6.2-astra": (8.0, 0.40, 40.0), "gpt-6.1-sol": (2.0, 0.10, 10.0),
-                "gpt-6.1-terra": (1.0, 0.05, 5.0)}
+# API list prices per 1M tokens (input, cached input, output), standard tier, up to
+# 272K of context (developers.openai.com/api/docs/pricing, 2026-12-03). A model not
+# listed here gets no dollar value.
+CODEX_PRICES = {"gpt-6.2-astra": (8.0, 0.40, 40.0), "gpt-6.2-sol": (2.0, 0.10, 10.0),
+                "gpt-6.1-sol": (2.0, 0.10, 10.0), "gpt-6.1-terra": (1.0, 0.05, 5.0),
+                "gpt-6-astra": (10.0, 1.00, 50.0), "gpt-6-sol": (2.0, 0.20, 10.0),
+                "gpt-6-luna": (0.10, 0.01, 0.50), "gpt-5.6-sol": (5.0, 0.50, 30.0),
+                "gpt-5.6-terra": (2.0, 0.20, 12.0), "gpt-5.6-luna": (0.20, 0.02, 1.20),
+                "gpt-5.5": (5.0, 0.50, 30.0), "gpt-5.4": (2.50, 0.25, 15.0)}
 
 def codex_price(model):
     # Exact names only (a dated snapshot like gpt-6.1-sol-2026-11-01 counts too),
@@ -1668,8 +1677,11 @@ cat > "$ba" <<'AWK'
       if (rt[id] > 0) { rtc += c; rtn += rt[id] }
       if (fam(m[id]) == "fable") { fc += c; fn++ }
       hu[int(ts[id] / 3600) * 3600] += c
+      # Each hour's usage per model family and account (for what 1% of a week is per model).
+      yk = (int(ts[id] / 3600) * 3600) "\t" fam(m[id]) "\t" ac; yu[yk] += c; yt[yk] += ctx + o[id]; yo[yk] += o[id]
     }
     for (x in hu) printf "Q\t%s\t%.4f\n", x, hu[x]
+    for (x in yu) printf "Y\t%s\t%.4f\t%.0f\t%.0f\n", x, yu[x], yt[x], yo[x]
     printf "T\t%.4f\t%d\n", total, calls
     for (k in bu) printf "B\t%s\t%.4f\t%d\t%.0f\t%.0f\n", k, bu[k], bc[k], bx[k], bo[k]
     printf "W\tbig-context\t%.4f\t%d\t%.4f\t\n", hc, hn, hx
@@ -1832,7 +1844,7 @@ done
 # The week % readings, to learn what 1% of a week is worth in usage.
 jq -R -r --argjson cut "$start" 'fromjson? | select(type == "object" and (.ts | type) == "string" and .acct != null)
   | ((.ts | sub("\\.[0-9]+"; "") | try fromdateiso8601 catch 0)) as $t | select($t >= $cut)
-  | ["H", $t, .acct, (if .active == true then 1 else 0 end), (.w // ""), ((.resetsAt // "") | .[0:16])] | @tsv' "$SR/usage-history.jsonl" 2>/dev/null
+  | ["H", $t, .acct, (if .active == true then 1 else 0 end), (.w // ""), ((.resetsAt // "") | .[0:16]), (.fable // "")] | @tsv' "$SR/usage-history.jsonl" 2>/dev/null
 } | awk -v h="$HOME" 'BEGIN { FS = OFS = "\t"; gsub(/\/\/+/, "/", h); sub(/\/$/, "", h); n = length(h) }
   { for (i = 2; i <= NF; i++) if (index($i, h) == 1 && (length($i) == n || substr($i, n + 1, 1) == "/")) $i = "~" substr($i, n + 1); print }'
 echo END
@@ -1940,6 +1952,249 @@ cmd_burn_fix() {
   esac
 }
 
+# What 1% of a week is per model, over the read and week by week: the burn rows (Y:
+# each hour's usage per model family and account; H: the week and Fable % readings)
+# in, JSON out. Stdlib only.
+_burn_fit_py() {
+  cat <<'PYEOF'
+import datetime, json, math, os, random, sys
+# argv: raw file (mac TAB row...), window hours, week-series store ("" for none), save (1/0).
+# Y rows: hour, family, account, usd, tokens (context + output), output. H rows: t,
+# account, active, week %, resetsAt, Fable %. Fits, per model family, how much usage
+# moves an account's week by 1%: over the whole read, and week by week (to see whether
+# 1% of a week is worth the same over time).
+path, H = sys.argv[1], float(sys.argv[2])
+store = sys.argv[3] if len(sys.argv) > 3 else ""
+save = len(sys.argv) > 4 and sys.argv[4] == "1"
+FAMS = ["opus", "fable", "sonnet", "haiku"]
+MIN_USD, MIN_WIN, MIN_N, MAX_SPREAD, BOOT, SAME = 300.0, 10, 20, 0.5, 200, 0.10
+use, tot, tok, out, rd = {}, {}, {}, {}, {}
+def num(s):
+    try:
+        v = float(s)
+        return v if math.isfinite(v) else None
+    except (TypeError, ValueError):
+        return None
+with open(path, encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        r = line.rstrip("\n").split("\t")
+        if len(r) >= 8 and r[1] == "Y":
+            h, f, a, u = num(r[2]), r[3], r[4], num(r[5])
+            if h is None or u is None: continue
+            k = (h, f); d = use.setdefault(a, {}); x = d.setdefault(k, [0.0, 0.0, 0.0])
+            x[0] += u; x[1] += num(r[6]) or 0; x[2] += num(r[7]) or 0
+            tot[f] = tot.get(f, 0.0) + u; tok[f] = tok.get(f, 0.0) + (num(r[6]) or 0); out[f] = out.get(f, 0.0) + (num(r[7]) or 0)
+        elif len(r) >= 7 and r[1] == "H":
+            t, w = num(r[2]), num(r[5])
+            if t is None or w is None or not r[3]: continue
+            fv = num(r[7]) if len(r) >= 8 else None
+            rd.setdefault(r[3], {})[t] = (t, w, fv, r[6])
+for a in use:  # each account's hours, sorted once
+    use[a] = sorted((h, f, x) for (h, f), x in use[a].items())
+def usage(a, t0, t1):
+    v = {}
+    for h, f, x in use.get(a, ()):
+        if t0 < h + 1800 <= t1:
+            y = v.setdefault(f, [0.0, 0.0, 0.0])
+            for i in range(3): y[i] += x[i]
+    return v
+def windows(idx):
+    # From each reading to the first one at least H hours on, in the same week, the
+    # reading not falling, under 100%, at most 2H apart; windows do not overlap.
+    W = []
+    for a in sorted(rd):
+        rs = sorted(r for r in rd[a].values() if r[idx] is not None); i = 0
+        while i < len(rs) - 1:
+            t0, r0 = rs[i][0], rs[i]; j = i + 1
+            while j < len(rs) and rs[j][0] - t0 < H * 3600 and rs[j][3] == r0[3]: j += 1
+            if j >= len(rs): break
+            r1 = rs[j]
+            if r1[3] == r0[3] and r1[idx] >= r0[idx] and r1[idx] < 100 and r1[0] - t0 <= 2 * H * 3600:
+                W.append({"v": usage(a, t0, r1[0]), "d": r1[idx] - r0[idx], "t": t0, "reset": r0[3][:10]})
+            i = j
+    return W
+def solve(X, y, cols):
+    # Least squares through the origin on the given columns (normal equations).
+    k = len(cols)
+    A = [[sum(x[cols[p]] * x[cols[q]] for x in X) for q in range(k)] for p in range(k)]
+    b = [sum(x[cols[p]] * yy for x, yy in zip(X, y)) for p in range(k)]
+    for c in range(k):
+        piv = max(range(c, k), key=lambda r: abs(A[r][c]))
+        if abs(A[piv][c]) < 1e-12: return None
+        A[c], A[piv] = A[piv], A[c]; b[c], b[piv] = b[piv], b[c]
+        for r in range(k):
+            if r != c:
+                m = A[r][c] / A[c][c]
+                A[r] = [A[r][q] - m * A[c][q] for q in range(k)]; b[r] -= m * b[c]
+    return [b[c] / A[c][c] for c in range(k)]
+def nnls(X, y, k):
+    # Non-negative least squares, exactly, by trying every set of columns (k <= 4).
+    best, bestr = [0.0] * k, sum(v * v for v in y)
+    for mask in range(1, 1 << k):
+        cols = [c for c in range(k) if mask >> c & 1]
+        s = solve(X, y, cols)
+        if s is None or min(s) <= 0: continue
+        co = [0.0] * k
+        for c, v in zip(cols, s): co[c] = v
+        res = sum((yy - sum(co[c] * x[c] for c in range(k))) ** 2 for x, yy in zip(X, y))
+        if res < bestr - 1e-12: best, bestr = co, res
+    return best, bestr
+def r2(y, res):
+    if len(y) < 2 or res is None: return None
+    m = sum(y) / len(y); st = sum((v - m) ** 2 for v in y)
+    return None if st <= 0 else 1 - res / st
+def pct(v, p):
+    v = sorted(v); return v[int(round(p * (len(v) - 1)))] if v else None
+def fin(x, nd=4):
+    return round(x, nd) if x is not None and math.isfinite(x) else None
+def per(rate, n, d):  # usd per 1% → tokens per 1%, by the tokens per dollar of that use
+    return fin(rate * n / d, 0) if rate is not None and math.isfinite(rate) and d > 0 else None
+def rate(f, pp, lo, hi, n, why, ut):
+    # ut: (usd, tokens, output) of that model, to turn dollars into tokens.
+    ok = why is None and pp is not None and lo is not None and hi is not None and math.isfinite(hi) and n >= MIN_N and (hi - lo) / pp <= MAX_SPREAD
+    if why is None and not ok: why = "too uncertain yet"
+    d = {"model": f, "measured": ok, "usdPerPct": fin(pp, 2), "lo": fin(lo, 2), "hi": fin(hi, 2),
+         "tokensPerPct": per(pp, ut[1], ut[0]), "tokensLo": per(lo, ut[1], ut[0]), "tokensHi": per(hi, ut[1], ut[0]),
+         "outPerPct": per(pp, ut[2], ut[0]), "windows": n, "usd": fin(ut[0], 2)}
+    if not ok: d["reason"] = why
+    return d
+def fitset(W, rng, ut_of, known=None):
+    # The per-model fit (with a bootstrap range) and one pooled rate over the windows W.
+    # known: rates from the whole read, to take out the part of each rise due to a model
+    # used too little in W to fit (else the fitted models would absorb it).
+    inwin = {f: sum(w["v"].get(f, [0])[0] for w in W) for f in FAMS}
+    nwin = {f: sum(1 for w in W if w["v"].get(f, [0])[0] > 0) for f in FAMS}
+    fit = [f for f in FAMS if inwin[f] >= MIN_USD and nwin[f] >= MIN_WIN]
+    X = [[w["v"].get(f, [0])[0] for f in fit] for w in W]
+    y = [w["d"] - sum(w["v"].get(f, [0])[0] / r for f, r in (known or {}).items() if f not in fit and r > 0) for w in W]
+    coef, res = nnls(X, y, len(fit)) if fit else ([], None)
+    boots = []
+    if fit and len(W) >= 2:
+        for _ in range(BOOT):
+            idx = [rng.randrange(len(W)) for _ in W]
+            boots.append(nnls([X[i] for i in idx], [y[i] for i in idx], len(fit))[0])
+    models = {}
+    for f in FAMS:
+        ut = ut_of(f)
+        if ut[0] <= 0: continue
+        if f not in fit:
+            models[f] = rate(f, None, None, None, nwin[f], "not enough use yet", ut); continue
+        c = fit.index(f); b = coef[c]
+        inv = [1 / bb[c] if bb[c] > 0 else math.inf for bb in boots]
+        models[f] = rate(f, 1 / b if b > 0 else None, pct(inv, 0.1), pct(inv, 0.9), len(W), None if b > 0 else "too uncertain yet", ut)
+    # One rate for all of it: usage summed over every model (any mix).
+    s = [sum(v[0] for v in w["v"].values()) for w in W]; ss = sum(v * v for v in s); y = [w["d"] for w in W]
+    pooled, pr2 = None, None
+    if ss > 0 and len(W) >= 2:
+        k = sum(a * b for a, b in zip(s, y)) / ss
+        pr2 = r2(y, sum((b - k * a) ** 2 for a, b in zip(s, y)))
+        bs = []
+        for _ in range(BOOT):
+            idx = [rng.randrange(len(W)) for _ in W]
+            a2 = sum(s[i] * s[i] for i in idx); kb = sum(s[i] * y[i] for i in idx) / a2 if a2 > 0 else 0
+            bs.append(1 / kb if kb > 0 else math.inf)
+        lo, hi = pct(bs, 0.1), pct(bs, 0.9)
+        pooled = {"usdPerPct": fin(1 / k, 2) if k > 0 else None, "lo": fin(lo, 2), "hi": fin(hi, 2)}
+    return models, (r2(y, res) if fit else None), pr2, pooled
+def fablefit(FW, rng, ut):
+    # The separate Fable limit: Fable usage over the rise of the Fable %.
+    if ut[0] <= 0: return None
+    FW = [(w["v"].get("fable", [0])[0], w["d"]) for w in FW]
+    FW = [(u, d) for u, d in FW if u > 0 or d > 0]
+    su, sd = sum(u for u, _ in FW), sum(d for _, d in FW)
+    if su >= MIN_USD and sum(1 for u, _ in FW if u > 0) >= MIN_WIN and sd > 0:
+        bs = []
+        for _ in range(BOOT):
+            idx = [rng.randrange(len(FW)) for _ in FW]
+            a, b = sum(FW[i][0] for i in idx), sum(FW[i][1] for i in idx)
+            bs.append(a / b if b > 0 else math.inf)
+        d = rate("fable", su / sd, pct(bs, 0.1), pct(bs, 0.9), len(FW), None, ut)
+    else:
+        d = rate("fable", None, None, None, len(FW), "not enough use yet", ut)
+    d.pop("model", None)
+    return d
+def wsum(W, f):  # (usd, tokens, output) of one model over the windows W
+    x = [0.0, 0.0, 0.0]
+    for w in W:
+        for i, v in enumerate(w["v"].get(f, [0, 0, 0])): x[i] += v
+    return x
+def monday(t):
+    d = datetime.datetime.fromtimestamp(t, datetime.timezone.utc).date()
+    return (d - datetime.timedelta(days=d.weekday())).isoformat()
+W, FW = windows(1), windows(2)
+whole = lambda f: (tot.get(f, 0.0), tok.get(f, 0.0), out.get(f, 0.0))
+models, fitR2, pooledR2, pooled = fitset(W, random.Random(20261203), whole)
+fableLimit = fablefit(FW, random.Random(20261204), whole("fable"))
+# Week by week (the UTC week each window starts in): is 1% worth the same over time?
+weeks = sorted(set(monday(w["t"]) for w in W) | set(monday(w["t"]) for w in FW))
+series = []
+for wk in weeks:
+    ww = [w for w in W if monday(w["t"]) == wk]; fw = [w for w in FW if monday(w["t"]) == wk]
+    known = {f: d["usdPerPct"] for f, d in models.items() if d.get("measured") and d.get("usdPerPct")}
+    m, _, _, pl = fitset(ww, random.Random(wk), lambda f: wsum(ww, f), known)
+    e = {"weekStart": wk, "windows": len(ww), "resets": sorted(set(w["reset"] for w in ww)), "pooled": pl,
+         "fableLimit": fablefit(fw, random.Random(wk + "f"), wsum(fw, "fable"))}
+    for f, d in m.items():
+        e[f] = {k: d[k] for k in ("usdPerPct", "lo", "hi", "tokensPerPct", "tokensLo", "tokensHi", "outPerPct", "measured", "windows")}
+    series.append(e)
+# The series is kept (week-series.json), so weeks older than this read still show; a
+# week read again replaces the kept one unless the new read saw fewer of its windows.
+kept = {}
+if store:
+    try:
+        with open(store, encoding="utf-8") as fh:
+            for e in json.load(fh):
+                if isinstance(e, dict) and isinstance(e.get("weekStart"), str): kept[e["weekStart"]] = e
+    except (OSError, ValueError):
+        pass
+for e in series:
+    if e["weekStart"] not in kept or e["windows"] >= (kept[e["weekStart"]].get("windows") or 0): kept[e["weekStart"]] = e
+series = [kept[k] for k in sorted(kept)][-26:]
+if store and save:
+    try:
+        tmp = store + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as fh: json.dump(series, fh, allow_nan=False, separators=(",", ":"))
+        os.replace(tmp, store)
+    except (OSError, ValueError):
+        pass
+def label(wk):
+    d = datetime.date.fromisoformat(wk); return "%d %s" % (d.day, d.strftime("%b"))
+def verdict(series):
+    # The latest measured week against the weeks before it, in tokens per 1% (prices
+    # can be corrected; tokens cannot): changed when it moved 10% or more and its range
+    # misses the earlier weeks' (median) range.
+    per_model, early = [], None
+    for f in ("opus", "fable", "sonnet", "haiku"):
+        ok = [e for e in series if (e.get(f) or {}).get("measured") and (e[f].get("tokensPerPct") or 0) > 0]
+        if not ok: continue
+        if len(ok) < 2:
+            early = early or len(ok); continue
+        last, before = ok[-1], ok[:-1]
+        def med(k):
+            v = sorted(e[f].get(k) or 0 for e in before); n = len(v)
+            return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
+        base = med("tokensPerPct"); blo, bhi = med("tokensLo"), med("tokensHi")
+        ch = last[f]["tokensPerPct"] / base - 1 if base > 0 else 0
+        miss = (last[f].get("tokensHi") or 0) < blo or (last[f].get("tokensLo") or 0) > bhi
+        per_model.append({"model": f, "change": round(ch, 3), "state": "changed" if abs(ch) >= SAME and miss else "same",
+                          "week": last["weekStart"], "since": before[-1]["weekStart"] if len(before) == 1 else None, "weeks": len(ok)})
+    if not per_model:
+        n = len([e for e in series if e.get("windows")])
+        return {"state": "early", "text": "Too early to tell (%d week%s of readings)" % (n, "" if n == 1 else "s"), "byModel": []}
+    moved = [p for p in per_model if p["state"] == "changed"]
+    if not moved:
+        return {"state": "same", "text": "Same as before (%d weeks of readings)" % max(p["weeks"] for p in per_model), "byModel": per_model}
+    p = moved[0]
+    than = "in the week of %s" % label(p["since"]) if p["since"] else "in the weeks before"
+    text = "1%% of a week now buys about %d%% %s %s than %s" % (round(abs(p["change"]) * 100), "less" if p["change"] < 0 else "more",
+                                                             p["model"].capitalize(), than)
+    return {"state": "changed", "text": text, "byModel": per_model}
+print(json.dumps({"byModel": [models[f] for f in FAMS if f in models], "fableLimit": fableLimit, "fitR2": fin(fitR2, 3),
+                  "pooledR2": fin(pooledR2, 3), "pooled": pooled, "windowHours": H if H != int(H) else int(H), "windows": len(W),
+                  "series": series, "verdict": verdict(series)}, allow_nan=False, separators=(",", ":")))
+PYEOF
+}
+
 # burn [--days N] [--cached|--fresh] [--text]: where the usage goes, on every Mac —
 # by project, branch, kind of work and model, the costliest sessions, and the waste
 # checks (cached for 10 min in cache/burn.N.json while every Mac answered).
@@ -1957,7 +2212,7 @@ cmd_burn() {
     shift
   done
   case "$days" in ''|*[!0-9]*) echo "burn: --days must be a whole number" >&2; return 2;; esac
-  [ "$days" -ge 1 ] && [ "$days" -le 60 ] || days=14
+  [ "$days" -ge 1 ] && [ "$days" -le 90 ] || days=14
   cache="$STATE_ROOT/cache/burn.$days.json"
   if [ -f "$cache" ] && jq -e --argjson d "$days" '.days == $d and .codexSchema == 4' "$cache" >/dev/null 2>&1; then
     if [ "$cached" -eq 1 ] || { [ "$fresh" -eq 0 ] && [ -z "$(find "$cache" -mmin +10 2>/dev/null)" ] \
@@ -2019,7 +2274,32 @@ cmd_burn() {
         if ((a in pt) && $8 == pr[a] && $7 + 0 >= pw[a] && $7 + 0 < 100 && t - pt[a] <= 21600) { dw[a] += $7 - pw[a]; du[a] += cum[a] - pc[a] }
         pt[a] = t; pw[a] = $7 + 0; pr[a] = $8; pc[a] = cum[a] }
       END { for (a in dw) printf "%s\t%.2f\t%.2f\n", a, dw[a], du[a] }')"
-  printf '%s' "$raw" | jq -R -s -c --argjson days "$days" --argjson now "$(date +%s)" --arg cal "$cal" '
+  # The same, per model: a fit over 3-hour windows of the readings (python3; without
+  # it the pooled figure above still stands). Each fresh read is kept in
+  # calibration.jsonl (one per day per range) so the figures can be followed over time.
+  local pm=null fitf hj='[]' cal_log="$STATE_ROOT/calibration.jsonl" rec whole=1
+  printf '%s' "$raw" | grep -q "^[^	]*	X$" && whole=0
+  if command -v python3 >/dev/null 2>&1 && fitf="$(mktemp "${TMPDIR:-/tmp}/oc-burn-fit.XXXXXX")"; then
+    printf '%s' "$raw" > "$fitf"
+    # The week-by-week series is kept in week-series.json (only from reads every Mac answered).
+    pm="$(python3 -I -c "$(_burn_fit_py)" "$fitf" 3 "$STATE_ROOT/week-series.json" "$whole" 2>/dev/null)"
+    rm -f "$fitf"
+    printf '%s' "$pm" | jq -e 'type == "object" and (.byModel | type == "array")' >/dev/null 2>&1 || pm=null
+  fi
+  if [ "$pm" != null ] && [ "$whole" = 1 ]; then
+    rec="$(jq -cn --argjson p "$pm" --argjson d "$days" --arg day "$(date +%F)" --argjson now "$(date +%s)" '
+      {day: $day, ts: $now, days: $d, windows: $p.windows,
+       byModel: [$p.byModel[] | {model, measured, usdPerPct, lo, hi, tokensPerPct, outPerPct}],
+       fableLimit: ($p.fableLimit | if . then {measured, usdPerPct, lo, hi, tokensPerPct} else null end)}' 2>/dev/null)"
+    if [ -n "$rec" ]; then
+      { [ -f "$cal_log" ] && jq -cR --arg day "$(date +%F)" --argjson d "$days" 'fromjson? | select(type == "object" and (.day != $day or .days != $d))' "$cal_log" 2>/dev/null
+        printf '%s\n' "$rec"; } | tail -n 400 > "$cal_log.tmp.$$" && mv "$cal_log.tmp.$$" "$cal_log"
+      rm -f "$cal_log.tmp.$$"
+    fi
+  fi
+  [ -f "$cal_log" ] && hj="$(jq -cR -s --argjson d "$days" '[split("\n")[] | fromjson? | select(type == "object" and .days == $d)] | .[-60:]' "$cal_log" 2>/dev/null)"
+  printf '%s' "$hj" | jq -e 'type == "array"' >/dev/null 2>&1 || hj='[]'
+  printf '%s' "$raw" | jq -R -s -c --argjson days "$days" --argjson now "$(date +%s)" --arg cal "$cal" --argjson pm "$pm" --argjson hist "$hj" '
     def num: tonumber? // 0;
     def top($k): sort_by(-.usd) | .[:$k];
     def sumrows: {usd: (map(.usd) | add // 0), calls: (map(.calls) | add // 0), ctx: (map(.ctx) | add // 0), out: (map(.out) | add // 0)}
@@ -2083,7 +2363,9 @@ cmd_burn() {
      week: ($cal | split("\n") | map(select(. != "") | split("\t") | {acct: .[0], pct: (.[1] | num), usd: (.[2] | num)})
         | map(select(.pct > 0) | . + {usdPerPct: (.usd / .pct)}) as $a
         | ([$a[] | select(.pct >= 10 and .usd > 0)]) as $ok
-        | {accounts: $a, usdPerPct: (if ($ok | length) > 0 and ([$ok[].pct] | add) > 0 then (([$ok[].usd] | add) / ([$ok[].pct] | add)) else null end)})}' > "$cache.tmp.$$" 2>/dev/null
+        | {accounts: $a, usdPerPct: (if ($ok | length) > 0 and ([$ok[].pct] | add) > 0 then (([$ok[].usd] | add) / ([$ok[].pct] | add)) else null end)}
+        # Per model (tokens = context + output, as in byModel) and the separate Fable limit.
+        | . + (if $pm then ($pm | {byModel, fableLimit, fitR2, pooledR2, pooled, windowHours, windows, series, verdict}) else {} end) + {history: $hist})}' > "$cache.tmp.$$" 2>/dev/null
   if jq -e '.macs' "$cache.tmp.$$" >/dev/null 2>&1; then mv "$cache.tmp.$$" "$cache"; _burn_out "$cache" "$text"
   else rm -f "${cache:?}.tmp.$$"; echo '{"error":"burn-failed"}'; return 1; fi
 }
@@ -2100,6 +2382,15 @@ _burn_out() { # _burn_out <json file> <text 0|1>
     | def wk: if $pp then ((. / $pp / 100 * 10 | round) / 10 | tostring) + " wk" else "" end;
     "Usage burn, last \(.days) days, \(.macs | map(.name + (if .answered then "" else " (not answering)" end)) | join(", ")): \($t | usd) at API prices, \(.calls) calls",
       (if $pp then "That is \(($t / $pp / 100 * 10 | round) / 10) weeks of one account (1% of a week = \($pp | usd), measured on \(.week.accounts | length) accounts from the week % readings)" else "Not enough week % readings yet to turn this into account-weeks" end),
+      (def cap: (.[:1] | ascii_upcase) + .[1:];
+       def amt: if . >= 10 then "$" + (round | tostring) else "$" + ((. * 10 | round) / 10 | tostring) end;
+       ([.week.byModel[]? | select(.measured)]) as $m | ([.week.byModel[]? | select(.measured | not) | .model | cap]) as $n
+       | if ($m | length) > 0 then "1% of a week ≈ " + ($m | map("\(.usdPerPct | amt) of \(.model | cap)" + (if .tokensPerPct then " (≈ \(.tokensPerPct | k) tokens)" else "" end)) | join(" · "))
+           + (if ($n | length) > 0 then "; \($n | join(", ")): not enough use yet" else "" end) else empty end),
+      (def amt: if . >= 10 then "$" + (round | tostring) else "$" + ((. * 10 | round) / 10 | tostring) end;
+       .week.fableLimit // {} | select(.measured == true)
+       | "1% of the Fable limit ≈ \(.usdPerPct | amt) of Fable" + (if .tokensPerPct then " (≈ \(.tokensPerPct | k) tokens)" else "" end) + "; tokens = context + output"),
+      (.week.verdict.text // empty | "Week by week: " + .),
       "",
       "By project",
       (.byProject[:10][] | "  " + (.usd | usd | lpad(9)) + "  " + (.usd | pct($t) | lpad(4)) + "  " + (.usd | wk | lpad(7)) + "  avg context " + (.avgCtx | k | lpad(5)) + "  " + .name,
@@ -5801,6 +6092,15 @@ _art_link() { # _art_link <old url|id> <new url|id> — record that <new> republ
   jq -cn --arg f "$from" --arg t "$to" '{linked:{from:$f, to:$t}}'
 }
 
+# _swap_logs — cswap's switch log with every rotation, oldest first (the newest file
+# alone can start days into a period and leave earlier switches unseen).
+_swap_logs() {
+  local i
+  for i in 9 8 7 6 5 4 3 2 1; do [ -f "$STATE_ROOT/claude-swap.log.$i" ] && cat "$STATE_ROOT/claude-swap.log.$i"; done 2>/dev/null
+  cat "$STATE_ROOT/claude-swap.log" 2>/dev/null
+  return 0
+}
+
 # _art_backfill — add artifacts published before the hook existed, from every
 # transcript. The owner is inferred from cswap's switch log (the account active at
 # publish time) and marked inferred:true; entries already indexed are skipped.
@@ -5808,7 +6108,7 @@ _art_backfill() {
   local tmp sw added f
   tmp="$(mktemp)"; sw="$(mktemp)"
   # cswap log lines: "2026-07-19 20:18:40,385 - INFO - Switched from account 2 to 1" (local time)
-  grep -E ' - INFO - (Switched from account [0-9]+ to [0-9]+|Added account [0-9]+)' "$STATE_ROOT/claude-swap.log" 2>/dev/null |
+  _swap_logs | grep -E ' - INFO - (Switched from account [0-9]+ to [0-9]+|Added account [0-9]+)' |
     while IFS= read -r l; do
       local d to e
       d="$(printf '%s' "$l" | cut -c1-19)"
@@ -6524,19 +6824,20 @@ cmd_route_guard() { exit 0; }
 # a cache keyed by path and re-extracted only when the file changes (a week of logs
 # is hundreds of MB). Streaming writes repeat one message.id per content block, so
 # rows are de-duplicated by id. Prices: Anthropic API list prices per million tokens,
-# retrieved 2026-10-09 from platform.claude.com/docs/en/about-claude/pricing.
+# retrieved 2026-12-03 from platform.claude.com/docs/en/about-claude/pricing.
 # Accounts: each row is attributed to the account active at its timestamp (cswap's
 # switch log); plan cost comes from the account's rate-limit tier (Max 20x $200,
 # Max 5x $100, Pro $20 a month), overridable in ~/.claude-swap-backup/plans.json
 # as {"<slot>": <usd-per-month>}.
 SPEND_DIR="$STATE_ROOT/cache/spend"
-SPEND_PRICES_AS_OF="2026-10-09"
+SPEND_PRICES_AS_OF="2026-12-03"
 # USD per million tokens as "in out cw5 cw1h cr" for a model (awk function; shared by
 # spend and insights, and sent to other Macs inside the insights collector).
 SPEND_PRICE_AWK='
     function price(m, sp, tot,   r) {
       # returns "in out cw5 cw1h cr" USD per MTok
-      if (m ~ /(fable|mythos)-5-1/)        r = "10 50 12.5 20 0.25"
+      if (m ~ /(fable|mythos)-5-2([^0-9]|$)/) r = (sp == "fast") ? "16 80 20 32 0.40" : "8 40 10 16 0.20"
+      else if (m ~ /(fable|mythos)-5-1/)   r = "10 50 12.5 20 0.25"
       else if (m ~ /(fable|mythos)-5/)     r = "10 50 12.5 20 1.00"
       else if (m ~ /opus-5-5/)             r = (sp == "fast") ? "8 40 10 16 0.40" : "4 20 5 8 0.20"
       else if (m ~ /opus-5/)               r = (sp == "fast") ? "10 50 12.5 20 1.00" : "5 25 6.25 10 0.50"
@@ -6615,7 +6916,7 @@ cmd_spend() {
   # 2. Account timeline from cswap's switch log (local time), as "epoch slot".
   # "Added account N: email" (a login) activates N; "Added account N from <source>"
   # (token/import) does not, so only the colon form counts.
-  grep -E ' - INFO - (Switched from account [0-9]+ to [0-9]+|Added account [0-9]+:)' "$STATE_ROOT/claude-swap.log" 2>/dev/null |
+  _swap_logs | grep -E ' - INFO - (Switched from account [0-9]+ to [0-9]+|Added account [0-9]+:)' |
     while IFS= read -r a; do
       local d to e
       d="$(printf '%s' "$a" | cut -c1-19)"

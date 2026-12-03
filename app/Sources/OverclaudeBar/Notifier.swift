@@ -8,11 +8,13 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     static let shared = Notifier()
     weak var model: AppModel?
     var onOpen: (() -> Void)?
+    /// Opens the dashboard window (set by the app delegate).
+    var onOpenDashboard: (() -> Void)?
 
     func setUp() {
         let c = UNUserNotificationCenter.current()
         c.delegate = self
-        let move = UNNotificationAction(identifier: "move", title: "Move", options: [])
+        let move = UNNotificationAction(identifier: "move", title: "Move…", options: [.foreground])
         let later = UNNotificationAction(identifier: "later", title: "Later", options: [])
         c.setNotificationCategories([
             UNNotificationCategory(identifier: "move", actions: [move, later], intentIdentifiers: []),
@@ -67,12 +69,19 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         // Answer macOS right away; the move can take a while.
         completionHandler()
         Task { @MainActor in
-            if action == "move", let target, let mac, let to {
-                let ok = await self.model?.move(macTarget: target, mac: mac, to: to, expect: expect) ?? false
-                // The panel is closed: say how it went as a notification.
-                Notifier.post(Alert(key: "moved:\(target):\(Date().timeIntervalSince1970)", rule: .summary,
-                                    title: ok ? "\(mac) moved to \(to)" : "\(mac) didn't move",
-                                    body: ok ? "Undo is in the panel for 10 minutes." : (self.model?.toast ?? ""), at: Date()))
+            if action == "move", let target, let to {
+                // Never move straight from a notification: open the same confirm card
+                // the Accounts page uses, so every switch is confirmed once.
+                _ = mac; _ = expect
+                self.onOpenDashboard?()
+                // Launched cold from the notification: wait for the first reading.
+                for _ in 0..<60 where self.model?.status == nil { try? await Task.sleep(nanoseconds: 500_000_000) }
+                if let m = self.model, let s = m.status,
+                   let mm = s.allMacs.first(where: { $0.moveTarget == target }), let u = s.usage(alias: to) {
+                    m.renewing = nil
+                    m.show(.accounts)
+                    m.askMove(mm, to: u)
+                }
             } else if action == UNNotificationDefaultActionIdentifier {
                 self.onOpen?()
             }

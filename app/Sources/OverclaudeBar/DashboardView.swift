@@ -10,15 +10,10 @@ struct DashboardView: View {
     var scrolls = true
     /// The devices section: one card per account, or the accounts × Macs grid.
     @State private var byAccount = true
-    static let size = NSSize(width: 940, height: 720)
+    static let size = NSSize(width: 1120, height: 760)
+    /// Narrower than this, the sidebar shows icons only.
+    static let compactBelow: CGFloat = 800
 
-    /// Now = what to act on; History = how the past weeks went, across every Mac.
-    @State private var tab: Tab = {
-        CommandLine.arguments.contains("--dashboard-burn") ? .burn : CommandLine.arguments.contains("--dashboard-history") ? .history : .now
-    }()
-    enum Tab: String, CaseIterable { case now = "Now", history = "History", burn = "Burn" }
-    /// Which way the content slides when the tab changes (History is to the right).
-    @State private var slideFrom: Edge = .trailing
     /// When the window opened (the first read's timer counts from here).
     @State private var openedAt = Date()
 
@@ -30,48 +25,89 @@ struct DashboardView: View {
             page(fw).frame(width: fw)
         } else {
             GeometryReader { g in page(g.size.width) }
-                .frame(minWidth: 420, minHeight: 480)
+                .frame(minWidth: 640, minHeight: 480)
         }
     }
 
+    static func sidebarWidth(_ w: CGFloat) -> CGFloat { w < compactBelow ? 80 : 200 }
+
     private func page(_ w: CGFloat) -> some View {
-            VStack(spacing: 0) {
-                header(w)
-                Divider().overlay(DS.line)
-                if let s = model.status {
-                    let content = ZStack(alignment: .top) {
-                        switch tab {
-                        case .now:
-                            nowView(s, w).transition(tabTransition)
-                        case .history:
-                            HistoryView(model: model, width: w).transition(tabTransition)
-                        case .burn:
-                            BurnView(model: model, width: w).transition(tabTransition)
-                        }
-                    }
-                    if scrolls { ScrollView { content } } else { content }
-                } else if let err = model.error, !model.loading {
-                    ReadFailed(title: "Couldn't read your Macs", detail: err, retry: { Task { await model.refresh() } })
-                        .frame(maxWidth: 720)
-                        .padding(Space.page(w))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .transition(.opacity)
-                } else {
-                    ScrollView {
-                        FirstLoad(width: w, title: "Reading your Macs", since: openedAt, macs: [], tiles: 3)
-                            .padding(Space.page(w))
-                    }
-                    .transition(.opacity)
-                }
-            }
+        let cw = w - Self.sidebarWidth(w) - 1
+        return HStack(alignment: .top, spacing: 0) {
+            Sidebar(model: model, compact: w < Self.compactBelow)
+                .frame(width: Self.sidebarWidth(w))
+                .frame(maxHeight: .infinity, alignment: .top)
+            Rectangle().fill(DS.line).frame(width: 1).frame(maxHeight: .infinity)
+            content(cw)
+                .frame(width: cw)
+                .frame(maxHeight: .infinity, alignment: .top)
+        }
+        // A picture has no window height: the sidebar runs the page's full length.
+        .fixedSize(horizontal: false, vertical: fixedWidth != nil)
         .background(DS.canvas)
+        // Run under the transparent title bar, so the sidebar reaches the window's top
+        // edge (its own top padding leaves room for the window buttons).
+        .ignoresSafeArea(.container, edges: .top)
+        .overlay {
+            // The one confirm before a move, over the page.
+            if let r = model.pendingMove {
+                ZStack {
+                    Color.black.opacity(0.18).ignoresSafeArea().onTapGesture { if !r.running { animate(Motion.soft) { model.pendingMove = nil } } }
+                    MoveConfirmCard(model: model, req: r)
+                        .padding(.top, fixedWidth == nil ? 0 : 140)
+                        .frame(maxHeight: fixedWidth == nil ? .infinity : nil, alignment: .center)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: fixedWidth == nil ? .center : .top)
+                .transition(.opacity)
+            } else if let i = model.renewing {
+                ZStack {
+                    Color.black.opacity(0.18).ignoresSafeArea().onTapGesture { animate(Motion.soft) { model.renewing = nil } }
+                    RenewCard(model: model, issue: i)
+                        .padding(.top, fixedWidth == nil ? 0 : 140)
+                        .frame(maxHeight: fixedWidth == nil ? .infinity : nil, alignment: .center)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: fixedWidth == nil ? .center : .top)
+                .transition(.opacity)
+            }
+        }
+        .animation(Motion.soft, value: model.pendingMove?.id)
+        .animation(Motion.soft, value: model.renewing)
+        // After the overlay, so the confirm and renew cards get the page's ink and look too.
         .foregroundStyle(DS.ink)
         .environment(\.colorScheme, .light)
     }
 
-    private var tabTransition: AnyTransition {
-        .asymmetric(insertion: .opacity.combined(with: .offset(x: slideFrom == .trailing ? 14 : -14)),
-                    removal: .opacity.animation(.easeOut(duration: 0.1)))
+    @ViewBuilder private func content(_ w: CGFloat) -> some View {
+        if model.page == .settings {
+            // Settings doesn't need a reading of the Macs.
+            let v = SettingsView(model: model, page: true, width: w)
+            if scrolls { ScrollView { v } } else { v }
+        } else if let s = model.status {
+            let body = ZStack(alignment: .top) {
+                switch model.page {
+                case .now: nowView(s, w)
+                case .history: HistoryView(model: model, width: w)
+                case .burn: BurnView(model: model, width: w)
+                case .accounts: AccountsView(model: model, width: w)
+                case .settings: EmptyView()
+                }
+            }
+            .id(model.page)
+            .transition(.opacity.combined(with: .offset(y: 6)))
+            if scrolls { ScrollView { body } } else { body }
+        } else if let err = model.error, !model.loading {
+            ReadFailed(title: "Couldn't read your Macs", detail: err, retry: { Task { await model.refresh() } })
+                .frame(maxWidth: 720)
+                .padding(Space.page(w))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transition(.opacity)
+        } else {
+            ScrollView {
+                FirstLoad(width: w, title: "Reading your Macs", since: openedAt, macs: [], tiles: 3)
+                    .padding(Space.page(w))
+            }
+            .transition(.opacity)
+        }
     }
 
     /// Two side-by-side blocks when the window is wide enough, else stacked.
@@ -85,6 +121,7 @@ struct DashboardView: View {
 
     private func nowView(_ s: FleetStatus, _ w: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: Space.gutter) {
+            TabToolbar(leading: { PageTitle("Now") }, note: nowNote(s), reading: model.loading ? "Refreshing" : nil, since: nil)
             hero(s, w).arrive(0)
             Pair(width: w, lead: 0.6) {
                 DashCard(title: "Who runs out when", sub: lanesSub(s)) { lanes(s) }
@@ -100,50 +137,9 @@ struct DashboardView: View {
         .padding(Space.page(w))
     }
 
-    // MARK: header
-
-    private func header(_ w: CGFloat) -> some View {
-        HStack(spacing: 10) {
-            if w >= 560 { Text("Huddle").font(DS.font(15, .heavy)) }
-            Segmented(options: Tab.allCases.map { ($0, $0.rawValue) },
-                      selection: Binding(get: { tab }, set: { t in
-                          let order = Tab.allCases
-                          slideFrom = (order.firstIndex(of: t) ?? 0) > (order.firstIndex(of: tab) ?? 0) ? .trailing : .leading
-                          tab = t
-                          model.burnShown = t == .burn
-                          model.historyShown = t == .history
-                      }),
-                      look: .light, height: 26, fontSize: 12, track: DS.row) { t in
-                if t == .history { model.loadInsights() }
-                if t == .burn { model.loadBurn() }
-            }
-            Spacer()
-            if model.error != nil && model.status != nil && !model.loading {
-                // A refresh failed while older numbers are on screen: say so, don't just
-                // let "Updated" age.
-                HStack(spacing: 5) {
-                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10))
-                    Text(w >= 640 ? "Couldn't update · numbers from \(model.lastRead.map { Fmt.age(model.now.timeIntervalSince($0)) + " ago" } ?? "earlier")" : "Couldn't update")
-                }
-                .font(DS.font(11.5, .bold)).foregroundStyle(DS.warn)
-                .help(model.error ?? "")
-                .transition(.opacity)
-            } else if w >= 640 {
-                Text(model.lastRead.map { "Updated \(Fmt.age(model.now.timeIntervalSince($0)))" } ?? "")
-                    .font(DS.font(11.5, .semibold)).foregroundStyle(DS.muted)
-            }
-            Button { model.refreshAll() } label: {
-                HStack(spacing: 6) {
-                    SpinningIcon(name: "arrow.clockwise", spinning: model.loading || model.loadingInsights || model.loadingBurn, size: 10.5)
-                    Text("Refresh").font(DS.font(11.5, .bold))
-                }
-                .padding(.horizontal, 11).frame(height: 26)
-                .background(Capsule().fill(.white)).overlay(Capsule().strokeBorder(DS.line))
-            }
-            .buttonStyle(.press)
-        }
-        .padding(.leading, fixedWidth == nil ? 84 : Space.page(w)).padding(.trailing, Space.page(w)).frame(height: 48)
-        .background(DS.card)
+    private func nowNote(_ s: FleetStatus) -> String {
+        let open = s.allMacs.filter { $0.online != false }.count
+        return "\(Fmt.count(s.allMacs.count, "Mac")) · \(open) answering"
     }
 
     // MARK: hero
@@ -173,15 +169,16 @@ struct DashboardView: View {
                 if let sug = model.suggestion {
                     HStack(spacing: 10) {
                         Button {
-                            Task { await model.move(macTarget: sug.moveTarget, mac: sug.mac, to: sug.to) }
+                            // The same confirm card as the Accounts page.
+                            model.askSuggested(sug)
                         } label: {
-                            Text(model.moving != nil ? "Moving…" : "Move \(sug.mac) to \(sug.to)")
+                            Text(model.moving != nil ? "Moving…" : "Move \(sug.mac) to \(sug.to)…")
                                 .font(DS.font(12.5, .heavy)).foregroundStyle(.white)
                                 .padding(.horizontal, 16).frame(height: 32)
                                 .background(Capsule().fill(DS.button))
                                 .contentTransition(.opacity)
                         }
-                        .buttonStyle(.press).disabled(model.moving != nil)
+                        .buttonStyle(.press).disabled(model.moving != nil || model.pendingMove != nil)
                         Text(sug.why).font(DS.font(11.5, .medium)).foregroundStyle(DS.muted).lineLimit(2)
                     }
                     .padding(.top, 2)
@@ -335,56 +332,87 @@ struct DashboardView: View {
         return "Every account in use lasts to its reset"
     }
 
+    /// One row per account: the week used as a meter (the only filled bar), then a thin
+    /// calendar line for the next 7 days with its reset and, when it won't last, the
+    /// projected limit marked and labelled.
     private func lanes(_ s: FleetStatus) -> some View {
         let now = model.now
-        let span: TimeInterval = 7 * 86400
         let rows = Rules.sortedAccounts(s)
-        return VStack(alignment: .leading, spacing: 14) {
+        let lead: CGFloat = 190
+        return VStack(alignment: .leading, spacing: 12) {
             ForEach(rows) { u in
                 let c = model.character(u.alias)
                 let reset = u.resetsAt
                 let used = u.usesWindows ? u.codexWindow?.pct : u.sevenDay?.pct
                 let capped = (used ?? 0) >= 99
                 let out: Date? = capped ? now : (!u.usesWindows && u.sevenDay?.willLastToReset == false ? u.sevenDay?.projectedExhaustionAt?.date : nil)
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack {
+                HStack(alignment: .center, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text(u.title).font(DS.font(12, .bold)).lineLimit(1)
-                        Spacer()
-                        Text(laneNote(u, out: out, reset: reset, capped: capped)).font(DS.font(10.5, .semibold))
-                            .foregroundStyle(out != nil && !capped ? DS.bad : DS.muted)
+                        Meter(label: nil, used: used, pace: nil, tint: DS.main(c), big: false)
                     }
-                    GeometryReader { g in
-                        let x: (Date?) -> CGFloat = { d in
-                            guard let d else { return g.size.width }
-                            return CGFloat(min(1, max(0, d.timeIntervalSince(now) / span))) * g.size.width
-                        }
-                        let rx = x(reset)
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(DS.row).frame(width: g.size.width)
-                            if let out, let reset, out < reset {
-                                Capsule().fill(DS.main(c)).frame(width: max(8, x(out)))
-                                Capsule().fill(DS.bad.opacity(0.22)).frame(width: max(0, rx - x(out))).offset(x: x(out))
-                            } else if reset != nil {
-                                Capsule().fill(DS.main(c).opacity(0.9)).frame(width: max(8, rx))
-                            }
-                            if reset != nil {
-                                Circle().fill(.white).overlay(Circle().strokeBorder(DS.main(c), lineWidth: 2.5))
-                                    .frame(width: 13, height: 13).offset(x: max(0, rx - 6.5))
-                            }
-                        }
-                    }
-                    .frame(height: 13)
-                    .animation(Motion.fill, value: out)
-                    .animation(Motion.fill, value: reset)
+                    .frame(width: lead)
+                    timeline(c, reset: reset, out: out, capped: capped)
                 }
                 .help(laneNote(u, out: out, reset: reset, capped: capped)
                       + (u.isGrok ? "\n" + u.grokFreshness(now: now, checkedAt: s.checkedAt?.date) : ""))
             }
-            HStack {
-                Text("now"); Spacer(); Text("+3 days"); Spacer(); Text("+7 days")
+            HStack(spacing: 14) {
+                HStack(spacing: 10) {
+                    HStack(spacing: 4) { Circle().strokeBorder(DS.muted, lineWidth: 2).frame(width: 8, height: 8); Text("reset") }
+                    HStack(spacing: 4) { Circle().fill(DS.bad).frame(width: 7, height: 7); Text("projected limit") }
+                }
+                .frame(width: lead, alignment: .leading)
+                HStack { Text("now"); Spacer(); Text("+3 days"); Spacer(); Text("+7 days") }
             }
             .font(DS.font(10, .semibold)).foregroundStyle(DS.faint)
         }
+    }
+
+    /// The next 7 days as a thin line: day ticks, the reset (below the line) and the
+    /// projected limit (above it, red), with the stretch between them drawn red.
+    private func timeline(_ c: OverclaudeCore.Character, reset: Date?, out: Date?, capped: Bool) -> some View {
+        let now = model.now
+        let span: TimeInterval = 7 * 86400
+        return GeometryReader { g in
+            let w = g.size.width
+            let x: (Date) -> CGFloat = { d in CGFloat(min(1, max(0, d.timeIntervalSince(now) / span))) * w }
+            let mid: CGFloat = 19
+            ZStack(alignment: .topLeading) {
+                Rectangle().fill(DS.line).frame(width: w, height: 2).position(x: w / 2, y: mid)
+                ForEach(0..<8, id: \.self) { d in
+                    Rectangle().fill(DS.line).frame(width: 1, height: 6).position(x: min(w - 0.5, CGFloat(d) / 7 * w + 0.5), y: mid)
+                }
+                if let out, let reset, out < reset {
+                    // Empty from the limit to the reset.
+                    Rectangle().fill(DS.bad.opacity(0.45)).frame(width: max(2, x(reset) - x(out)), height: 2)
+                        .position(x: (x(out) + x(reset)) / 2, y: mid)
+                    Circle().fill(DS.bad).frame(width: 9, height: 9).position(x: max(4.5, x(out)), y: mid)
+                    laneLabel(capped ? "used up now" : "limit \(Fmt.when(out, now: now))", at: x(out), width: w, y: 6, color: DS.bad)
+                }
+                if let reset {
+                    Circle().fill(.white).overlay(Circle().strokeBorder(DS.main(c), lineWidth: 2.5))
+                        .frame(width: 11, height: 11).position(x: min(w - 5.5, max(5.5, x(reset))), y: mid)
+                    laneLabel("reset \(Fmt.when(reset, now: now))", at: x(reset), width: w, y: 32, color: DS.muted)
+                } else {
+                    laneLabel("reset unknown", at: w / 2, width: w, y: 32, color: DS.faint)
+                }
+            }
+        }
+        .frame(height: 38)
+        .animation(Motion.fill, value: out)
+        .animation(Motion.fill, value: reset)
+    }
+
+    /// A marker's label, kept inside the line's width (left-aligned near the start,
+    /// right-aligned near the end).
+    private func laneLabel(_ t: String, at x: CGFloat, width w: CGFloat, y: CGFloat, color: Color) -> some View {
+        let half: CGFloat = 70
+        let align: Alignment = x < half ? .leading : (x > w - half ? .trailing : .center)
+        let cx = align == .leading ? max(0, x - 4) + half : (align == .trailing ? min(w, x + 4) - half : x)
+        return Text(t).font(DS.font(10, .semibold)).foregroundStyle(color).lineLimit(1)
+            .frame(width: half * 2, alignment: align)
+            .position(x: cx, y: y)
     }
 
     private func laneNote(_ u: UsageEntry, out: Date?, reset: Date?, capped: Bool) -> String {
@@ -773,9 +801,7 @@ struct DashboardView: View {
             ForEach(Array(past.prefix(max(2, 6 - min(4, ahead.count))).enumerated()), id: \.offset) { _, i in logRow(i.0, i.1, i.2, now) }
             if past.count > max(2, 6 - min(4, ahead.count)) {
                 Button {
-                    slideFrom = .trailing
-                    tab = .history
-                    model.loadInsights()
+                    model.show(.history)
                 } label: {
                     HStack(spacing: 3) {
                         Text("All swaps in History")
@@ -885,5 +911,92 @@ struct FlowLayout: Layout {
             v.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(sz))
             x += sz.width + spacing; rowH = max(rowH, sz.height)
         }
+    }
+}
+
+/// The dashboard's sidebar: the app's name under the window buttons, the pages, and at
+/// the bottom when the numbers were read (with Refresh) and Settings. Icons only when
+/// the window is narrow (each with its name as a tooltip).
+struct Sidebar: View {
+    @ObservedObject var model: AppModel
+    let compact: Bool
+
+    var body: some View {
+        VStack(alignment: compact ? .center : .leading, spacing: 2) {
+            // The window's close / minimise / zoom buttons sit in the top 40 pt.
+            Color.clear.frame(height: 40)
+            if !compact {
+                Text("Huddle").font(DS.font(15, .heavy)).padding(.horizontal, 10).padding(.bottom, 12)
+            } else {
+                Color.clear.frame(height: 8)
+            }
+            ForEach(DashboardPage.allCases.filter { $0 != .settings }) { p in item(p) }
+            Spacer(minLength: 16)
+            updated
+            item(.settings)
+        }
+        .padding(.horizontal, compact ? 12 : 12)
+        .padding(.bottom, 14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(DS.card)
+    }
+
+    private func item(_ p: DashboardPage) -> some View {
+        let on = model.page == p
+        return Button { animate(Motion.soft) { model.show(p) } } label: {
+            HStack(spacing: 9) {
+                Image(systemName: p.icon).font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(on ? DS.ink : DS.muted)
+                    .frame(width: 20)
+                if !compact {
+                    Text(p.title).font(DS.font(13, on ? .heavy : .semibold)).foregroundStyle(on ? DS.ink : DS.muted)
+                    Spacer(minLength: 4)
+                    Text("⌘" + String(p.key)).font(DS.font(10.5, .semibold)).foregroundStyle(DS.faint.opacity(on ? 1 : 0.7))
+                }
+            }
+            .padding(.horizontal, compact ? 0 : 10)
+            .frame(maxWidth: compact ? 44 : .infinity, minHeight: 32)
+            .frame(width: compact ? 44 : nil)
+            .background(RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous).fill(on ? DS.row : .clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .hoverRow(radius: DS.radiusSmall, inset: 0)
+        .keyboardShortcut(KeyEquivalent(p.key), modifiers: .command)
+        .help(compact ? p.title + "  ⌘" + String(p.key) : "")
+        .accessibilityLabel(p.title)
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    /// When the Macs were last read, and Refresh: one place for every page.
+    private var updated: some View {
+        let busy = model.loading || model.loadingInsights || model.loadingBurn
+        let failed = model.error != nil && model.status != nil && !model.loading
+        let age = model.lastRead.map { "Updated \(Fmt.age(model.now.timeIntervalSince($0))) ago" } ?? "Not read yet"
+        let tip = failed ? "Couldn't update: \(model.error ?? "")" : age
+        return VStack(alignment: .leading, spacing: 6) {
+            if !compact {
+                HStack(spacing: 5) {
+                    if failed { Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10)) }
+                    Text(failed ? "Couldn't update" : age).lineLimit(1)
+                }
+                .font(DS.font(11, .semibold)).foregroundStyle(failed ? DS.warn : DS.muted)
+                .help(tip)
+            }
+            Button { model.refreshAll() } label: {
+                HStack(spacing: 6) {
+                    SpinningIcon(name: "arrow.clockwise", spinning: busy, size: 10.5)
+                    if !compact { Text("Refresh").font(DS.font(11.5, .bold)) }
+                }
+                .foregroundStyle(failed && compact ? DS.warn : DS.ink)
+                .padding(.horizontal, compact ? 0 : 11).frame(width: compact ? 32 : nil, height: 26)
+                .background(Capsule().fill(.white)).overlay(Capsule().strokeBorder(DS.line))
+            }
+            .buttonStyle(.press)
+            .help(compact ? tip + " · Refresh ⌘R" : "Refresh ⌘R")
+        }
+        .padding(.horizontal, compact ? 0 : 10)
+        .padding(.bottom, 10)
+        .frame(maxWidth: .infinity, alignment: compact ? .center : .leading)
     }
 }

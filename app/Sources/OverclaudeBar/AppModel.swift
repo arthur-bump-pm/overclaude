@@ -30,6 +30,16 @@ final class AppModel: ObservableObject {
     /// The panel is on screen (its character only moves then).
     @Published var panelVisible = false
     @Published var expandedMac: String?
+    /// The dashboard page showing (the sidebar's pick; ⌘1–⌘5, ⌘, for Settings).
+    @Published var page: DashboardPage = DashboardPage.fromArguments()
+    /// This Mac's switching settings (auto-swap, instant swap, checkpoint, burn guard).
+    @Published var controls = SwapControls()
+    /// The control being changed right now (its key), so it shows as working.
+    @Published var controlBusy: String?
+    /// A move waiting for its one confirm (the card over the Accounts page).
+    @Published var pendingMove: MoveRequest?
+    /// A login to renew, with its steps (the card over the Accounts page).
+    @Published var renewing: LoginIssue?
     @Published var settings: AlertSettings { didSet { save() } }
     @Published var crewChoices: [String: Character] { didSet { save() } }
     @Published var pollMinutes: Double { didSet { save(); schedule() } }
@@ -40,7 +50,7 @@ final class AppModel: ObservableObject {
     @Published var now = Date()
     /// The usage history; read only while the dashboard is open, dropped when it closes.
     @Published var history: History?
-    var dashboardOpen = false { didSet { if !dashboardOpen { history = nil; insights = nil; burn = nil; burnShown = false; historyShown = false; historyFilter = HistoryFilter(); historyOpenSession = nil } } }
+    var dashboardOpen = false { didSet { if !dashboardOpen { pendingMove = nil; renewing = nil; history = nil; insights = nil; burn = nil; burnShown = false; historyShown = false; historyFilter = HistoryFilter(); historyOpenSession = nil } } }
     /// History across every Mac, for the dashboard's History tab (read on demand).
     @Published var insights: Insights? { didSet { rebuildHistory() } }
     /// What the History tab is narrowed to (a stretch of time, accounts, Macs, hours).
@@ -257,7 +267,15 @@ final class AppModel: ObservableObject {
         guard !preview else { return }
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: max(1, pollMinutes) * 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.refresh() }
+            Task { @MainActor in
+                await self?.refresh()
+                // The dashboard's History / Burn tab reads again once its numbers are
+                // 10 minutes old (each load skips while they are fresher), so a page
+                // left open keeps up without a click.
+                guard let self, self.dashboardOpen else { return }
+                if self.historyShown { self.loadInsights() }
+                if self.burnShown { self.loadBurn() }
+            }
         }
     }
 

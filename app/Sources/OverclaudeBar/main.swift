@@ -28,9 +28,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         model = AppModel()
+        if args.contains("--actions-selftest") {
+            // Debug: every action once, with actions off (each prints what it would run).
+            Task { @MainActor in await Self.actionsSelftest(model); NSApp.terminate(nil) }
+            return
+        }
         installMenu()
         Notifier.shared.model = model
         Notifier.shared.onOpen = { [weak self] in self?.showPopover() }
+        Notifier.shared.onOpenDashboard = { [weak self] in self?.openDashboard() }
         Notifier.shared.setUp()
         if let i = args.firstIndex(of: "--replay-alerts"), i + 1 < args.count,
            let d = FileManager.default.contents(atPath: args[i + 1]), let s = try? FleetStatus.decode(d) {
@@ -67,10 +73,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let fake = args.contains("--dashboard-loading")
                 if let j = args.firstIndex(of: "--dashboard-days"), j + 1 < args.count, let d = Int(args[j + 1]) { model.insightsDays = d }
                 if hist { model.loadInsights() }
+                let accounts = model.page == .accounts
+                if accounts { model.loadControls() }
                 if burn && !fake { model.burnShown = true; model.loadBurn() }
                 for _ in 0..<420 where model.status == nil || model.history == nil || model.loading || (hist && model.insights == nil) || (burn && !fake && model.burn == nil) {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     if !model.loading && model.history == nil { model.dashboardOpened() }
+                }
+                for _ in 0..<30 where accounts && model.controls.instant == nil && model.controls.error == nil {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+                // --dashboard-confirm: the confirm card for switching this Mac to the first
+                // other account signed in here (its check runs for real; it only reads).
+                if args.contains("--dashboard-confirm"), let s = model.status, let here = s.thisMac,
+                   let u = s.accounts.first(where: { u in u.alias != here.activeAlias && (here.accounts ?? []).contains { $0.email?.lowercased() == u.email?.lowercased() } }) {
+                    model.askMove(here, to: u)
+                    for _ in 0..<60 where model.pendingMove?.verdict == nil { try? await Task.sleep(nanoseconds: 500_000_000) }
+                }
+                // --dashboard-renew: the renew card for the most urgent login (it only shows steps).
+                if args.contains("--dashboard-renew"), let s = model.status, let i = Rules.loginIssues(s, now: Date()).first {
+                    model.renewing = i
                 }
                 if fake { model.burnShown = true; model.burn = nil; model.loadingBurn = true; model.burnSince = Date().addingTimeInterval(-12.4) }
                 // --dashboard-failed: the tab's read came back empty (no numbers at all);
@@ -271,7 +293,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let m = outsideClick { NSEvent.removeMonitor(m); outsideClick = nil }
     }
 
+    /// Settings is a page of the dashboard (⌘, and the panel's gear open it there).
     func openSettings() {
+        model.show(.settings)
+        openDashboard()
+    }
+
+    /// The old small Settings window (kept for `--settings-png`'s look; not opened).
+    func openSettingsWindow() {
         closePanel()
         if settingsWindow == nil {
             let host = NSHostingController(rootView: SettingsView(model: model))
@@ -478,6 +507,39 @@ MainActor.assumeIsolated {
 }
 
 extension AppDelegate {
+    /// `--actions-selftest`: runs each Accounts-page action with actions off and prints
+    /// what it would have run, then the four read-only switch readings.
+    static func actionsSelftest(_ model: AppModel) async {
+        print("actions off: \(SwapGuard.dryRun)")
+        for a in [["fleet", "status"], ["fleet", "move", "local", "--to", "x"], ["burn", "--days", "7"], ["burn", "fix", "apply"],
+                  ["auto", "status"], ["auto", "install"], ["auto", "instant", "status"], ["auto", "instant", "off"],
+                  ["checkpoint", "status"], ["checkpoint", "off"], ["burn-guard", "status"], ["burn-guard", "off"], ["login", "3"], ["preflight", "x"]] {
+            print("  reads only? \(SwapGuard.isRead(a) ? "yes" : "no ")  swap-guard \(a.joined(separator: " "))")
+        }
+        guard SwapGuard.dryRun else { return }
+        let r = await SwapGuard.move(mac: "local", to: "to@example.invalid", expect: "from@example.invalid", by: "panel")
+        print("  move answered: switched=\(r.switched ?? false) from=\(r.from ?? "") to=\(r.to ?? "")")
+        let pause = { try? await Task.sleep(nanoseconds: 400_000_000) }
+        model.controls.autoSwap = true
+        model.setThreshold(95); await pause()
+        model.setAutoSwap(false); await pause()
+        model.setAutoSwap(true); await pause()
+        model.setInstant(false); await pause()
+        model.setInstant(true); await pause()
+        model.setCheckpoint(false); await pause()
+        model.setCheckpoint(true); await pause()
+        model.setBurnGuard(false); await pause()
+        model.setBurnGuard(true); await pause()
+        SwapGuard.openInTerminal("swap-guard login 3")
+        print("reads (real):")
+        for a in [["auto", "status"], ["auto", "instant", "status"], ["checkpoint", "status"], ["burn-guard", "status"]] {
+            let j = await SwapGuard.json(a)
+            print("  swap-guard \(a.joined(separator: " ")) → \(j.map { o in o.filter { $0.key != "recent" && $0.key != "plist" && $0.key != "log" }.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: " ") } ?? "no answer")")
+        }
+        let parsed = AppModel.autoArguments()
+        print("  auto-swap agent: installed=\(parsed.installed) threshold=\(parsed.threshold.map { "\($0)" } ?? "default") interval=\(parsed.interval.map { "\($0)" } ?? "?") options=\(parsed.rest)")
+    }
+
     /// Reads a debug filter spec ("account=work,mac=hub,days=2,hours=13-18,weekday=Tue").
     static func historyFilter(_ spec: String, now: Date) -> HistoryFilter {
         var f = HistoryFilter()
