@@ -245,7 +245,11 @@ def load_journal(root, ident, allowed, home):
         removable = item['rel'] in RETIRED or not item['before']['exists']
         if (not item['after']['exists'] and not removable) or item['before']['target'] != item['after']['target'] or item['before']['link'] != item['after']['link']:
             raise TransactionError('invalid transaction target')
-    if seen != allowed:
+    # A finished journal written by an older kit lists only the files that kit managed;
+    # it is never rolled back, so a file added to the kit since then may be missing from
+    # it. A journal that could still be rolled back must cover every managed file.
+    finished = value['state'] in ('committed', 'rolled_back', 'recovered-with-edits')
+    if not seen or (seen != allowed and not finished):
         raise TransactionError('transaction entries are incomplete')
     if value['state'] == 'committed' and any(item['status'] not in ('applied', 'skipped') for item in value['entries']):
         raise TransactionError('invalid committed transaction')

@@ -51,19 +51,11 @@ struct DashboardView: View {
                     }
                     if scrolls { ScrollView { content } } else { content }
                 } else if let err = model.error, !model.loading {
-                    VStack(spacing: 12) {
-                        Image(systemName: "wifi.exclamationmark").font(.system(size: 22, weight: .semibold)).foregroundStyle(DS.warn)
-                            .frame(width: 48, height: 48).background(Circle().fill(DS.warn.opacity(0.12)))
-                        Text("Couldn't read your Macs").font(DS.font(15, .heavy))
-                        Text(err).font(DS.font(12, .medium)).foregroundStyle(DS.muted).multilineTextAlignment(.center).frame(maxWidth: 420)
-                        Button { Task { await model.refresh() } } label: {
-                            Text("Try again").font(DS.font(12.5, .heavy)).foregroundStyle(.white)
-                                .padding(.horizontal, 16).frame(height: 32).background(Capsule().fill(DS.button))
-                        }
-                        .buttonStyle(.press)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .transition(.opacity)
+                    ReadFailed(title: "Couldn't read your Macs", detail: err, retry: { Task { await model.refresh() } })
+                        .frame(maxWidth: 720)
+                        .padding(Space.page(w))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .transition(.opacity)
                 } else {
                     ScrollView {
                         FirstLoad(width: w, title: "Reading your Macs", since: openedAt, macs: [], tiles: 3)
@@ -119,6 +111,7 @@ struct DashboardView: View {
                           slideFrom = (order.firstIndex(of: t) ?? 0) > (order.firstIndex(of: tab) ?? 0) ? .trailing : .leading
                           tab = t
                           model.burnShown = t == .burn
+                          model.historyShown = t == .history
                       }),
                       look: .light, height: 26, fontSize: 12, track: DS.row) { t in
                 if t == .history { model.loadInsights() }
@@ -139,11 +132,7 @@ struct DashboardView: View {
                 Text(model.lastRead.map { "Updated \(Fmt.age(model.now.timeIntervalSince($0)))" } ?? "")
                     .font(DS.font(11.5, .semibold)).foregroundStyle(DS.muted)
             }
-            Button {
-                Task { await model.refresh() }
-                if tab == .history { model.loadInsights(force: true) }
-                if tab == .burn { model.loadBurn(force: true) }
-            } label: {
+            Button { model.refreshAll() } label: {
                 HStack(spacing: 6) {
                     SpinningIcon(name: "arrow.clockwise", spinning: model.loading || model.loadingInsights || model.loadingBurn, size: 10.5)
                     Text("Refresh").font(DS.font(11.5, .bold))
@@ -165,7 +154,7 @@ struct DashboardView: View {
         let mood = a.map { Rules.mood($0, in: s, now: model.now) } ?? .happy
         return HStack(alignment: .center, spacing: 18) {
             VStack(alignment: .leading, spacing: 10) {
-                Text("\(s.thisMac?.displayName ?? "This Mac") is on \(a.map { "\($0.displayName) · \($0.planLabel)" } ?? "no account")")
+                Text("\(s.thisMac?.displayName ?? "This Mac") is on \(a.map { $0.title } ?? "no account")")
                     .font(DS.font(12, .bold)).foregroundStyle(DS.muted)
                 Text(a.map { headline($0, s) } ?? "No reading yet")
                     .font(DS.font(34, .heavy)).foregroundStyle(DS.ink(c))
@@ -205,24 +194,14 @@ struct DashboardView: View {
                     }
                 }
                 if let t = model.toast {
-                    let bad = model.toastIsError
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: bad ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-                            .foregroundStyle(bad ? DS.bad : DS.good)
-                        Text(t).font(DS.font(11.5, .medium)).fixedSize(horizontal: false, vertical: true)
-                        Button { animate { model.toast = nil } } label: {
-                            Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).frame(width: 16, height: 16).contentShape(Rectangle())
-                        }
-                        .buttonStyle(.press).foregroundStyle(DS.muted).help("Dismiss")
-                    }
-                    .padding(.horizontal, 10).padding(.vertical, 7)
-                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill((bad ? DS.bad : DS.good).opacity(0.08)))
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    Toast(text: t, isError: model.toastIsError) { animate { model.toast = nil } }
+                        .frame(maxWidth: 520, alignment: .leading)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
             Spacer(minLength: 0)
             if w >= 760 { ZStack(alignment: .bottom) {
-                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(DS.tint(c))
+                RoundedRectangle(cornerRadius: DS.radiusInner, style: .continuous).fill(DS.tint(c))
                 if let img = Art.crew(c, mood) {
                     Image(nsImage: img).resizable().interpolation(.high).scaledToFit()
                         // Drawn once into a bitmap; the motion then moves that, so the SVG
@@ -240,14 +219,13 @@ struct DashboardView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
             .frame(width: w >= 1000 ? 300 : 220, height: w >= 1000 ? 250 : 190)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: DS.radiusInner, style: .continuous))
             .animation(Motion.soft, value: "\(c.rawValue)-\(mood.rawValue)")
             }
         }
-        .padding(w < 600 ? 16 : 24)
+        .padding(Space.pad)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: DS.radius, style: .continuous).fill(DS.card))
-        .overlay(RoundedRectangle(cornerRadius: DS.radius, style: .continuous).strokeBorder(DS.line, lineWidth: 1))
+        .cardChrome()
     }
 
     private func headline(_ a: UsageEntry, _ s: FleetStatus) -> String {
@@ -340,7 +318,7 @@ struct DashboardView: View {
                 }
             }
         } else {
-            Text("No week reading for this Mac's account yet.").font(DS.font(12)).foregroundStyle(DS.muted)
+            EmptyLine(text: "No week reading for this Mac's account yet.")
         }
     }
 
@@ -354,7 +332,7 @@ struct DashboardView: View {
             return (u.alias, o)
         }.sorted { $0.1 < $1.1 }
         if let f = outs.first { return "\(f.0) goes first, \(Fmt.when(f.1, now: now))" }
-        return "Claude accounts in use have no projected early exhaustion"
+        return "Every account in use lasts to its reset"
     }
 
     private func lanes(_ s: FleetStatus) -> some View {
@@ -370,7 +348,7 @@ struct DashboardView: View {
                 let out: Date? = capped ? now : (!u.usesWindows && u.sevenDay?.willLastToReset == false ? u.sevenDay?.projectedExhaustionAt?.date : nil)
                 VStack(alignment: .leading, spacing: 3) {
                     HStack {
-                        Text(u.usesWindows && u.alias == "codex" ? CodexDisplayName.primary(fallback: "Codex") : u.displayName).font(DS.font(12, .bold))
+                        Text(u.title).font(DS.font(12, .bold)).lineLimit(1)
                         Spacer()
                         Text(laneNote(u, out: out, reset: reset, capped: capped)).font(DS.font(10.5, .semibold))
                             .foregroundStyle(out != nil && !capped ? DS.bad : DS.muted)
@@ -398,17 +376,9 @@ struct DashboardView: View {
                     .frame(height: 13)
                     .animation(Motion.fill, value: out)
                     .animation(Motion.fill, value: reset)
-                    ForEach(Array((u.windows ?? []).enumerated()), id: \.offset) { _, window in
-                        Meter(label: window.label ?? "Limit", used: window.pct, pace: nil, tint: DS.main(c), big: false)
-                        Text(window.resetsAt.map { "Resets \(Fmt.when($0.date, now: now))" } ?? "Reset unknown")
-                            .font(DS.font(10, .medium)).foregroundStyle(DS.muted)
-                    }
-                    if u.isGrok {
-                        Text(u.grokFreshness(now: now, checkedAt: s.checkedAt?.date))
-                            .font(DS.font(10, .medium)).foregroundStyle(DS.muted)
-                    }
                 }
-                .help(laneNote(u, out: out, reset: reset, capped: capped))
+                .help(laneNote(u, out: out, reset: reset, capped: capped)
+                      + (u.isGrok ? "\n" + u.grokFreshness(now: now, checkedAt: s.checkedAt?.date) : ""))
             }
             HStack {
                 Text("now"); Spacer(); Text("+3 days"); Spacer(); Text("+7 days")
@@ -419,9 +389,9 @@ struct DashboardView: View {
 
     private func laneNote(_ u: UsageEntry, out: Date?, reset: Date?, capped: Bool) -> String {
         let now = model.now
-        if capped { return "used up · back \(Fmt.when(reset, now: now))" }
+        if capped { return "Used up · back \(Fmt.when(reset, now: now))" }
         if let out, let reset, out < reset {
-            return "out \(Fmt.when(out, now: now)) · empty \(Fmt.left(reset.timeIntervalSince(out)))"
+            return "Out \(Fmt.when(out, now: now)) · empty \(Fmt.left(reset.timeIntervalSince(out)))"
         }
         return "\(Fmt.pct(u.usesWindows ? u.codexWindow?.pct : u.sevenDay?.pct)) · " + (reset.map { "resets \(Fmt.when($0, now: now))" } ?? "reset unknown")
     }
@@ -442,7 +412,7 @@ struct DashboardView: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.99, anchor: .top)))
                 }
             }
-            Text("Shows Claude logins on Macs in your fleet. Codex profiles show configuration, not running sessions or confirmed remote account identity. Use on claude.ai or the phone app counts toward an account's week but isn't listed here.")
+            Text("Claude logins on your Macs; use on claude.ai or the phone counts toward the week but isn't listed.")
                 .font(DS.font(10.5, .medium)).foregroundStyle(DS.faint)
         }
     }
@@ -451,9 +421,9 @@ struct DashboardView: View {
         let list = Rules.sortedAccounts(s)
         let per = Space.inner(w) >= 760 ? 2 : 1
         let rows = stride(from: 0, to: list.count, by: per).map { Array(list[$0..<min($0 + per, list.count)]) }
-        return VStack(spacing: 12) {
+        return VStack(spacing: Space.gutter) {
             ForEach(Array(rows.enumerated()), id: \.offset) { _, r in
-                HStack(alignment: .top, spacing: 12) {
+                HStack(alignment: .top, spacing: Space.gutter) {
                     ForEach(r) { u in
                         if u.usesWindows { codexDeviceCard(u, s) } else { accountCard(u, s) }
                     }
@@ -464,36 +434,57 @@ struct DashboardView: View {
         }
     }
 
+    /// Codex and Grok cards follow the Claude card: face, name, one line under it,
+    /// the side label, one meter, then where it is set up in one line.
     private func codexDeviceCard(_ u: UsageEntry, _ s: FleetStatus) -> some View {
         let c = model.character(u.alias)
+        let states = s.allMacs.map { ($0, codexSetup(u, $0)) }
+        let setUp = states.filter { $0.1 != nil && $0.1 != "unknown" }
+        let missing = states.filter { $0.1 == nil }.map(\.0.displayName)
+        let unknown = states.filter { $0.1 == "unknown" }.map(\.0.displayName)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Face(character: c, mood: .happy, size: 34)
+                Face(character: c, mood: Rules.mood(u, in: s, now: model.now), size: 34)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("\(u.displayName) · \(u.planLabel)").font(DS.font(14, .heavy))
-                    Text(u.isCodex ? "Profile configuration by Mac" : "Device information unavailable").font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
+                    Text(u.title).font(DS.font(14, .heavy))
+                    Text(u.isGrok ? "Not tied to a Mac"
+                         : setUp.isEmpty ? "Not set up on a Mac" : "Set up on \(setUp.count) Mac\(setUp.count == 1 ? "" : "s")")
+                        .font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
                 }
                 Spacer()
+                Text(u.sideLabel).font(DS.font(10.5, .semibold)).foregroundStyle(Meter.color(u.sidePct, tint: DS.muted))
             }
-            Meter(label: u.codexWindow?.label, used: u.codexWindow?.pct, pace: nil, tint: DS.main(c), big: false)
-            ForEach(s.allMacs) { mac in
-                Text("\(mac.displayName): \(codexProfileNote(u, mac))")
-                    .font(DS.font(10.5, .medium)).foregroundStyle(DS.muted)
+            Meter(label: nil, used: u.codexWindow?.pct, pace: nil, tint: DS.main(c), big: false)
+                .help(u.isGrok ? u.grokFreshness(now: model.now, checkedAt: s.checkedAt?.date) : "")
+            if u.isCodex {
+                if !setUp.isEmpty {
+                    section("SET UP ON")
+                    Text(setUp.map { $0.0.displayName + ($0.1!.isEmpty ? "" : " (\($0.1!))") }.joined(separator: " · "))
+                        .font(DS.font(11, .medium)).foregroundStyle(DS.muted).fixedSize(horizontal: false, vertical: true)
+                }
+                if !missing.isEmpty {
+                    Text("Not set up on " + missing.joined(separator: ", ")).font(DS.font(10.5, .medium)).foregroundStyle(DS.faint)
+                }
+                if !unknown.isEmpty {
+                    Text("Can't check " + unknown.joined(separator: ", ") + " right now").font(DS.font(10.5, .medium)).foregroundStyle(DS.faint)
+                }
             }
         }
-        .padding(16)
+        .padding(Space.stack)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(DS.canvas))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(DS.line))
+        .cardChrome(fill: DS.canvas, radius: DS.radiusInner)
     }
 
-    private func codexProfileNote(_ u: UsageEntry, _ mac: MacStatus) -> String {
-        guard u.isCodex else { return "device information unavailable" }
-        guard mac.online == true, let profiles = mac.codexProfiles else { return "profile information unavailable" }
+    /// nil: not set up there; "unknown": the Mac didn't answer; otherwise a short
+    /// note ("" when there's nothing to add).
+    private func codexSetup(_ u: UsageEntry, _ mac: MacStatus) -> String? {
+        guard mac.online == true, let profiles = mac.codexProfiles else { return "unknown" }
         let name = u.alias == "codex" ? "primary" : String(u.alias.dropFirst("codex-".count))
-        guard let profile = profiles.first(where: { $0.name == name }) else { return "no matching profile observed" }
-        let selected = profile.selected ? " · selection marker for new CLI sessions" : ""
-        return mac.isThisMac ? "profile configured\(selected)" : "same-named profile configured\(selected); identity unknown"
+        guard let p = profiles.first(where: { $0.name == name }) else { return nil }
+        var notes: [String] = []
+        if p.selected == true { notes.append("new sessions") }
+        if !mac.isThisMac { notes.append("not checked") }
+        return notes.joined(separator: ", ")
     }
 
     private func accountCard(_ u: UsageEntry, _ s: FleetStatus) -> some View {
@@ -516,7 +507,7 @@ struct DashboardView: View {
             HStack(spacing: 10) {
                 Face(character: c, mood: Rules.mood(u, in: s, now: now), size: 34)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("\(u.displayName) · \(u.planLabel)").font(DS.font(14, .heavy))
+                    Text(u.title).font(DS.font(14, .heavy))
                     Text(using.isEmpty ? "No Mac on it" : "\(using.count) Mac\(using.count == 1 ? "" : "s") on it · \(using.reduce(0) { $0 + ($1.mac.sessions ?? 0) }) sessions")
                         .font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
                 }
@@ -570,10 +561,10 @@ struct DashboardView: View {
                     .font(DS.font(10.5, .medium)).foregroundStyle(DS.faint)
             }
         }
-        .padding(16)
+        .padding(Space.stack)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(using.isEmpty ? DS.canvas : DS.card))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(using.isEmpty ? DS.line : DS.main(c).opacity(0.55), lineWidth: using.isEmpty ? 1 : 1.5))
+        .cardChrome(stroke: using.isEmpty ? DS.line : DS.main(c).opacity(0.55), fill: using.isEmpty ? DS.canvas : DS.card,
+                    radius: DS.radiusInner, lineWidth: using.isEmpty ? 1 : 1.5)
     }
 
     private func section(_ t: String) -> some View {
@@ -595,20 +586,32 @@ struct DashboardView: View {
                     HStack(spacing: 8) {
                         Face(character: model.character(u.alias), mood: Rules.mood(u, in: s, now: model.now), size: 24)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text("\(u.displayName) · \(u.planLabel)").font(DS.font(12, .bold))
+                            Text(u.title).font(DS.font(12, .bold))
                             Text("\(Fmt.pct(u.usesWindows ? u.codexWindow?.pct : u.sevenDay?.pct)) used").font(DS.font(10, .semibold)).foregroundStyle(Meter.color(u.usesWindows ? u.codexWindow?.pct : u.sevenDay?.pct, tint: DS.muted))
                         }
                     }
                     .frame(width: 150, alignment: .leading)
                     ForEach(macs) { m in
                         if u.usesWindows {
-                            Text(codexProfileNote(u, m)).font(DS.font(11, .medium)).foregroundStyle(DS.muted).lineLimit(2)
+                            let note = gridNote(u, m)
+                            Text(note).font(DS.font(11, .medium)).foregroundStyle(note == "Set up" || note.hasPrefix("Set up (") ? DS.muted : DS.faint).lineLimit(2)
                                 .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-                                .help(codexProfileNote(u, m))
+                                .help(note)
                         } else { cell(u, m) }
                     }
                 }
             }
+        }
+    }
+
+    /// A Codex/Grok cell in the grid, in the card's words.
+    private func gridNote(_ u: UsageEntry, _ m: MacStatus) -> String {
+        guard u.isCodex else { return "–" }
+        switch codexSetup(u, m) {
+        case nil: return "Not set up"
+        case "unknown"?: return "Can't check"
+        case ""?: return "Set up"
+        case let n?: return "Set up (\(n))"
         }
     }
 
@@ -654,7 +657,7 @@ struct DashboardView: View {
             Text(text).font(DS.font(11, active || dead ? .bold : .medium)).foregroundStyle(color).lineLimit(1)
         }
         .padding(.horizontal, 9).frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(active ? DS.tint(c) : Color.white))
+        .background(RoundedRectangle(cornerRadius: DS.radiusChip, style: .continuous).fill(active ? DS.tint(c) : Color.white))
         .help(ends.map { "Login ends \(Fmt.day($0))" } ?? "")
     }
 
@@ -663,14 +666,14 @@ struct DashboardView: View {
     private func sessionsSub(_ s: FleetStatus) -> String {
         let all = s.allMacs.flatMap { $0.sessionList ?? [] }
         let busy = all.filter(\.isBusy).count
-        return "\(all.count) open, \(busy) busy · recent files do not indicate running sessions"
+        return "\(all.count) open, \(busy) busy · recent Codex sessions may have ended"
     }
 
     private func sessions(_ s: FleetStatus, _ w: CGFloat) -> some View {
         let macs = s.allMacs
         let cols = Space.wide(w) ? max(1, min(3, macs.count)) : 1
-        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 24, alignment: .top), count: cols),
-                         alignment: .leading, spacing: 20) {
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: Space.gutter, alignment: .top), count: cols),
+                         alignment: .leading, spacing: Space.gutter) {
             ForEach(macs) { m in macSessions(m) }
         }
     }
@@ -693,7 +696,7 @@ struct DashboardView: View {
             .padding(.bottom, 8)
             Divider().overlay(DS.line)
             if list.isEmpty && recent.isEmpty {
-                Text(m.online == false ? "Not answering" : "No sessions").font(DS.font(11, .medium)).foregroundStyle(DS.faint).padding(.top, 10)
+                EmptyLine(text: m.online == false ? "Not answering" : "No sessions open").padding(.top, 10)
             }
             ForEach(Array(list.enumerated()), id: \.offset) { i, x in
                 HStack(spacing: 8) {
@@ -719,14 +722,21 @@ struct DashboardView: View {
                 .help("\(x.label)\n\(x.cwd ?? "")\n\(x.isBusy ? "Working now" : "Idle") · \(x.ctxPct.map { "\(Int($0))% of its context used" } ?? "context unknown")")
                 if i < list.count - 1 { Divider().overlay(DS.line.opacity(0.6)) }
             }
-            ForEach(Array(recent.prefix(6).enumerated()), id: \.offset) { _, session in
-                HStack {
-                    Text("\(session.profile == "primary" ? CodexDisplayName.primary(fallback: "Codex") : session.profile) · session \(String(session.file.replacingOccurrences(of: ".jsonl", with: "").suffix(8)))")
-                        .font(DS.font(11.5, .semibold)).lineLimit(1)
-                    Spacer()
-                    Text("Updated \(Fmt.when(Date(timeIntervalSince1970: session.updatedAt), now: model.now))")
-                        .font(DS.font(10.5, .medium)).foregroundStyle(DS.muted)
-                }.padding(.vertical, 7).help("Recently updated session file; running status is unknown")
+            ForEach(Array(recent.prefix(6).enumerated()), id: \.offset) { i, session in
+                if i > 0 || !list.isEmpty { Divider().overlay(DS.line.opacity(0.6)) }
+                HStack(spacing: 8) {
+                    Circle().strokeBorder(DS.ink.opacity(0.7), lineWidth: 1.3).frame(width: 8, height: 8)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(CodexDisplayName.forProfile(session.profile)).font(DS.font(11.5, .semibold)).lineLimit(1)
+                        Text("Codex session · \(String(session.file.replacingOccurrences(of: ".jsonl", with: "").suffix(8)))")
+                            .font(DS.font(10, .medium)).foregroundStyle(DS.faint).lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(Fmt.when(Date(timeIntervalSince1970: session.updatedAt), now: model.now))
+                        .font(DS.font(10.5, .bold)).foregroundStyle(DS.muted).lineLimit(1)
+                }
+                .padding(.vertical, 7)
+                .help("Last updated \(Fmt.when(Date(timeIntervalSince1970: session.updatedAt), now: model.now)); it may have ended")
             }
         }
     }
@@ -741,17 +751,16 @@ struct DashboardView: View {
         }
         for u in s.accounts {
             if let r = u.sevenDay?.resetsAt?.date, r > now, r.timeIntervalSince(now) < 3 * 86400 {
-                items.append((r, "\(u.alias) resets", "week back to 0%", true))
+                items.append((r, "\(u.displayName) resets", "week back to 0%", true))
             }
             if let e = Rules.loginEnds(u.email, in: s), e.date > now, e.date.timeIntervalSince(now) < 14 * 86400 {
-                items.append((e.date, "\(u.alias) login ends", "on \(e.mac)", true))
+                items.append((e.date, "\(u.displayName) login ends", "on \(e.mac)", true))
             }
         }
+        // Codex and Grok: one row, for the window that binds, like Claude's week.
         for u in s.windowAccounts {
-            for window in u.windows ?? [] {
-                if let r = window.resetsAt?.date, r > now, r.timeIntervalSince(now) < 3 * 86400 {
-                    items.append((r, "\(u.displayName) resets", "\(window.label ?? "Limit") reset", true))
-                }
+            if let w = u.codexWindow, let r = w.resetsAt?.date, r > now, r.timeIntervalSince(now) < 3 * 86400 {
+                items.append((r, "\(u.displayName) resets", "\(w.label ?? "limit") back to 0%", true))
             }
         }
         let ahead = items.filter(\.3).sorted { $0.0 < $1.0 }

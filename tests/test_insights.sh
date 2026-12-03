@@ -67,6 +67,8 @@ assert_eq "$(printf '%s' "$o" | jq -c '[.grokQuota[] | [.account,.pct]]')" '[["p
 assert_eq "$(printf '%s' "$o" | jq -c '[.codexQuota[] | [.account,.minutes,.pct]] | sort')" '[["primary",300,42],["primary",10080,0],["work",300,42],["work",10080,0]]' "both quota windows for each Codex home"
 assert_eq "$(printf '%s' "$o" | jq '[.claudeActivity[] | select(.session == "s1") | .usd] | add | round')" "34" "Claude session-hour records preserve dollar estimates"
 assert_eq "$(printf '%s' "$o" | jq '[.claudeActivity[] | select(.session == "s1")] | length')" "2" "Claude session-hour records group streamed messages and account hours"
+assert_eq "$(printf '%s' "$o" | jq -c '[.claudeActivity[] | select(.session == "s1") | .models | map_values(round)] | sort_by(keys[0])')" '[{"fable":10},{"opus":24}]' "Claude session-hour records split value by model family"
+assert_eq "$(printf '%s' "$o" | jq '[.claudeActivity[] | .models | add] | add | round')" "36" "model splits add up to the total"
 assert_eq "$(printf '%s' "$o" | jq -r '.totalUsd | round')" "36" "total = 24 + 10 + 2 (+ a tiny haiku), streamed message once"
 assert_eq "$(printf '%s' "$o" | jq -r '[.macs[] | .answered] | join(",")')" "true" "this Mac answered"
 assert_eq "$(printf '%s' "$o" | jq -r '.accounts[] | select(.alias == "work") | .usd | round')" "24" "work before the switch"
@@ -98,6 +100,11 @@ for field in claudeActivity grokQuota; do
   assert_eq "$(printf '%s' "$rebuilt" | jq -r --arg field "$field" '.[$field] | type')" "array" "old cache without $field is refreshed"
   rm -f "$ST/cache/insights.33.json"
 done
+# A cache from before per-model splits is shown at once but never counts as fresh.
+printf '%s' "$o" | jq '.days = 33 | .claudeActivity |= map(del(.models))' > "$ST/cache/insights.33.json"
+assert_eq "$("$SG" insights --days 33 --cached | jq -r '.claudeActivity[0] | has("models")')" "false" "an old cache without model splits still shows at once"
+assert_eq "$("$SG" insights --days 33 | jq -r '.claudeActivity[0] | has("models")')" "true" "an old cache without model splits is read again"
+rm -f "$ST/cache/insights.33.json"
 # cached: a second call within 10 min returns the same result without reading again
 rm -f "$T/s2.jsonl"
 assert_eq "$("$SG" insights --days 7 | jq -r '.totalUsd | round')" "36" "a fresh cache is reused"

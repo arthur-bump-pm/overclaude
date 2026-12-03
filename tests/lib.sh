@@ -22,6 +22,8 @@ new_home() {
   export OVERCLAUDE_CODEX_LIVE=off
   # The fleet name of "this Mac" (else the real Tailscale name would be read).
   export OVERCLAUDE_MAC_NAME=testmac
+  # The primary Codex account's display name (else the real Huddle setting would be read).
+  export OVERCLAUDE_CODEX_PRIMARY_NAME=
   # A default `security` that finds nothing: the real keychain is never read (logins,
   # preflight). Tests that need one put their own stub earlier on PATH.
   mkdir -p "$TH/.stub-security"

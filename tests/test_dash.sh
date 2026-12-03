@@ -38,13 +38,23 @@ assert_contains "$(line extra)" " 12%" "rounded % used"
 assert_contains "$(line extra)" "resets " "an account that lasts shows its reset"
 assert_contains "$(line grok)" "  0%" "Grok displays zero used"
 assert_contains "$(line grok)" "120m old" "Grok stale snapshot is marked"
-assert_contains "$(line Codex)" " 55%" "Codex shows its fullest window as used"
-assert_contains "$(line Codex)" "(5h)" "named"
+assert_contains "$(line codex)" " 55%" "Codex shows its fullest window as used"
+assert_contains "$(line codex)" "(5h)" "named"
 assert_contains "$out" "laptop     on work" "this Mac by its own name, with its account"
 assert_contains "$out" "● Billing fix" "busy session shown by its name"
 assert_contains "$out" "ctx 42%" "and its context"
 assert_contains "$out" "data 15 min old" "old data is marked"
 assert_contains "$out" "mini       not answering" "an offline Mac"
+
+# The primary Codex account is shown under the name set in the Huddle app, and a
+# named profile without its doubled prefix (codex-codex-team → codex-team).
+jq '.usage += [{"alias":"codex-codex-team","kind":"codex","windows":[{"pct":10,"resetsAt":1893456000,"label":"week"}]}]' "$F" > "$HOME/named.json"
+out="$(OVERCLAUDE_CODEX_PRIMARY_NAME=codex-hello "$SG" dash --from "$HOME/named.json")"
+assert_contains "$(line codex-hello)" " 55%" "the primary Codex account under its Huddle name"
+assert_contains "$(line codex-team)" " 10%" "a named profile without the doubled prefix"
+assert_absent "$out" "codex-codex-" "no doubled prefix anywhere"
+out="$(OVERCLAUDE_CODEX_PRIMARY_NAME="Team Codex" "$SG" dash --from "$HOME/named.json")"
+assert_contains "$(line 'Team Codex')" " 55%" "any name the app accepts shows the same here"
 
 printf '{"error":"x"}' > "$HOME/bad.json"
 "$SG" dash --from "$HOME/bad.json" >/dev/null 2>&1; rc=$?

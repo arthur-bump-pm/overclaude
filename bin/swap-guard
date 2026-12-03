@@ -1239,9 +1239,9 @@ sort -t "$(printf '\t')" -k2,2n "$rows" | awk -F '\t' -v start="$start" -v swf="
       a = (cur == "") ? "?" : cur
       fam = (m ~ /fable|mythos/) ? "fable" : (m ~ /opus/) ? "opus" : (m ~ /sonnet/) ? "sonnet" : (m ~ /haiku/) ? "haiku" : "other"
       key = int(ts[id] / 3600) * 3600 "\t" a "\t" ses[id] "\t" fam
-      u[key] += usd; c[key]++
+      u[key] += usd; c[key]++; tk[key] += i[id] + c5[id] + c1[id] + cr[id] + o[id]
     }
-    for (key in u) printf "R\t%s\t%.5f\t%d\n", key, u[key], c[key]
+    for (key in u) printf "R\t%s\t%.5f\t%d\t%d\n", key, u[key], c[key], tk[key]
   }'
 sort -u "$info"
 jq -cR --argjson cut "$start" 'fromjson? | select(type == "object" and (.ts | type) == "string")
@@ -1260,6 +1260,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import sys
 
 cut, end = map(int, sys.argv[1:])
@@ -1276,6 +1277,19 @@ def record(account, identity, t, minutes, pct):
         minutes = 10080
     readings[(account, identity, minutes, t)] = pct
 
+# API list prices per 1M tokens (input, cached input, output). Third-party listings
+# (Dec 2026); a model not listed here gets no dollar value.
+CODEX_PRICES = {"gpt-6.2-astra": (8.0, 0.40, 40.0), "gpt-6.1-sol": (2.0, 0.10, 10.0),
+                "gpt-6.1-terra": (1.0, 0.05, 5.0)}
+
+def codex_price(model):
+    # Exact names only (a dated snapshot like gpt-6.1-sol-2026-11-01 counts too),
+    # so a smaller variant such as gpt-6.1-sol-mini is never priced as the full model.
+    if not isinstance(model, str):
+        return None
+    base = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", model)
+    return CODEX_PRICES.get(base)
+
 readings = {}
 activity = []
 for account, root in homes:
@@ -1289,9 +1303,13 @@ for account, root in homes:
                 cwd = ""
                 previous = 0
                 hourly = {}
+                model = None
+                last_parts = (0, 0, 0)
+                hourly_usd = {}
+                unpriced = set()
                 with path.open("rb") as log:
                     for line in log:
-                        if b'"token_count"' not in line and b'"session_meta"' not in line:
+                        if b'"token_count"' not in line and b'"session_meta"' not in line and b'"turn_context"' not in line:
                             continue
                         try:
                             event = json.loads(line)
@@ -1303,6 +1321,9 @@ for account, root in homes:
                                 if all(isinstance(x, str) and x for x in ids):
                                     identity = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
                                 continue
+                            if event.get("type") == "turn_context":
+                                model = payload.get("model") or model
+                                continue
                             if event.get("type") != "event_msg" or payload.get("type") != "token_count":
                                 continue
                             t = datetime.datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00")).timestamp()
@@ -1312,9 +1333,20 @@ for account, root in homes:
                             if type(total) is int and 0 <= total <= 9223372036854775807:
                                 delta = total - previous if total >= previous else total
                                 previous = total
+                                parts = tuple(usage.get(k) if type(usage.get(k)) is int else 0
+                                              for k in ("input_tokens", "cached_input_tokens", "output_tokens"))
+                                step = tuple(a - b if a >= b else a for a, b in zip(parts, last_parts))
+                                last_parts = parts
                                 if cut <= t <= end and delta > 0:
                                     hour = int(t // 3600) * 3600
                                     hourly[hour] = hourly.get(hour, 0) + delta
+                                    rates = codex_price(model)
+                                    if rates is None:
+                                        unpriced.add(hour)
+                                    else:
+                                        fresh = max(0, step[0] - step[1])
+                                        hourly_usd[hour] = hourly_usd.get(hour, 0.0) + (
+                                            fresh * rates[0] + step[1] * rates[1] + step[2] * rates[2]) / 1e6
                             limits = payload.get("rate_limits") or {}
                             if limits.get("limit_id") not in (None, "codex"):
                                 continue
@@ -1329,7 +1361,10 @@ for account, root in homes:
                 elif cwd.startswith(str(home) + "/"):
                     cwd = "~" + cwd[len(str(home)):]
                 for hour, tokens in hourly.items():
-                    activity.append(dict(account=account, identity=identity, session=session, folder=cwd, h=hour, tokens=tokens))
+                    row = dict(account=account, identity=identity, session=session, folder=cwd, h=hour, tokens=tokens)
+                    if hour not in unpriced:
+                        row["usd"] = round(hourly_usd.get(hour, 0.0), 5)
+                    activity.append(row)
             except OSError:
                 continue
 
@@ -2129,8 +2164,10 @@ cmd_insights() {
   cache="$STATE_ROOT/cache/insights.$days.json"
   if [ -f "$cache" ] && jq -e --argjson d "$days" '.days == $d and (.codexActivity | type == "array") and (.claudeActivity | type == "array") and (.grokQuota | type == "array")' "$cache" >/dev/null 2>&1; then
     if [ "$cached" -eq 1 ]; then cat "$cache"; return 0; fi
+    # A cache from before per-model splits (claudeActivity[].models) still shows at once
+    # (--cached) but is never fresh enough to skip a new read.
     if [ "$fresh" -eq 0 ] && [ -z "$(find "$cache" -mmin +10 2>/dev/null)" ] \
-       && jq -e '[.macs[]? | select(.answered == false)] | length == 0' "$cache" >/dev/null 2>&1; then
+       && jq -e '([.macs[]? | select(.answered == false)] | length == 0) and ([.claudeActivity[] | select(has("models") | not)] | length == 0)' "$cache" >/dev/null 2>&1; then
       cat "$cache"; return 0
     fi
   fi
@@ -2185,7 +2222,7 @@ cmd_insights() {
     def al: if . == "?" or . == null or . == "" then "unknown" else ($am[ascii_downcase] // split("@")[0]) end;
     def hsum: map(.usd) | add // 0;
     split("\n") | map(select(. != "") | split("\t")) as $l
-    | [$l[] | select(.[1] == "R") | {mac: .[0], h: (.[2] | tonumber), acct: (.[3] | al), ses: (if .[4] == "" then "no-id" else .[4] end), fam: .[5], usd: (.[6] | tonumber), n: (.[7] | tonumber)}] as $r
+    | [$l[] | select(.[1] == "R") | {mac: .[0], h: (.[2] | tonumber), acct: (.[3] | al), ses: (if .[4] == "" then "no-id" else .[4] end), fam: .[5], usd: (.[6] | tonumber), n: (.[7] | tonumber), tok: (.[8] // null | if . == null then null else tonumber end)}] as $r
     # One session has several logs (its subagents too); keep the titled, non-home entry.
     | ([$l[] | select(.[1] == "S") | {sid: .[2], folder: (.[3] // ""), title: (.[4] // "")}] | group_by(.sid)
         | map({key: .[0].sid, value: {title: ([.[] | .title | select(. != "")] | first // ""),
@@ -2212,7 +2249,9 @@ cmd_insights() {
          | map(max_by(.tokens) | del(.identity)) | sort_by(.h,.account,.session)),
        grokQuota: ([$l[] | select(.[1] == "G") | (.[2] | fromjson?) | select(.t >= ($now - $days * 86400) and .t <= $now)] | group_by(.account,.t) | map(last) | sort_by(.t)),
        claudeActivity: ($r | group_by(.mac,.acct,.ses,.h) | map({mac: .[0].mac, account: .[0].acct, session: .[0].ses, h: .[0].h,
-         folder: ($si[.[0].ses].folder // ""), title: ($si[.[0].ses].title // ""), usd: hsum})),
+         folder: ($si[.[0].ses].folder // ""), title: ($si[.[0].ses].title // ""), usd: hsum,
+         tokens: ([.[].tok | numbers] | if length == 0 then null else add end),
+         models: (group_by(.fam) | map({key: (.[0].fam | if . == null or . == "" then "other" else . end), value: hsum}) | from_entries)})),
        macs: ([$l[] | .[0]] | unique | map(. as $m | {name: $m, answered: ([$l[] | select(.[0] == $m and .[1] == "X")] | length == 0),
               readAt: ([$l[] | select(.[0] == $m and .[1] == "T") | .[2] | tonumber] | first // null),
               usd: ([$r[] | select(.mac == $m)] | hsum),
@@ -2264,7 +2303,10 @@ cmd_dash() {
   if ! printf '%s' "$json" | jq -e '.macs | type == "array"' >/dev/null 2>&1; then
     echo "dash: no fleet status (try: swap-guard fleet status)" >&2; return 1
   fi
-  printf '%s' "$json" | jq -r --argjson now "$(date +%s)" "$JQ_EPOCH"'
+  printf '%s' "$json" | jq -r --argjson now "$(date +%s)" --arg cxp "$(_codex_primary_name)" "$JQ_EPOCH"'
+    def cxname($dflt): if .kind != "codex" then .alias
+      elif .alias == "codex" then (if $cxp == "" then $dflt else $cxp end)
+      elif ((.alias // "") | startswith("codex-codex-")) then .alias[6:] else .alias end;
     def num: if type == "number" then . elif type == "string" then (tonumber? // ep) else null end;
     def when($t): if $t == null then "?"
       else ($t | floor) as $x
@@ -2300,7 +2342,7 @@ cmd_dash() {
           + (if ($dead | length) > 0 then "  ⚠ sign in again on " + ($dead | join(", ")) else "" end)),
       ( ($o.usage // [])[] | select(.kind == "codex")
         | ((.windows // []) | max_by(.pct // 0)) as $c
-        | "  \((if .alias == "codex" then "Codex" else .alias end) | pad(13)) \(bar($c.pct)) \(pct($c.pct))            resets \(when($c.resetsAt | num)) (\($c.label // "window"))"),
+        | "  \(cxname("codex") | pad(13)) \(bar($c.pct)) \(pct($c.pct))            resets \(when($c.resetsAt | num)) (\($c.label // "window"))"),
       "",
       "MACS",
       ( $o.macs[]
@@ -3786,7 +3828,11 @@ $(jq -cn --arg h "$h" '{name:$h, online:false}')"
   fi
   mkdir -p "$STATE_ROOT/cache" && printf '%s\n' "$out" > "$FLEET_CACHE.tmp.$$" && mv "$FLEET_CACHE.tmp.$$" "$FLEET_CACHE"
   if [ "$text" -eq 1 ]; then
-    printf '%s' "$out" | jq -r '(.macs[] |
+    printf '%s' "$out" | jq -r --arg cxp "$(_codex_primary_name)" '
+    def cxname($dflt): if .kind != "codex" then .alias
+      elif .alias == "codex" then (if $cxp == "" then $dflt else $cxp end)
+      elif ((.alias // "") | startswith("codex-codex-")) then .alias[6:] else .alias end;
+    (.macs[] |
       if .online then
         "\(.name)\(if .self then "" else " (" + .host + ")" end): \(.sessions) session(s)\(if .busy > 0 then ", \(.busy) busy" else "" end)"
         + " · load \(.load // "?") on \(.cpus // "?") cores · \(.memGB // "?") GB"
@@ -3796,7 +3842,7 @@ $(jq -cn --arg h "$h" '{name:$h, online:false}')"
         + (if (.sessionList // []) | any(.ctxPct != null) then " · ctx " + ([.sessionList[] | select(.ctxPct != null) | "\(.ctxPct)%"] | join(" ")) else "" end)
       else "\(.name): offline (no SSH answer)" end),
       (if (.usage // []) | length > 0 then
-        "room left: " + ([.usage[] | "\(.alias) " + (if .room == null then "?" else "\(.room | floor)%" end) + (if .best then " (best)" else "" end)
+        "room left: " + ([.usage[] | "\(cxname("codex")) " + (if .room == null then "?" else "\(.room | floor)%" end) + (if .best then " (best)" else "" end)
           + (if (.activeOn // []) | length > 0 then " on " + (.activeOn | join("/")) else "" end)] | join(" · "))
       else empty end)'
   else
@@ -5974,6 +6020,19 @@ cmd_version_check() {
     jq -cn --argjson now "$now" --arg v "$latest" '{version: $v, checkedAt: $now}' > "$cache.tmp.$$" && mv "$cache.tmp.$$" "$cache"
   fi
   jq -c --arg k "$(cat "$STATE_ROOT/kit-version" 2>/dev/null)" '. + {installed: $k, cached: false}' "$cache"
+}
+
+# The name the primary Codex account (~/.codex) is shown under in text views: the one set
+# in the Huddle app (Settings, key primaryCodexDisplayName), so every Mac's terminal says
+# what its menu bar says. OVERCLAUDE_CODEX_PRIMARY_NAME overrides it (set but empty =
+# the default). Empty output = no name set; callers then keep their default.
+_codex_primary_name() {
+  local n
+  if [ -n "${OVERCLAUDE_CODEX_PRIMARY_NAME+set}" ]; then n="$OVERCLAUDE_CODEX_PRIMARY_NAME"
+  else n="$(defaults read local.huddle.app primaryCodexDisplayName 2>/dev/null)"; fi
+  # Same rule as the app: any name, minus control characters, trimmed.
+  n="$(printf '%s' "$n" | tr -d '\000-\037\177' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  printf '%s' "$n"
 }
 
 # --- codex: the sibling CLI (overcodex) as another place to keep working -----------

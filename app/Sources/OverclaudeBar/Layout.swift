@@ -1,3 +1,4 @@
+import AppKit
 import OverclaudeCore
 import SwiftUI
 
@@ -25,6 +26,42 @@ extension DS {
     /// The page behind the cards.
     static let canvas = Color(hex: 0xF5F6F8)
     static let radius: CGFloat = 14
+    /// Cards inside a card (per-Mac cards, finding cards, the hero picture).
+    static let radiusInner: CGFloat = 12
+    /// Small blocks inside a row: banners, notes, toasts.
+    static let radiusSmall: CGFloat = 10
+    /// Chips and row highlights.
+    static let radiusChip: CGFloat = 8
+    /// Categorical colours for charts (projects, models, Macs): distinct in hue and
+    /// lightness, readable on white. "Other" is a quiet grey.
+    static let chart: [Color] = [0x2F6FDE, 0x22A39A, 0xE59A2F, 0xD8576B, 0x8A6BD8, 0x7A8496].map { Color(hex: $0) }
+    static let chartOther = Color(hex: 0xD5D9E0)
+    static func chartColor(_ i: Int) -> Color { chart[((i % chart.count) + chart.count) % chart.count] }
+}
+
+extension View {
+    /// The one card look: white (or `fill`) on a hairline, rounded.
+    func cardChrome(stroke: Color = DS.line, fill: Color = DS.card, radius: CGFloat = DS.radius, lineWidth: CGFloat = 1) -> some View {
+        self.background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(fill))
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(stroke, lineWidth: lineWidth))
+    }
+
+    /// The small caps label style ("TOP ACCOUNT", table headers, "COMING UP").
+    func smallCaps() -> some View {
+        self.font(DS.font(10, .bold)).tracking(0.6).foregroundStyle(DS.faint)
+    }
+}
+
+/// A short fact in a soft capsule; orange when it needs a look.
+struct Pill: View {
+    let text: String
+    var warn = false
+    init(_ text: String, warn: Bool = false) { self.text = text; self.warn = warn }
+    var body: some View {
+        Text(text).font(DS.font(11, .bold)).foregroundStyle(warn ? DS.warn : DS.muted)
+            .padding(.horizontal, 9).frame(height: 24)
+            .background(Capsule().fill(warn ? DS.warn.opacity(0.1) : DS.row))
+    }
 }
 
 /// Card title, its one-line explanation, and an optional control on the right.
@@ -75,8 +112,7 @@ struct DashCard<Accessory: View, Content: View>: View {
         }
         .padding(padding)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: DS.radius, style: .continuous).fill(DS.card))
-        .overlay(RoundedRectangle(cornerRadius: DS.radius, style: .continuous).strokeBorder(DS.line, lineWidth: 1))
+        .cardChrome()
     }
 }
 
@@ -135,7 +171,7 @@ struct StatTile: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(label.uppercased()).font(DS.font(10, .bold)).tracking(0.6).foregroundStyle(DS.faint).lineLimit(1)
+            Text(label.uppercased()).smallCaps().lineLimit(1)
             HStack(spacing: 7) {
                 if let tint { Circle().fill(tint).frame(width: 9, height: 9) }
                 Text(value).font(DS.font(22, .heavy)).foregroundStyle(valueColor).lineLimit(1).minimumScaleFactor(0.6)
@@ -146,10 +182,9 @@ struct StatTile: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(.horizontal, Space.pad).padding(.vertical, 16)
+        .padding(.horizontal, Space.pad).padding(.vertical, Space.stack)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: DS.radius, style: .continuous).fill(DS.card))
-        .overlay(RoundedRectangle(cornerRadius: DS.radius, style: .continuous).strokeBorder(DS.line, lineWidth: 1))
+        .cardChrome()
     }
 }
 
@@ -184,11 +219,17 @@ struct RankTable: View {
     var bar: CGFloat = 0
     /// A colour dot before each title (the row's tint), to match a chart beside it.
     var dot = false
+    /// Clicking a row (its id, and whether ⌘ or ⇧ was held). Nil: rows don't click.
+    var tap: ((String, Bool) -> Void)? = nil
+    /// Rows drawn as picked.
+    var active: Set<String> = []
+    /// The row opened under itself, and what it shows.
+    var expanded: String? = nil
+    var expansion: ((String) -> AnyView)? = nil
     @State private var all = false
     /// The column sorted by (nil = the order given, which is by usage), and its direction.
     @State private var sortCol: Int? = nil
     @State private var ascending = false
-    @State private var hovered: String? = nil
 
     private var sortable: Bool { rows.first.map { $0.sortKeys.count == columns.count } ?? false }
 
@@ -212,39 +253,57 @@ struct RankTable: View {
                     header(c.0, j).frame(width: c.1, alignment: .trailing)
                 }
             }
-            .font(DS.font(10, .bold)).tracking(0.5).foregroundStyle(DS.faint)
+            .smallCaps()
             .padding(.bottom, 8)
             Divider().overlay(DS.line)
             ForEach(Array(shown.enumerated()), id: \.element.id) { i, r in
                 VStack(spacing: 0) {
-                    row(r, i)
+                    clickable(row(r, i), r.id).hoverRow(radius: DS.radiusChip, inset: 8)
                         .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(DS.ink.opacity(hovered == r.id ? 0.035 : 0))
-                                .padding(.horizontal, -8)
+                            RoundedRectangle(cornerRadius: DS.radiusChip, style: .continuous)
+                                .fill(DS.ink.opacity(active.contains(r.id) ? 0.06 : 0))
+                                .padding(.horizontal, -8).padding(.vertical, -3)
                         )
-                        .onHover { h in withAnimation(Motion.quick) { hovered = h ? r.id : (hovered == r.id ? nil : hovered) } }
+                    if expanded == r.id, let expansion {
+                        expansion(r.id)
+                            .padding(.top, 6).padding(.bottom, 12)
+                            .transition(.opacity.combined(with: .offset(y: -4)))
+                    }
                     if i < shown.count - 1 { Divider().overlay(DS.line.opacity(0.7)) }
                 }
                 .transition(.opacity.combined(with: .offset(y: -6)))
             }
             if rows.count > limit {
                 Divider().overlay(DS.line)
-                Button { withAnimation(Motion.soft) { all.toggle() } } label: {
+                Button { animate(Motion.soft) { all.toggle() } } label: {
                     Text(all ? "Show fewer" : "Show all \(rows.count)")
                         .font(DS.font(11.5, .bold)).foregroundStyle(DS.muted)
                         .frame(maxWidth: .infinity).padding(.top, 10)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.press)
             }
+        }
+    }
+
+    @ViewBuilder private func clickable(_ v: some View, _ id: String) -> some View {
+        if let tap {
+            v.onTapGesture {
+                let m = NSEvent.modifierFlags
+                animate(Motion.soft) { tap(id, m.contains(.command) || m.contains(.shift)) }
+            }
+            .pointingHand()
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAddTraits(active.contains(id) ? .isSelected : [])
+        } else {
+            v
         }
     }
 
     @ViewBuilder private func header(_ t: String, _ j: Int) -> some View {
         if sortable {
             Button {
-                withAnimation(Motion.soft) {
+                animate(Motion.soft) {
                     if sortCol == j { if ascending { sortCol = nil; ascending = false } else { ascending = true } }
                     else { sortCol = j; ascending = false }
                 }
@@ -313,15 +372,26 @@ struct RankTable: View {
         }
         .padding(.vertical, 3)
         .contentShape(Rectangle())
-        .help(r.help)
+        // The full title (it may be cut short), then any detail.
+        .help(r.help.isEmpty || r.help == r.title ? r.title : "\(r.title)\n\(r.help)")
     }
 }
 
 /// Small caps label for a group inside a card ("COMING UP").
+/// The one-line empty state, the same in every card.
+struct EmptyLine: View {
+    let text: String
+    var body: some View {
+        Text(text).font(DS.font(12, .medium)).foregroundStyle(DS.muted)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 struct GroupLabel: View {
     let text: String
     var body: some View {
-        Text(text.uppercased()).font(DS.font(10, .bold)).tracking(0.6).foregroundStyle(DS.faint)
+        Text(text.uppercased()).smallCaps()
     }
 }
 
@@ -354,6 +424,7 @@ struct TabToolbar<Leading: View>: View {
                     ReadingNote(text: reading, since: since)
                 } else {
                     Text(note).font(DS.font(11, .semibold)).foregroundStyle(warn ? DS.warn : DS.muted).lineLimit(1)
+                        .help(note)
                         .transition(.opacity)
                 }
             }

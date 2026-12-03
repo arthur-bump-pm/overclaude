@@ -5,9 +5,11 @@ extension Insights {
         public let account, mac, session, folder: String
         public let h: Double
         public let tokens: Int
+        /// What the hour would cost at API list prices; nil when the model has no price.
+        public var usd: Double? = nil
         public var alias: String { account == "primary" ? "codex" : "codex-\(account)" }
         public var displayName: String {
-            account == "primary" ? CodexDisplayName.primary(fallback: "codex") : CodexDisplayName.namedAlias(alias)
+            CodexDisplayName.forProfile(account)
         }
     }
 }
@@ -73,12 +75,15 @@ public struct CodexActivitySummary {
 }
 
 /// A session-hour is one session with usage during an hour, attributed to its account and Mac.
+/// Built from the rows the filter keeps, so every card on the History tab agrees.
 public struct ActivitySummary {
     public struct Day: Identifiable {
         public var id: Date { date }
         public let date: Date
         public var byAccount: [String: Int] = [:]
         public var byMac: [String: Int] = [:]
+        /// Value by model family; Codex hours count as "codex".
+        public var models: [String: Double] = [:]
     }
     public struct Session: Identifiable {
         public let id: String
@@ -89,6 +94,13 @@ public struct ActivitySummary {
         public var accounts: [String: Set<Double>] = [:]
         public var usd = 0.0
         public var tokens = 0
+        /// Value by model family, when the Mac sent the split.
+        public var models: [String: Double] = [:]
+        /// Some hour had no price / no token count, so the total is a floor or unknown.
+        public var usdMissing = false
+        public var tokensMissing = false
+        public var usdKnown: Double? { usdMissing && usd == 0 ? nil : usd }
+        public var tokensKnown: Int? { tokensMissing && tokens == 0 ? nil : tokens }
     }
     public var days: [Day] = []
     public var sessions: [Session] = []
@@ -96,36 +108,47 @@ public struct ActivitySummary {
     public var names: [String: String] = [:]
     public var grid = Array(repeating: Array(repeating: 0.0, count: 24), count: 7)
     public var macGrids: [String: [[Double]]] = [:]
+    /// Value per account (hours without a price add nothing).
+    public var accountUsd: [String: Double] = [:]
+    public var usd = 0.0
     public var total: Int { days.reduce(0) { $0 + $1.byAccount.values.reduce(0, +) } }
 
-    public init(_ insights: Insights, calendar: Calendar = .current) {
-        var records: [(String, String, String, String, String, Double, Double, Int)] = []
+    public init(_ insights: Insights, filter: HistoryFilter = HistoryFilter(), calendar: Calendar = .current) {
+        typealias Row = (account: String, mac: String, id: String, folder: String, title: String, h: Double, usd: Double?, tokens: Int?, models: [String: Double])
+        var records: [Row] = []
         for r in insights.claudeActivity ?? [] {
-            records.append((r.account, r.mac, "claude|\(r.mac)|\(r.session)", r.folder, r.title, r.h, r.usd, 0))
+            records.append((r.account, r.mac, "claude|\(r.mac)|\(r.session)", r.folder, r.title, r.h, r.usd, r.tokens, r.models ?? [:]))
         }
         for r in insights.codexActivity ?? [] where r.tokens > 0 {
             names[r.alias] = r.displayName
-            records.append((r.alias, r.mac, "codex|\(r.session)", r.folder, "", r.h, 0, r.tokens))
+            records.append((r.alias, r.mac, "codex|\(r.session)", r.folder, "", r.h, r.usd, r.tokens, r.usd.map { ["codex": $0] } ?? [:]))
         }
         var daily: [Date: Day] = [:]
         var grouped: [String: Session] = [:]
-        for (account, mac, id, folder, title, h, usd, tokens) in records {
-            let date = Date(timeIntervalSince1970: h)
+        for r in records where filter.keeps(account: r.account, mac: r.mac, h: r.h, calendar: calendar) {
+            let date = Date(timeIntervalSince1970: r.h)
             let day = calendar.startOfDay(for: date)
             let weekday = (calendar.component(.weekday, from: date) + 5) % 7
             let hour = calendar.component(.hour, from: date)
-            daily[day, default: Day(date: day)].byAccount[account, default: 0] += 1
-            daily[day, default: Day(date: day)].byMac[mac, default: 0] += 1
-            hours[mac, default: [:]][account, default: 0] += 1
+            daily[day, default: Day(date: day)].byAccount[r.account, default: 0] += 1
+            daily[day, default: Day(date: day)].byMac[r.mac, default: 0] += 1
+            for (m, v) in r.models { daily[day]?.models[m, default: 0] += v }
+            hours[r.mac, default: [:]][r.account, default: 0] += 1
             grid[weekday][hour] += 1
-            if macGrids[mac] == nil { macGrids[mac] = Array(repeating: Array(repeating: 0.0, count: 24), count: 7) }
-            macGrids[mac]?[weekday][hour] += 1
-            grouped[id, default: Session(id: id, title: title, folder: folder, mac: mac)].hours.insert(h)
-            grouped[id]?.accounts[account, default: []].insert(h)
-            grouped[id]?.usd += usd
-            grouped[id]?.tokens += tokens
+            if macGrids[r.mac] == nil { macGrids[r.mac] = Array(repeating: Array(repeating: 0.0, count: 24), count: 7) }
+            macGrids[r.mac]?[weekday][hour] += 1
+            grouped[r.id, default: Session(id: r.id, title: r.title, folder: r.folder, mac: r.mac)].hours.insert(r.h)
+            grouped[r.id]?.accounts[r.account, default: []].insert(r.h)
+            for (m, v) in r.models { grouped[r.id]?.models[m, default: 0] += v }
+            if let v = r.usd { grouped[r.id]?.usd += v; accountUsd[r.account, default: 0] += v; usd += v } else { grouped[r.id]?.usdMissing = true }
+            if let t = r.tokens { grouped[r.id]?.tokens += t } else { grouped[r.id]?.tokensMissing = true }
         }
         days = daily.values.sorted { $0.date < $1.date }
-        sessions = grouped.values.sorted { $0.hours.count > $1.hours.count }
+        sessions = grouped.values.sorted { $0.hours.count == $1.hours.count ? $0.id < $1.id : $0.hours.count > $1.hours.count }
+    }
+
+    /// Session-hours per account across every Mac.
+    public var accountHours: [String: Int] {
+        hours.values.flatMap { $0 }.reduce(into: [String: Int]()) { $0[$1.key, default: 0] += $1.value }
     }
 }

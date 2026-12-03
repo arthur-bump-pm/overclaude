@@ -202,7 +202,9 @@ public struct Burn: Decodable, Sendable {
         return f.string(from: NSNumber(value: n)) ?? "\(n)"
     }
     public static func tokens(_ v: Double) -> String {
-        v >= 1_000_000 ? String(format: "%.1fM", v / 1_000_000) : v >= 1000 ? "\(Int((v / 1000).rounded()))k" : "\(Int(v))"
+        v >= 999_950_000 ? String(format: "%.1fB", v / 1_000_000_000)
+            : v >= 1_000_000 ? String(format: "%.1fM", v / 1_000_000)
+            : v >= 1000 ? "\(Int((v / 1000).rounded()))k" : "\(Int(v))"
     }
     /// mcp__claude-in-chrome → claude-in-chrome
     public static func tool(_ s: String) -> String { s.hasPrefix("mcp__") ? String(s.dropFirst(5)) : s }

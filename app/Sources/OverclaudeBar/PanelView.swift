@@ -25,7 +25,8 @@ struct PanelView: View {
                             .transition(.opacity.combined(with: .move(edge: .top)))
                     }
                     if let t = model.toast {
-                        toastView(t).padding(.horizontal, 10).padding(.bottom, 10)
+                        Toast(text: t, isError: model.toastIsError) { animate { model.toast = nil } }
+                            .padding(.horizontal, 10).padding(.bottom, 10)
                             .transition(.opacity.combined(with: .move(edge: .top)))
                     }
                 }
@@ -43,17 +44,7 @@ struct PanelView: View {
             } else {
                 Group {
                     if let e = model.error, !model.loading {
-                        VStack(spacing: 8) {
-                            Image(systemName: "wifi.exclamationmark").font(.system(size: 15, weight: .semibold)).foregroundStyle(DS.warn)
-                                .frame(width: 34, height: 34).background(Circle().fill(DS.warn.opacity(0.12)))
-                            Text("Couldn't read your Macs").font(DS.font(13, .heavy))
-                            Text(e).font(DS.font(10.5, .medium)).foregroundStyle(DS.muted).multilineTextAlignment(.center)
-                                .lineLimit(4).padding(.horizontal, 18)
-                            Button { Task { await model.refresh() } } label: {
-                                Text("Try again").font(DS.font(12, .heavy)).foregroundStyle(.white)
-                                    .padding(.horizontal, 14).frame(height: 26).background(Capsule().fill(DS.button))
-                            }.buttonStyle(.press).padding(.top, 2)
-                        }
+                        ReadFailed(title: "Couldn't read your Macs", detail: e, retry: { Task { await model.refresh() } }, compact: true)
                     } else {
                         VStack(spacing: 10) {
                             PixelLoader(dot: 5, gap: 2.5)
@@ -69,8 +60,8 @@ struct PanelView: View {
         }
         .frame(width: Self.width)
         .background(DS.card)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.black.opacity(0.08)))
+        .clipShape(RoundedRectangle(cornerRadius: DS.radiusInner, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: DS.radiusInner, style: .continuous).strokeBorder(DS.line))
         .foregroundStyle(DS.ink)
         .environment(\.colorScheme, .light)
     }
@@ -93,7 +84,7 @@ struct PanelView: View {
                 HStack(spacing: 10) {
                     Face(character: c, mood: m, size: 36, live: model.panelVisible)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("\(a.displayName) · \(a.planLabel)").font(DS.font(15, .heavy)).lineLimit(1)
+                        Text(a.title).font(DS.font(15, .heavy)).lineLimit(1)
                         HStack(spacing: 5) {
                             Circle().fill(st.color).frame(width: 6, height: 6)
                             Text(st.text).font(DS.font(11.5, .semibold)).foregroundStyle(st.color == DS.good ? DS.muted : st.color)
@@ -117,7 +108,7 @@ struct PanelView: View {
                     .font(DS.font(10.5, .medium)).foregroundStyle(DS.muted)
             }
         } else {
-            Text("This Mac isn't on a Claude account overclaude knows.").font(DS.font(13, .bold))
+            Text("This Mac isn't on a Claude account Huddle knows.").font(DS.font(13, .bold))
         }
 
         }
@@ -153,7 +144,7 @@ struct PanelView: View {
                 Task { await model.move(macTarget: s.moveTarget, mac: s.mac, to: s.to) }
             } label: {
                 Group {
-                    if model.moving != nil { ProgressView().controlSize(.mini).tint(.white) }
+                    if model.moving != nil { Spinner(size: 12, tint: .white) }
                     else { Text("Move").font(DS.font(12, .heavy)) }
                 }
                 .frame(width: 52, height: 26)
@@ -164,7 +155,7 @@ struct PanelView: View {
             .disabled(model.moving != nil)
         }
         .padding(9)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DS.tint(model.character(s.to))))
+        .background(RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous).fill(DS.tint(model.character(s.to))))
     }
 
     private func undoBanner(_ u: UndoRecord) -> some View {
@@ -187,23 +178,7 @@ struct PanelView: View {
             }.buttonStyle(.press).disabled(model.moving != nil)
         }
         .padding(9)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DS.row))
-    }
-
-    private func toastView(_ t: String) -> some View {
-        let bad = model.toastIsError
-        return HStack(alignment: .top, spacing: 7) {
-            Image(systemName: bad ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-                .font(.system(size: 11)).foregroundStyle(bad ? DS.bad : DS.good)
-            Text(t).font(DS.font(11.5, .semibold)).fixedSize(horizontal: false, vertical: true)
-            Spacer()
-            Button { animate { model.toast = nil } } label: {
-                Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).frame(width: 16, height: 16).contentShape(Rectangle())
-            }
-            .buttonStyle(.press).foregroundStyle(DS.muted).help("Dismiss")
-        }
-        .padding(9)
-        .background(RoundedRectangle(cornerRadius: 10).fill((bad ? DS.bad : DS.good).opacity(0.08)))
+        .background(RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous).fill(DS.row))
     }
 
     // MARK: accounts
@@ -211,11 +186,10 @@ struct PanelView: View {
     private func accounts(_ s: FleetStatus) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("ALL ACCOUNTS")
+                GroupLabel(text: "All accounts")
                 Spacer()
-                Text("LIMIT USED")
+                GroupLabel(text: "Limit used")
             }
-            .font(DS.font(9.5, .bold)).tracking(0.6).foregroundStyle(DS.faint)
             .padding(.horizontal, 14).padding(.top, 9).padding(.bottom, 2)
             ForEach(Rules.sortedAccounts(s)) { u in accountRow(u, s) }
         }
@@ -246,31 +220,16 @@ struct PanelView: View {
                             }
                         }
                     }
+                    // Every row reads the same: one meter (the week for Claude, the binding
+                    // window for Codex and Grok) and one short label beside it.
                     HStack(spacing: 8) {
                         Meter(label: nil, used: used, pace: nil, tint: DS.main(c), big: false)
-                        if u.usesWindows {
-                            Text(u.codexWindow?.label ?? "").font(DS.font(10, .semibold)).foregroundStyle(DS.muted)
-                                .frame(width: 58, alignment: .leading)
-                        } else {
-                            Text(u.fable?.pct.map { "Fable \(Int($0.rounded()))%" } ?? "")
-                                .font(DS.font(10, .semibold)).foregroundStyle(Meter.color(u.fable?.pct, tint: DS.muted))
-                                .frame(width: 58, alignment: .leading)
-                        }
+                        Text(u.sideLabel).font(DS.font(10, .semibold))
+                            .foregroundStyle(Meter.color(u.sidePct, tint: DS.muted))
+                            .frame(width: 58, alignment: .leading)
                     }
+                    .help(u.isGrok ? u.grokFreshness(now: model.now, checkedAt: s.checkedAt?.date) : "")
                 }
-            }
-            if u.usesWindows {
-                ForEach(Array((u.windows ?? []).enumerated()), id: \.offset) { _, window in
-                    HStack {
-                        Meter(label: window.label ?? "Limit", used: window.pct, pace: nil, tint: DS.main(c), big: false)
-                        Text(window.resetsAt.map { "resets \(Fmt.when($0.date, now: model.now))" } ?? "reset unknown")
-                            .font(DS.font(10, .medium)).foregroundStyle(DS.muted)
-                    }.padding(.leading, 35)
-                }
-            }
-            if u.isGrok {
-                Text(u.grokFreshness(now: model.now, checkedAt: s.checkedAt?.date))
-                    .font(DS.font(10, .medium)).foregroundStyle(DS.muted).padding(.leading, 35)
             }
             if let open = macs.first(where: { $0.id == model.expandedMac }) {
                 SessionList(mac: open).padding(.leading, 35)
@@ -291,7 +250,7 @@ struct PanelView: View {
 
     private func nameLine<C: View>(_ u: UsageEntry, _ note: (text: String, color: Color), @ViewBuilder chips: () -> C) -> some View {
         HStack(spacing: 5) {
-            Text("\(u.displayName) · \(u.planLabel)").font(DS.font(12.5, .bold)).lineLimit(1)
+            Text(u.title).font(DS.font(12.5, .bold)).lineLimit(1)
             chips()
             Spacer(minLength: 4)
             Text(note.text).font(DS.font(10.5, note.color == DS.muted ? .medium : .bold))
@@ -315,13 +274,16 @@ struct PanelView: View {
     /// or when it resets.
     private func rowNote(_ u: UsageEntry, _ s: FleetStatus, _ macs: [MacStatus]) -> (text: String, color: Color) {
         let now = model.now
-        if u.usesWindows { return (u.resetsAt.map { "resets \(Fmt.when($0, now: now))" } ?? "reset unknown", DS.muted) }
-        if !Rules.deadOn(u.email, in: s, now: now).isEmpty { return ("needs a login", DS.bad) }
-        if let r = Rules.room(u), r <= 1 { return ("back \(Fmt.when(u.sevenDay?.resetsAt?.date, now: now))", DS.muted) }
-        if u.sevenDay?.willLastToReset == false, let o = u.sevenDay?.projectedExhaustionAt?.date, !macs.isEmpty {
-            return ("out \(Fmt.when(o, now: now))", DS.bad)
+        if u.usesWindows {
+            if let r = Rules.room(u), r <= 1 { return ("Back \(Fmt.when(u.resetsAt, now: now))", DS.muted) }
+            return (u.resetsAt.map { "Resets \(Fmt.when($0, now: now))" } ?? "Reset unknown", DS.muted)
         }
-        return ("resets \(Fmt.when(u.sevenDay?.resetsAt?.date, now: now))", DS.muted)
+        if !Rules.deadOn(u.email, in: s, now: now).isEmpty { return ("Needs a login", DS.bad) }
+        if let r = Rules.room(u), r <= 1 { return ("Back \(Fmt.when(u.sevenDay?.resetsAt?.date, now: now))", DS.muted) }
+        if u.sevenDay?.willLastToReset == false, let o = u.sevenDay?.projectedExhaustionAt?.date, !macs.isEmpty {
+            return ("Out \(Fmt.when(o, now: now))", DS.bad)
+        }
+        return ("Resets \(Fmt.when(u.sevenDay?.resetsAt?.date, now: now))", DS.muted)
     }
 
     // MARK: footer
@@ -341,7 +303,7 @@ struct PanelView: View {
                 : "\(online)/\(s.allMacs.count) Macs · logins OK"
             let next = s.accounts.compactMap { u in Rules.loginEnds(u.email, in: s).map { (u.alias, $0.date) } }
                 .filter { $0.1 > now }.min { $0.1 < $1.1 }
-            detail = wrong.map { "\($0.mac) says \($0.alias), but its live login reads another account: a switch there didn't reach its keychain. Switch it on that Mac, or Move it again once it runs overclaude 1.12.\n" }.joined()
+            detail = wrong.map { "\($0.mac) says \($0.alias), but its live login reads another account: a switch there didn't reach its keychain. Switch it on that Mac, or Move it again once that Mac is updated.\n" }.joined()
                 + (next.map { "Next login end: \($0.0) \(Fmt.day($0.1))\n" } ?? "") + "Data: " + s.allMacs.map { m in
                 m.online == false ? "\(m.displayName) offline" : "\(m.displayName) \(Fmt.age(m.dataAgeSec ?? 0)) old"
             }.joined(separator: ", ")
@@ -485,18 +447,18 @@ struct SessionList: View {
                         .frame(width: 5, height: 5)
                     Text(s.label).font(DS.font(10.5, .bold)).lineLimit(1).help(s.cwd ?? "")
                     Spacer()
-                    Text(s.ctxPct.map { "\(Int($0))% ctx" } ?? "–").foregroundStyle(DS.muted)
+                    Text(s.ctxPct.map { "\(Int($0))% context" } ?? "–").foregroundStyle(DS.muted)
                 }
             }
             if (mac.sessionList ?? []).isEmpty {
                 Text(mac.online == false
                      ? "Not answering" + (mac.dataAgeSec.map { " · last read \(Fmt.age($0)) ago" } ?? "")
-                     : "No sessions open").foregroundStyle(mac.online == false ? DS.bad : DS.muted)
+                     : "No sessions open").foregroundStyle(DS.faint)
             }
         }
         .font(DS.font(10.5, .medium))
         .padding(7)
-        .background(RoundedRectangle(cornerRadius: 8).fill(DS.row))
+        .background(RoundedRectangle(cornerRadius: DS.radiusChip, style: .continuous).fill(DS.row))
     }
 }
 

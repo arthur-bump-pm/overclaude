@@ -137,5 +137,24 @@ public enum Fmt {
         return "\(max(0, Int(seconds / 3600))) h"
     }
 
+    /// Dollars, the same on every tab: "$842", "$4.3k".
+    public static func money(_ v: Double?) -> String {
+        guard let v else { return "–" }
+        return v >= 1000 ? String(format: "$%.1fk", v / 1000) : String(format: "$%.0f", v)
+    }
+
+    /// "1 Mac", "3 Macs".
+    public static func count(_ n: Int, _ one: String, _ many: String? = nil) -> String {
+        "\(n) \(n == 1 ? one : (many ?? one + "s"))"
+    }
+
+    /// A model id as shown everywhere: kept as written ("claude-opus-4-7").
+    public static func model(_ raw: String?) -> String { raw ?? "?" }
+
+    /// A session's accounts: names joined by "+", or "N accounts" past two.
+    public static func accounts(_ names: [String]) -> String {
+        names.count > 2 ? "\(names.count) accounts" : names.joined(separator: "+")
+    }
+
     public static func pct(_ v: Double?) -> String { v.map { "\(Int($0.rounded()))%" } ?? "?" }
 }

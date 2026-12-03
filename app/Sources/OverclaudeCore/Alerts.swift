@@ -103,7 +103,7 @@ public enum AlertEngine {
                 let ended = a.loginExpiresAt.map { $0.date <= now } ?? false
                 let active = a.active == true
                 if a.status == "relogin_required" || ended {
-                    let fix = a.number.map { "On \(m.displayName): swap-guard login \($0)" } ?? "Sign in again on \(m.displayName)"
+                    let fix = a.number.map { "On \(m.displayName), run swap-guard login \($0) in Terminal" } ?? "Sign in again on \(m.displayName)"
                     let busy = active && (m.busy ?? 0) > 0 ? ", with \(m.busy!) session\(m.busy == 1 ? "" : "s") busy" : ""
                     emit(Alert(key: "dead:\(m.name):\(email.lowercased()):\(dayKey(now, calendar: calendar))",
                                rule: .deadLogin,
@@ -115,7 +115,7 @@ public enum AlertEngine {
                     emit(Alert(key: "ending:\(email.lowercased()):\(dayKey(now, calendar: calendar))",
                                rule: .loginEnding,
                                title: "\(label)'s login ends \(Fmt.day(end)) (\(Fmt.left(end.timeIntervalSince(now))))",
-                               body: "Renew it on \(m.displayName): swap-guard login \(a.number.map(String.init) ?? "<n>").",
+                               body: a.number.map { "Renew it on \(m.displayName): in Terminal, run swap-guard login \($0)." } ?? "Sign in again on \(m.displayName).",
                                at: now),
                          throughQuiet: false)
                 }
@@ -226,15 +226,9 @@ public enum AlertEngine {
         if !state.held.isEmpty {
             lines.append("\(state.held.count) held: " + state.held.map(\.title).joined(separator: "; ") + ".")
         }
-        let resetsToday = s.accounts.filter { $0.sevenDay?.resetsAt.map { calendar.isDate($0.date, inSameDayAs: now) } ?? false }
-        for u in resetsToday { lines.append("\(u.alias) resets \(Fmt.when(u.sevenDay?.resetsAt?.date, now: now, calendar: calendar)).") }
-        for c in s.windowAccounts {
-            let name = c.alias == "codex" ? CodexDisplayName.primary(fallback: "Codex") : c.displayName
-            if let room = Rules.room(c) {
-                let reset = c.resetsAt.map { ", resets \(Fmt.when($0, now: now, calendar: calendar))" } ?? ""
-                lines.append("\(name): \(Fmt.pct(100 - room)) used\(reset).")
-            }
-        }
+        // One rule for every provider: an account gets a line when it resets today.
+        let resetsToday = (s.usage ?? []).filter { $0.resetsAt.map { calendar.isDate($0, inSameDayAs: now) } ?? false }
+        for u in resetsToday { lines.append("\(u.displayName) resets \(Fmt.when(u.resetsAt, now: now, calendar: calendar)).") }
         state.held = []
         return Alert(key: "summary:\(day)", rule: .summary, title: title, body: lines.joined(separator: " "), at: now)
     }

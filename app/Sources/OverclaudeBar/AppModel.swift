@@ -40,15 +40,66 @@ final class AppModel: ObservableObject {
     @Published var now = Date()
     /// The usage history; read only while the dashboard is open, dropped when it closes.
     @Published var history: History?
-    var dashboardOpen = false { didSet { if !dashboardOpen { history = nil; insights = nil; burn = nil; burnShown = false } } }
+    var dashboardOpen = false { didSet { if !dashboardOpen { history = nil; insights = nil; burn = nil; burnShown = false; historyShown = false; historyFilter = HistoryFilter(); historyOpenSession = nil } } }
     /// History across every Mac, for the dashboard's History tab (read on demand).
-    @Published var insights: Insights? {
-        didSet { activitySummary = insights.map { ActivitySummary($0) } }
-    }
+    @Published var insights: Insights? { didSet { rebuildHistory() } }
+    /// What the History tab is narrowed to (a stretch of time, accounts, Macs, hours).
+    @Published var historyFilter = HistoryFilter() { didSet { if historyFilter != oldValue { rebuildHistory() } } }
+    /// The work the filter keeps.
     private(set) var activitySummary: ActivitySummary?
+    /// Weekly quota per account in the filtered stretch (every account: the table that
+    /// shows it marks the picked ones instead of hiding the rest).
+    private(set) var quotaStats: [QuotaStats] = []
+    /// "What to change": from the whole range, so picking one doesn't change the list.
+    private(set) var historyFindings: [HistoryFinding] = []
+    private var activityCache: [HistoryFilter: ActivitySummary] = [:]
+    /// The session opened under its row in "Where the usage went".
+    @Published var historyOpenSession: String?
     @Published var loadingInsights = false
     /// A new range keeps the old numbers on screen (dimmed) until the new ones arrive.
-    @Published var insightsDays = 14 { didSet { if insightsDays != oldValue { loadInsights(); if burnShown { loadBurn() } } } }
+    @Published var insightsDays = 14 { didSet { if insightsDays != oldValue { historyFilter = HistoryFilter(); loadInsights(); if burnShown { loadBurn() } } } }
+
+    /// The point where an account counts as used up: the lowest auto-swap threshold
+    /// on any Mac (the kit moves off an account there), else 97%.
+    var fullAt: Double { (status?.allMacs ?? []).compactMap(\.autoThreshold).min() ?? 97 }
+
+    /// Built once per new read or filter, never while drawing (hover redraws often).
+    private func rebuildHistory() {
+        activityCache = [:]
+        guard let ins = insights else {
+            activitySummary = nil; quotaStats = []; historyFindings = []; return
+        }
+        let f = historyFilter
+        let end = Date(), start = end.addingTimeInterval(-Double(ins.days) * 86_400)
+        let whole = historyActivity(HistoryFilter())
+        activitySummary = historyActivity(f)
+        let weekly = ins.weeklyAccounts
+        let all = QuotaStats.compute(weekly, from: start, to: end, cap: fullAt,
+                                     usd: { k, a, b in ins.usd(account: k, filter: HistoryFilter(from: a, to: b)) })
+        historyFindings = HistoryFinding.compute(quota: all, activity: whole, days: ins.days)
+        var others = f; others.accounts = []
+        // Quota belongs to the account, not a Mac or an hour of the day: with those picked,
+        // "per 1%" would set part of the work against all of the quota, so it stays out.
+        let partial = !f.macs.isEmpty || f.weekday != nil || f.hours != nil
+        quotaStats = others.isEmpty ? all
+            : QuotaStats.compute(weekly, from: max(start, f.from ?? start), to: min(end, f.to ?? end), cap: fullAt,
+                                 usd: { k, a, b in
+                                     guard !partial else { return nil }
+                                     var g = others; g.from = a; g.to = b
+                                     return ins.usd(account: k, filter: g)
+                                 })
+    }
+
+    /// The work under any filter (each chart leaves out the part it draws itself, so
+    /// what you click in a chart stays in it). Kept until the next read or filter.
+    func historyActivity(_ f: HistoryFilter) -> ActivitySummary {
+        if let a = activityCache[f] { return a }
+        guard let ins = insights else { return ActivitySummary(Insights.empty) }
+        let a = ActivitySummary(ins, filter: f)
+        activityCache[f] = a
+        return a
+    }
+
     /// When the read now running began (for the elapsed time while loading).
     @Published var insightsSince: Date?
     @Published var burnSince: Date?
@@ -58,6 +109,8 @@ final class AppModel: ObservableObject {
     @Published var burnFailed = false
     /// The Burn tab is the one showing (so a range change reads it too).
     var burnShown = false
+    /// The History tab is the one showing (so a refresh reads it too).
+    var historyShown = false
 
     /// Shows the last result at once, then reads fresh (each Mac's logs; the first
     /// read of a Mac can take minutes, later ones reuse its cache).
@@ -222,6 +275,15 @@ final class AppModel: ObservableObject {
         now = Date()
         if let l = lastRead, now.timeIntervalSince(l) < 30 { return }
         Task { await refresh() }
+    }
+
+    /// Refresh, from the dashboard's button or ⌘R: the fleet, and the dashboard tab
+    /// that is showing (History or Burn).
+    func refreshAll() {
+        Task { await refresh() }
+        guard dashboardOpen else { return }
+        if historyShown { loadInsights(force: true) }
+        if burnShown { loadBurn(force: true) }
     }
 
     func refresh() async {

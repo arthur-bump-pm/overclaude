@@ -131,6 +131,11 @@ public struct Insights: Decodable, Sendable {
         public let account, mac, session, folder, title: String
         public let h: Double
         public let usd: Double
+        /// Tokens in that hour (older kits don't send it).
+        public var tokens: Int? = nil
+        /// The hour's value split by model family (fable, opus, sonnet, haiku, other);
+        /// older kits don't send it.
+        public var models: [String: Double]? = nil
     }
     @Lenient public var claudeActivity: [ClaudeActivity]?
     @Lenient public var grokQuota: [GrokQuota]?
@@ -155,7 +160,9 @@ public struct Insights: Decodable, Sendable {
         for (name, readings) in Dictionary(grouping: quota, by: \.account).sorted(by: { $0.key < $1.key }) {
             let identities = Dictionary(grouping: readings) { $0.identity ?? "" }
             for (identity, readings) in identities.sorted(by: { $0.key < $1.key }) {
-              for (minutes, samples) in Dictionary(grouping: readings, by: \.minutes).sorted(by: { $0.key > $1.key }) {
+              let byWindow = Dictionary(grouping: readings, by: \.minutes)
+              // One line per account, like Claude's week: the weekly window when there is one.
+              for (minutes, samples) in byWindow.sorted(by: { $0.key > $1.key }) where minutes == 10080 || byWindow[10080] == nil {
                 let accountAlias = name == "primary" ? "codex" : "codex-\(name)"
                 var alias = accountAlias
                 if identities.count > 1 { alias += " (\(identity.isEmpty ? "unidentified" : String(identity.prefix(6))))" }
@@ -172,7 +179,7 @@ public struct Insights: Decodable, Sendable {
                 row.shortWindow = minutes != 10080
                 row.chartAccount = accountAlias
                 if name == "primary" {
-                    row.chartName = CodexDisplayName.primary(fallback: "codex") + String(alias.dropFirst("codex".count))
+                    row.chartName = CodexDisplayName.primary() + String(alias.dropFirst("codex".count))
                 } else {
                     row.chartName = CodexDisplayName.namedAlias(alias)
                 }
@@ -186,7 +193,7 @@ public struct Insights: Decodable, Sendable {
             while result.contains(where: { $0.alias == alias }) { alias += " (Grok)" }
             let points = samples.sorted { $0.t < $1.t }.map { Point(t: $0.t, w: $0.pct) }
             var row = Account(alias: alias, series: points)
-            row.chartName = "Grok · \(name)"
+            row.chartName = accountAlias
             row.chartAccount = accountAlias
             result.append(row)
         }

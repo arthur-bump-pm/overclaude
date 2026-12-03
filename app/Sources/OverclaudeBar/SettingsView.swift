@@ -15,7 +15,6 @@ struct SettingsView: View {
     }()
     @State private var login = false
     @State private var notifications: Bool?
-    @State private var showGrokUsage = CommandLine.arguments.contains("--connect-grok-usage")
 
     enum Tab: String, CaseIterable { case alerts = "Alerts", characters = "Characters", general = "General" }
 
@@ -48,9 +47,6 @@ struct SettingsView: View {
             Task { await checkNotifications() }
         }
         .onAppear { login = model.launchAtLogin }
-        .sheet(isPresented: $showGrokUsage) {
-            GrokUsageView(model: model).frame(minWidth: 760, minHeight: 560)
-        }
     }
 
     private var tabs: some View {
@@ -94,10 +90,10 @@ struct SettingsView: View {
                 }
                 .font(DS.font(12, .medium))
                 .disabled(!model.settings.quietEnabled)
-                .opacity(model.settings.quietEnabled ? 1 : 0.45)
+                // Dimmed once, whichever switch turned it off.
+                .opacity(model.settings.quietEnabled && model.settings.enabled ? 1 : 0.45)
             }
             .disabled(!model.settings.enabled)
-            .opacity(model.settings.enabled ? 1 : 0.5)
             Card {
                 Row("Daily summary", "Which account to use first, overnight swaps, today's resets") {
                     Toggle("", isOn: $model.settings.summaryEnabled).labelsHidden()
@@ -110,10 +106,9 @@ struct SettingsView: View {
                 }
                 .font(DS.font(12, .medium))
                 .disabled(!model.settings.summaryEnabled)
-                .opacity(model.settings.summaryEnabled ? 1 : 0.45)
+                .opacity(model.settings.summaryEnabled && model.settings.enabled ? 1 : 0.45)
             }
             .disabled(!model.settings.enabled)
-            .opacity(model.settings.enabled ? 1 : 0.5)
         }
     }
 
@@ -130,7 +125,7 @@ struct SettingsView: View {
             }
         }
         .padding(10)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DS.bad.opacity(0.07)))
+        .background(RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous).fill(DS.bad.opacity(0.07)))
     }
 
     // MARK: characters
@@ -187,21 +182,14 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 12) {
             Card {
                 Row("Check every", "How often the app reads all your Macs") {
-                    Picker("", selection: $model.pollMinutes) {
-                        Text("1 min").tag(1.0)
-                        Text("2 min").tag(2.0)
-                        Text("5 min").tag(5.0)
-                    }
-                    .labelsHidden().pickerStyle(.segmented).frame(width: 150)
+                    Segmented(options: [(1.0, "1 min"), (2.0, "2 min"), (5.0, "5 min")], selection: $model.pollMinutes, height: 26)
+                        .fixedSize()
                 }
             }
             Card {
                 Row("Menu bar icon", "The active account's character") {
-                    Picker("", selection: $model.plainMenuIcon) {
-                        Text("Colour").tag(false)
-                        Text("Plain").tag(true)
-                    }
-                    .labelsHidden().pickerStyle(.segmented).frame(width: 150)
+                    Segmented(options: [(false, "Colour"), (true, "Plain")], selection: $model.plainMenuIcon, height: 26)
+                        .fixedSize()
                 }
                 Divider().overlay(DS.line)
                 Row("Battery meter", model.menuMeter ? "Shows the week left, draining like a battery" : "Shows the week used as a number") {
@@ -209,8 +197,9 @@ struct SettingsView: View {
                 }
             }
             Card {
-                Row((model.status?.windowAccounts.contains { $0.isGrok } ?? false) ? "Grok / Cursor usage" : "Connect Grok / Cursor", nil) {
-                    SmallButton("Open") { showGrokUsage = true }
+                let connected = GrokDashboardSync.shared.connected || (model.status?.windowAccounts.contains { $0.isGrok } ?? false)
+                Row("Grok usage", connected ? "Its weekly use (read from Cursor) shows beside your accounts" : "Show Grok's weekly use, read from Cursor, beside your accounts") {
+                    SmallButton(connected ? "Manage…" : "Connect…") { GrokUsageWindow.show(model: model) }
                 }
             }
             Card {
@@ -229,7 +218,7 @@ struct SettingsView: View {
                     }
                 }
             }
-            Text("Huddle \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "") · reads swap-guard fleet status")
+            Text("Huddle \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "") · reads all your Macs over the network")
                 .font(DS.font(10.5, .medium)).foregroundStyle(DS.faint)
                 .frame(maxWidth: .infinity)
         }
@@ -251,7 +240,7 @@ struct Card<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: spacing) { content }
             .padding(.horizontal, 12).padding(.vertical, 10)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DS.row))
+            .background(RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous).fill(DS.row))
     }
 }
 

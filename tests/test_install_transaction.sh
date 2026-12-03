@@ -206,6 +206,18 @@ assert invoke(home,['recover','--transaction',journal.name]) == 0
 assert not (home/'.local/bin/overclaude-codex-continue').exists()
 assert json.loads((journal/'journal.json').read_text())['state']=='rolled_back'
 
+# A finished journal from an older kit that managed one file fewer does not block the
+# next install; an unfinished one still does (it must cover every file to roll back).
+home = newhome('older-kit'); assert invoke(home,['apply','--version','test']) == 0
+rootdir=home/'.claude-swap-backup/install-transactions'; journal=next(p for p in rootdir.iterdir() if p.is_dir())
+manifest=json.loads((journal/'journal.json').read_text()); manifest['entries']=manifest['entries'][1:]; (journal/'journal.json').write_text(json.dumps(manifest))
+assert invoke(home,['list']) == 0
+assert invoke(home,['apply','--version','test']) == 0
+manifest['state']='applying'; (journal/'journal.json').write_text(json.dumps(manifest))
+assert invoke(home,['apply','--version','test']) != 0
+manifest['state']='committed'; manifest['entries']=[]; (journal/'journal.json').write_text(json.dumps(manifest))
+assert invoke(home,['list']) != 0
+
 # Corrupt data, malicious targets, invalid IDs, and lock contention fail safely.
 home = newhome('badjournal'); assert invoke(home,['apply','--version','test']) == 0
 rootdir=home/'.claude-swap-backup/install-transactions'; journal=next(p for p in rootdir.iterdir() if p.is_dir())

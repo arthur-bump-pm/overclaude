@@ -56,7 +56,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if CommandLine.arguments.contains("--test-notification") { Notifier.test() }
         // Debug: open the panel or Settings once the first reading is in.
         if args.contains("--open-panel") { DispatchQueue.main.asyncAfter(deadline: .now() + 6) { self.showPopover() } }
-        if args.contains("--open-settings") || args.contains("--connect-grok-usage") { DispatchQueue.main.asyncAfter(deadline: .now() + 6) { self.openSettings() } }
+        if args.contains("--open-settings") { DispatchQueue.main.asyncAfter(deadline: .now() + 6) { self.openSettings() } }
+        if args.contains("--connect-grok-usage") { DispatchQueue.main.asyncAfter(deadline: .now() + 6) { GrokUsageWindow.show(model: self.model) } }
         if let i = args.firstIndex(of: "--dashboard-png"), i + 1 < args.count {
             // Debug: the whole dashboard, unscrolled, to a PNG once the data is in.
             model.dashboardOpen = true
@@ -86,6 +87,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     model.loadingBurn = false; model.loadingInsights = false; model.burnFailed = true; model.insightsFailed = true
                 }
                 if args.contains("--dashboard-update-failed") { model.error = "Couldn't read fleet status: timed out after 60 s" }
+                // --history-filter "account=work,mac=hub,days=2,hours=13-18,weekday=Tue": the
+                // History tab narrowed as if picked by hand (days=N: the last N whole days).
+                // --history-open-session: the top session opened under its row.
+                if let j = args.firstIndex(of: "--history-filter"), j + 1 < args.count {
+                    model.historyFilter = Self.historyFilter(args[j + 1], now: Date())
+                }
+                if args.contains("--history-open-session") { model.historyOpenSession = model.activitySummary?.sessions.first?.id }
                 var width = DashboardView.size.width
                 if let j = args.firstIndex(of: "--dashboard-width"), j + 1 < args.count, let v = Double(args[j + 1]) { width = v }
                 let r = ImageRenderer(content: DashboardView(model: model, scrolls: false, fixedWidth: width).environment(\.motionOff, true))
@@ -142,7 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
             w.appearance = NSAppearance(named: .aqua)
-            w.backgroundColor = NSColor(red: 0xF5 / 255, green: 0xF6 / 255, blue: 0xF8 / 255, alpha: 1)
+            w.backgroundColor = NSColor(DS.canvas)
             w.setContentSize(DashboardView.size)
             w.isReleasedWhenClosed = false
             w.center()
@@ -163,7 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// A small menu so the usual keys work in the windows: ⌘, Settings, ⌘R refresh,
-    /// ⌘W close, ⌘Q quit, and copy/select all in text. Not shown (the app has no Dock
+    /// ⌘W close, ⌘M minimize, ⌘Q quit, and undo/cut/copy/paste/select all in text. Not shown (the app has no Dock
     /// icon), only listened to.
     func installMenu() {
         let main = NSMenu()
@@ -177,7 +185,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appItem.submenu = app
         let editItem = NSMenuItem(); main.addItem(editItem)
         let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = edit
         let winItem = NSMenuItem(); main.addItem(winItem)
@@ -189,12 +202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     @objc func menuSettings() { openSettings() }
     @objc func menuDashboard() { openDashboard() }
-    @objc func menuRefresh() {
-        guard let model else { return }
-        Task { @MainActor in await model.refresh() }
-        if model.insights != nil { model.loadInsights(force: true) }
-        if model.dashboardOpen && model.burnShown { model.loadBurn(force: true) }
-    }
+    @objc func menuRefresh() { model?.refreshAll() }
 
     func applicationWillTerminate(_ notification: Notification) {
         SwapGuard.clearHeartbeat()
@@ -269,7 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let host = NSHostingController(rootView: SettingsView(model: model))
             let w = NSWindow(contentViewController: host)
             w.title = "Huddle Settings"
-            w.styleMask = [.titled, .closable, .fullSizeContentView]
+            w.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
             w.appearance = NSAppearance(named: .aqua)
@@ -310,7 +318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         b.image = MenuGlyph.image(active: c, text: shown.map { "\(Int($0.rounded()))%" } ?? (model.error != nil ? "!" : "…"),
                                   target: target, dot: model.needsYou, plain: model.plainMenuIcon || args.contains("--menu-plain"),
                                   meter: meter, used: used)
-        b.toolTip = a.map { "\($0.alias): \(shown.map { "\(Int($0.rounded()))%" } ?? "–") of the week \(shown == used ? "used" : "left")" + (sug.map { " · move \($0.mac) → \($0.to)" } ?? "") } ?? "Huddle"
+        b.toolTip = a.map { "\($0.displayName): \(shown.map { "\(Int($0.rounded()))%" } ?? "–") of the week \(shown == used ? "used" : "left")" + (sug.map { " · move \($0.mac) → \($0.to)" } ?? "") } ?? "Huddle"
     }
 
     /// Writes the menu bar item, light and dark, to a PNG (for checking the glyph).
@@ -467,4 +475,32 @@ MainActor.assumeIsolated {
     app.delegate = delegate
     app.setActivationPolicy(.accessory)
     withExtendedLifetime(delegate) { app.run() }
+}
+
+extension AppDelegate {
+    /// Reads a debug filter spec ("account=work,mac=hub,days=2,hours=13-18,weekday=Tue").
+    static func historyFilter(_ spec: String, now: Date) -> HistoryFilter {
+        var f = HistoryFilter()
+        let cal = Calendar.current
+        for part in spec.split(separator: ",") {
+            let kv = part.split(separator: "=", maxSplits: 1).map(String.init)
+            guard kv.count == 2 else { continue }
+            switch kv[0] {
+            case "account": f.accounts.insert(kv[1])
+            case "mac": f.macs.insert(kv[1])
+            case "days":
+                if let n = Int(kv[1]), n > 0 {
+                    let end = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: now)) ?? now
+                    f.from = cal.date(byAdding: .day, value: -n, to: end); f.to = end
+                }
+            case "hours":
+                let b = kv[1].split(separator: "-").compactMap { Int($0) }
+                if b.count == 2, b[0] < b[1] { f.hours = b[0]..<b[1] } else if b.count == 1 { f.hours = b[0]..<(b[0] + 1) }
+            case "weekday":
+                f.weekday = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"].firstIndex(of: kv[1].lowercased().prefix(3).description)
+            default: break
+            }
+        }
+        return f
+    }
 }

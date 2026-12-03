@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import WebKit
 import OverclaudeCore
@@ -10,7 +11,10 @@ final class GrokDashboardSync: NSObject, ObservableObject, WKNavigationDelegate,
     private let key = "grokUsageDashboardURL"
     private let planKey = "grokUsageDashboardPlan"
     private let defaults = UserDefaults.standard
+    /// How the last message reads: plain, it worked, or something to fix.
+    enum MessageKind { case info, good, bad }
     @Published private(set) var message = ""
+    @Published private(set) var messageKind: MessageKind = .info
     @Published private(set) var busy = false
     @Published private(set) var connected = false
     @Published private(set) var page = ""
@@ -102,7 +106,7 @@ final class GrokDashboardSync: NSObject, ObservableObject, WKNavigationDelegate,
         connected = false
         defaults.removeObject(forKey: key)
         defaults.removeObject(forKey: planKey)
-        message = "Automatic readings stopped."
+        say("Automatic readings stopped.")
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -114,7 +118,7 @@ final class GrokDashboardSync: NSObject, ObservableObject, WKNavigationDelegate,
         guard let scheduledLoad, scheduledLoad === navigation else { return }
         self.scheduledLoad = nil
         guard !setupOpen, Self.usageURL(webView.url) == savedURL else {
-            message = "Open your signed-in Usage page to resume automatic readings."
+            say("Open your signed-in Usage page to resume automatic readings.", .bad)
             return
         }
         pending = Task { [weak self] in
@@ -127,13 +131,13 @@ final class GrokDashboardSync: NSObject, ObservableObject, WKNavigationDelegate,
                     return
                 }
             }
-            message = "Weekly usage was unavailable on the last refresh."
+            say("Weekly usage wasn't on the page at the last refresh.", .bad)
             if CommandLine.arguments.contains("--diagnose-grok-sync") { NSLog("Grok weekly card unavailable") }
         }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        if (error as NSError).code != NSURLErrorCancelled { message = "Couldn’t load the dashboard. Check your connection or enter a reading." }
+        if (error as NSError).code != NSURLErrorCancelled { say("Couldn't load the dashboard. Check your connection, or enter a reading.", .bad) }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
@@ -202,7 +206,7 @@ final class GrokDashboardSync: NSObject, ObservableObject, WKNavigationDelegate,
         let revision = connectionRevision
         guard let url = Self.usageURL(browser.url), let amount = await readPercent(),
               setupOpen, revision == connectionRevision, Self.usageURL(browser.url) == url else {
-            message = "Open Usage in the signed-in dashboard. If it doesn’t show weekly usage, enter the percentage from Grok Bot."
+            say("Open Usage in the signed-in dashboard. If it doesn't show weekly usage, enter a reading instead.", .bad)
             return
         }
         if await record(amount, plan: plan, reset: nil, dashboard: true),
@@ -211,6 +215,11 @@ final class GrokDashboardSync: NSObject, ObservableObject, WKNavigationDelegate,
             defaults.set(plan, forKey: planKey)
             connected = true
         }
+    }
+
+    private func say(_ text: String, _ kind: MessageKind = .info) {
+        message = text
+        messageKind = kind
     }
 
     @discardableResult
@@ -228,12 +237,12 @@ final class GrokDashboardSync: NSObject, ObservableObject, WKNavigationDelegate,
                   response["error"] == nil, response["ok"] as? Bool != false, !response.isEmpty else {
                 throw SwapGuard.Failure(description: "Reading could not be saved.")
             }
-            message = "Saved \(amount.formatted())% weekly usage."
+            say("Saved \(amount.formatted())% weekly usage.", .good)
             await model?.refresh()
             if model?.dashboardOpen == true { model?.loadInsights(force: true) }
             return true
         } catch {
-            message = "Couldn’t save the reading. Check that overclaude is installed and try again."
+            say("Couldn't save the reading. Check that overclaude is installed and try again.", .bad)
             return false
         }
     }
@@ -245,8 +254,48 @@ private struct GrokDashboardBrowser: NSViewRepresentable {
     func updateNSView(_ nsView: WKWebView, context: Context) {}
 }
 
+/// The Grok usage window, opened from Settings. Its own window: the browser needs
+/// more room than the Settings window has.
+@MainActor
+enum GrokUsageWindow {
+    private static var window: NSWindow?
+
+    static func show(model: AppModel) {
+        if window == nil {
+            let host = NSHostingController(rootView: GrokUsageView(model: model, onDone: { close() }))
+            host.sizingOptions = []
+            let w = NSWindow(contentViewController: host)
+            w.title = "Grok usage"
+            w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            w.titlebarAppearsTransparent = true
+            w.titleVisibility = .hidden
+            w.appearance = NSAppearance(named: .aqua)
+            w.backgroundColor = .white
+            w.setContentSize(NSSize(width: 760, height: 640))
+            w.contentMinSize = NSSize(width: 560, height: 480)
+            w.isReleasedWhenClosed = false
+            // Closing drops the view, so the setup ends (the browser goes back to timed reads).
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in
+                MainActor.assumeIsolated {
+                    // Ends the setup even if the view's onDisappear doesn't run, so timed reads resume.
+                    GrokDashboardSync.shared.closeSetup()
+                    window?.contentViewController = nil
+                    window = nil
+                }
+            }
+            w.center()
+            window = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    static func close() { window?.close() }
+}
+
 struct GrokUsageView: View {
     @ObservedObject var model: AppModel
+    var onDone: (() -> Void)? = nil
     @ObservedObject private var sync = GrokDashboardSync.shared
     @Environment(\.dismiss) private var dismiss
     @State private var manual = false
@@ -255,57 +304,80 @@ struct GrokUsageView: View {
     @State private var hasReset = false
     @State private var reset = Date().addingTimeInterval(86400)
 
+    /// The typed percentage: "42", "42.5" or "42%"; nil when it isn't 0…100.
+    private var reading: Double? {
+        var t = amount.trimmingCharacters(in: .whitespaces)
+        if t.hasSuffix("%") { t = String(t.dropLast()).trimmingCharacters(in: .whitespaces) }
+        guard let n = Double(t), n.isFinite, (0...100).contains(n) else { return nil }
+        return n
+    }
+    private var amountInvalid: Bool { !amount.trimmingCharacters(in: .whitespaces).isEmpty && reading == nil }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: Space.stack) {
             HStack {
-                Text("Grok / Cursor usage").font(.title2.bold())
+                Text("Grok usage").font(DS.font(16, .heavy))
                 Spacer()
-                Button("Done") { dismiss() }
+                SmallButton("Done") { if let onDone { onDone() } else { dismiss() } }
             }
-            Picker("Reading source", selection: $manual) {
-                Text("Dashboard sync").tag(false)
-                Text("Enter a reading").tag(true)
-            }.pickerStyle(.segmented)
+            Segmented(options: [(false, "Dashboard sync"), (true, "Enter a reading")], selection: $manual, height: 26, track: DS.row)
             if manual {
-                Text("Copy the weekly percentage used from Grok Bot → Settings → Usage & billing.")
-                HStack {
-                    Link("Open Grok dashboard", destination: GrokDashboardSync.grok)
-                    Link("Open Cursor dashboard", destination: GrokDashboardSync.cursor)
+                note("Your Grok use shows on the Usage page of your Cursor dashboard. Copy its weekly percentage used here.")
+                HStack(spacing: 8) {
+                    SmallButton("Open Grok dashboard") { NSWorkspace.shared.open(GrokDashboardSync.grok) }
+                    SmallButton("Open Cursor usage") { NSWorkspace.shared.open(GrokDashboardSync.cursor) }
                 }
-                TextField("Weekly usage (%)", text: $amount)
-                Toggle("Include reset date", isOn: $hasReset)
-                if hasReset { DatePicker("Weekly reset", selection: $reset) }
+                VStack(alignment: .leading, spacing: 4) {
+                    TextField("Weekly usage (%)", text: $amount).textFieldStyle(.roundedBorder).frame(maxWidth: 220)
+                    if amountInvalid {
+                        Text("Enter a number from 0 to 100").font(DS.font(11, .semibold)).foregroundStyle(DS.warn)
+                    }
+                }
+                Toggle("Include reset date", isOn: $hasReset).font(DS.font(12, .medium))
+                if hasReset { DatePicker("Weekly reset", selection: $reset).font(DS.font(12, .medium)).fixedSize() }
             } else {
-                HStack {
-                    Button("Grok dashboard") { sync.navigate(GrokDashboardSync.grok) }
-                    Button("Cursor dashboard") { sync.navigate(GrokDashboardSync.cursor) }
+                HStack(spacing: 8) {
+                    SmallButton("Open Grok dashboard") { sync.navigate(GrokDashboardSync.grok) }
+                    SmallButton("Open Cursor usage") { sync.navigate(GrokDashboardSync.cursor) }
                     Spacer()
-                    Text(sync.page).foregroundStyle(.secondary)
+                    Text(sync.page).font(DS.font(11, .medium)).foregroundStyle(DS.muted).lineLimit(1)
                 }
                 GrokDashboardBrowser(view: sync.browser)
                     .frame(minHeight: 270)
-                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(.quaternary))
-                Text("Sign in and open Usage. Connecting saves the weekly percentage now and checks every 10 minutes while Huddle is running.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .clipShape(RoundedRectangle(cornerRadius: DS.radius, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: DS.radius, style: .continuous).strokeBorder(DS.line))
+                note("Sign in and open Usage. Connecting saves the weekly percentage now and checks every 10 minutes while Huddle is running.")
             }
-            TextField("Plan as shown on the account (optional)", text: $plan)
-            HStack {
+            TextField("Plan as shown on the account (optional)", text: $plan).textFieldStyle(.roundedBorder)
+            HStack(alignment: .center, spacing: 10) {
                 if manual {
-                    Button("Save reading") {
-                        if let n = Double(amount) { Task { await sync.record(n, plan: plan, reset: hasReset ? reset : nil, dashboard: false) } }
-                    }.disabled(sync.busy || Double(amount).map { !(0...100).contains($0) } != false)
+                    PrimaryButton("Save reading", busy: sync.busy) {
+                        if let n = reading { Task { await sync.record(n, plan: plan, reset: hasReset ? reset : nil, dashboard: false) } }
+                    }
+                    .disabled(sync.busy || reading == nil)
                 } else {
-                    Button(sync.connected ? "Sync weekly usage" : "Connect weekly usage") {
+                    PrimaryButton(sync.connected ? "Sync weekly usage" : "Connect weekly usage", busy: sync.busy) {
                         Task { await sync.connect(plan: plan) }
-                    }.disabled(sync.busy)
-                    if sync.connected { Button("Stop sync") { sync.disconnect() } }
+                    }
+                    .disabled(sync.busy)
+                    if sync.connected { SmallButton("Stop sync") { sync.disconnect() } }
                 }
-                if sync.busy { ProgressView().controlSize(.small) }
-                Text(sync.message).font(.callout).foregroundStyle(.secondary)
+                if !sync.message.isEmpty {
+                    Text(sync.message).font(DS.font(11.5, .medium))
+                        .foregroundStyle(sync.messageKind == .good ? DS.good : sync.messageKind == .bad ? DS.bad : DS.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             if manual { Spacer() }
         }
-        .padding(20)
+        .padding(Space.pad)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(DS.card)
+        .foregroundStyle(DS.ink)
+        .environment(\.colorScheme, .light)
+        .tint(DS.button)
+        .toggleStyle(.switch)
+        .controlSize(.small)
         .onAppear {
             plan = sync.savedPlan.isEmpty ? model.status?.usage(alias: "grok")?.plan ?? "" : sync.savedPlan
             sync.openSetup()
@@ -319,5 +391,9 @@ struct GrokUsageView: View {
             }
         }
         .onDisappear { sync.closeSetup() }
+    }
+
+    private func note(_ t: String) -> some View {
+        Text(t).font(DS.font(11.5, .medium)).foregroundStyle(DS.muted).fixedSize(horizontal: false, vertical: true)
     }
 }

@@ -85,13 +85,31 @@ public struct CodexWindow: Decodable, Sendable {
     @Lenient public var label: String?
 }
 
+/// One naming rule for Codex accounts everywhere: the primary account shows its set
+/// name (or "codex", the CLI's own default), a named profile shows as "codex-<name>".
 public enum CodexDisplayName {
-    static func namedAlias(_ alias: String) -> String {
+    /// The primary account's name when none is set: the Codex CLI's default.
+    public static let fallback = "codex"
+
+    /// "codex-work" stays; "codex-codex-team" (a profile already named codex-…) reads "codex-team".
+    public static func namedAlias(_ alias: String) -> String {
         alias.hasPrefix("codex-codex-") ? String(alias.dropFirst("codex-".count)) : alias
     }
 
-    public static func primary(fallback: String) -> String {
-        UserDefaults.standard.string(forKey: "primaryCodexDisplayName") ?? fallback
+    /// The primary account's name.
+    public static func primary(_ defaults: UserDefaults = .standard) -> String {
+        let set = defaults.string(forKey: "primaryCodexDisplayName")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return set.isEmpty ? fallback : set
+    }
+
+    /// A Codex account alias ("codex", "codex-work") as shown.
+    public static func forAlias(_ alias: String, defaults: UserDefaults = .standard) -> String {
+        alias == "codex" ? primary(defaults) : namedAlias(alias)
+    }
+
+    /// A Codex profile name from the logs ("primary", "work") as shown.
+    public static func forProfile(_ name: String, defaults: UserDefaults = .standard) -> String {
+        name == "primary" ? primary(defaults) : namedAlias("codex-" + name)
     }
 }
 
@@ -115,10 +133,15 @@ public struct UsageEntry: Decodable, Sendable, Identifiable {
 
     public var displayName: String {
         guard isCodex else { return alias }
-        return alias == "codex" ? CodexDisplayName.primary(fallback: alias) : CodexDisplayName.namedAlias(alias)
+        return CodexDisplayName.forAlias(alias)
     }
 
     @Lenient public var plan: String?
+    /// "name · plan", or just the name when the plan isn't known: one rule everywhere.
+    public var title: String {
+        (plan ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? displayName : "\(displayName) · \(planLabel)"
+    }
+
     public var planLabel: String {
         guard let value = plan?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return "Plan unknown" }
         let tier = value.lowercased().replacingOccurrences(of: #"^(default_)?claude_"#, with: "", options: .regularExpression)
@@ -144,6 +167,25 @@ public struct UsageEntry: Decodable, Sendable, Identifiable {
 
     public var resetsAt: Date? {
         usesWindows ? codexWindow?.resetsAt?.date : sevenDay?.resetsAt?.date
+    }
+
+    /// The short label beside an account's one meter, the same on every row:
+    /// Claude shows its Fable limit; Codex/Grok show their other window ("5h 12%"),
+    /// or the binding window's name when there is only one ("Week").
+    public var sideLabel: String {
+        guard usesWindows else { return fable?.pct.map { "Fable \(Int($0.rounded()))%" } ?? "" }
+        let bind = codexWindow
+        if let other = (windows ?? []).first(where: { $0.label != bind?.label }), let p = other.pct {
+            return "\((other.label ?? "Limit").capitalized) \(Int(p.rounded()))%"
+        }
+        return bind?.label?.capitalized ?? ""
+    }
+
+    /// The percentage the side label shows, for its colour (nil: a plain name).
+    public var sidePct: Double? {
+        guard usesWindows else { return fable?.pct }
+        let bind = codexWindow
+        return (windows ?? []).first(where: { $0.label != bind?.label })?.pct
     }
 
     /// Grok readings are recorded snapshots; their age grows between fleet polls.

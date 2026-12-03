@@ -66,9 +66,8 @@ struct FirstLoad: View {
                         Placeholder(width: 120, height: 22)
                         Placeholder(width: 150, height: 9)
                     }
-                    .padding(20).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: DS.radius, style: .continuous).fill(DS.card))
-                    .overlay(RoundedRectangle(cornerRadius: DS.radius, style: .continuous).strokeBorder(DS.line))
+                    .padding(Space.pad).frame(maxWidth: .infinity, alignment: .leading)
+                    .cardChrome()
                 }
             }
             DashCard(title: "") {
@@ -96,12 +95,14 @@ struct FirstLoad: View {
 /// rendered images, where system progress controls don't draw).
 struct Spinner: View {
     var size: CGFloat = 11
+    /// The turning arc; white on a dark button.
+    var tint: Color = DS.ink.opacity(0.7)
     @State private var turn = false
     @Environment(\.accessibilityReduceMotion) private var reduce
     var body: some View {
         ZStack {
-            Circle().stroke(DS.line, lineWidth: 1.8)
-            Circle().trim(from: 0, to: 0.3).stroke(DS.ink.opacity(0.7), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+            Circle().stroke(tint == DS.ink.opacity(0.7) ? DS.line : tint.opacity(0.3), lineWidth: 1.8)
+            Circle().trim(from: 0, to: 0.3).stroke(tint, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
                 .rotationEffect(.degrees(turn ? 360 : 0))
         }
         .frame(width: size, height: size)
@@ -238,47 +239,114 @@ struct CopyButton: View {
                 Text(copied ? "Copied" : label).font(DS.font(10.5, .bold)).contentTransition(.opacity)
             }
             .foregroundStyle(copied ? DS.good : DS.ink)
-            .padding(.horizontal, 8).frame(height: 20)
-            .background(Capsule().fill(copied ? DS.good.opacity(0.1) : .white))
+            .padding(.horizontal, 8).frame(height: 24)
+            .background(Capsule().fill(copied ? DS.good.opacity(0.1) : DS.card))
             .overlay(Capsule().strokeBorder(copied ? DS.good.opacity(0.35) : DS.line))
         }
         .buttonStyle(.press)
-        .help("Copy “\(text)”")
+        .help("Copy: \(text)")
+    }
+}
+
+/// The main action in a place: a dark capsule with white text. One size everywhere.
+struct PrimaryButton: View {
+    let title: String
+    var busy = false
+    let action: () -> Void
+    init(_ title: String, busy: Bool = false, action: @escaping () -> Void) {
+        self.title = title; self.busy = busy; self.action = action
+    }
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if busy { Spinner(size: 10).colorInvert() }
+                Text(title).font(DS.font(12, .bold)).lineLimit(1)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 14).frame(height: 28)
+            .background(Capsule().fill(DS.button))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.press)
+    }
+}
+
+/// A short note that something worked or failed, with a way to dismiss it.
+struct Toast: View {
+    let text: String
+    let isError: Bool
+    let onDismiss: () -> Void
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                .font(.system(size: 11)).foregroundStyle(isError ? DS.bad : DS.good)
+            Text(text).font(DS.font(11.5, .semibold)).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).frame(width: 16, height: 16).contentShape(Rectangle())
+            }
+            .buttonStyle(.press).foregroundStyle(DS.muted)
+            .accessibilityLabel("Dismiss").help("Dismiss")
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous).fill((isError ? DS.bad : DS.good).opacity(0.08)))
     }
 }
 
 /// A read that came back empty: what happened, and a way on (try again, or go back to
-/// the range that has numbers).
+/// the range that has numbers). `compact`: centred and small, for the menu bar panel.
 struct ReadFailed: View {
     let title: String
     let detail: String
     let retry: () -> Void
     var back: (label: String, action: () -> Void)? = nil
+    var compact = false
+    /// A command that shows why, with a button to copy it.
+    var command: String? = nil
 
     private var icon: some View {
         Image(systemName: "exclamationmark.arrow.triangle.2.circlepath")
-            .font(.system(size: 16, weight: .semibold)).foregroundStyle(DS.warn)
-            .frame(width: 38, height: 38).background(Circle().fill(DS.warn.opacity(0.12)))
+            .font(.system(size: compact ? 14 : 16, weight: .semibold)).foregroundStyle(DS.warn)
+            .frame(width: compact ? 34 : 38, height: compact ? 34 : 38).background(Circle().fill(DS.warn.opacity(0.12)))
     }
     private var words: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title).font(DS.font(14, .heavy))
             Text(detail).font(DS.font(11.5, .medium)).foregroundStyle(DS.muted)
                 .fixedSize(horizontal: false, vertical: true)
+            if let command {
+                HStack(spacing: 8) {
+                    Text(command).font(.system(size: 11, design: .monospaced)).foregroundStyle(DS.muted).textSelection(.enabled)
+                    CopyButton(text: command)
+                }
+                .padding(.top, 4)
+            }
         }
     }
     private var buttons: some View {
         HStack(spacing: 8) {
             if let back { SmallButton(back.label, action: back.action) }
-            Button(action: retry) {
-                Text("Try again").font(DS.font(12, .heavy)).foregroundStyle(.white)
-                    .padding(.horizontal, 14).frame(height: 28).background(Capsule().fill(DS.button))
-            }
-            .buttonStyle(.press)
+            PrimaryButton("Try again", action: retry)
         }
     }
 
     var body: some View {
+        if compact {
+            VStack(spacing: 8) {
+                icon
+                Text(title).font(DS.font(13, .heavy))
+                Text(detail).font(DS.font(10.5, .medium)).foregroundStyle(DS.muted).multilineTextAlignment(.center)
+                    .lineLimit(4).fixedSize(horizontal: false, vertical: true)
+                buttons.padding(.top, 2)
+            }
+            .padding(.horizontal, 18)
+            .transition(.opacity)
+        } else {
+            full
+        }
+    }
+
+    private var full: some View {
         // Buttons beside the text when there is room, under it when not.
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .center, spacing: 14) {
@@ -293,9 +361,8 @@ struct ReadFailed: View {
                 Spacer(minLength: 0)
             }
         }
-        .padding(16)
-        .background(RoundedRectangle(cornerRadius: DS.radius, style: .continuous).fill(DS.card))
-        .overlay(RoundedRectangle(cornerRadius: DS.radius, style: .continuous).strokeBorder(DS.warn.opacity(0.35)))
+        .padding(Space.pad)
+        .cardChrome(stroke: DS.warn.opacity(0.35))
         .transition(.opacity.combined(with: .move(edge: .top)))
     }
 }

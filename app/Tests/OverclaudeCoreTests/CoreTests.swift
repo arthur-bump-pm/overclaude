@@ -97,10 +97,10 @@ final class CoreTests: XCTestCase {
 
     func testUniqueCharactersAcrossBothProvidersAndOverflow() throws {
         let aliases = ["one","two","three","four"]
-        let codex = ["codex-arthur","codex"]
-        let first = Crew.assign(aliases: aliases, codexAliases: codex, saved: ["codex": .puck, "codex-arthur": .puck])
+        let codex = ["codex-team","codex"]
+        let first = Crew.assign(aliases: aliases, codexAliases: codex, saved: ["codex": .puck, "codex-team": .puck])
         XCTAssertEqual(first["codex"], .puck)
-        XCTAssertEqual(first["codex-arthur"], .mochi)
+        XCTAssertEqual(first["codex-team"], .mochi)
         let more = Crew.assign(aliases: aliases, codexAliases: codex + ["codex-new","codex-next"], saved: first)
         XCTAssertEqual(Set(more.values).count, 8)
         let restored = try JSONDecoder().decode([String: OverclaudeCore.Character].self, from: JSONEncoder().encode(more))
@@ -240,7 +240,9 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(AlertEngine.summaryDue(now: t, settings: set, state: state, calendar: cal))
         let sum = AlertEngine.summary(scene(now: t), now: t, settings: set, state: &state, overnightSwaps: [], calendar: cal)
         XCTAssertNotNil(sum)
-        XCTAssertTrue(sum?.body.contains("Codex: 32% used") ?? false, sum?.body ?? "")
+        // Codex follows Claude's rule: a line only when it resets today.
+        XCTAssertFalse(sum?.body.contains("codex: 32% used") ?? true, sum?.body ?? "")
+        XCTAssertTrue(sum?.body.contains("spare resets today 09:10") ?? false, sum?.body ?? "")
         XCTAssertFalse(AlertEngine.summaryDue(now: t + 60, settings: set, state: state, calendar: cal))
     }
 
@@ -317,7 +319,7 @@ final class CoreTests: XCTestCase {
         {"days":7,"codexActivity":[
             {"account":"primary","mac":"laptop","session":"s1","folder":"~","h":0,"tokens":100},
             {"account":"primary","mac":"laptop","session":"s2","folder":"~/project","h":0,"tokens":50},
-            {"account":"codex-arthur","mac":"desktop","session":"s3","folder":"~/project","h":86400,"tokens":20}]}
+            {"account":"codex-team","mac":"desktop","session":"s3","folder":"~/project","h":86400,"tokens":20}]}
         """#.utf8)
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
@@ -328,7 +330,7 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(summary.hours["laptop"]?["codex"]?.count, 1)
         XCTAssertEqual(summary.hourGrid(mac: nil)[3][0], 150)
         XCTAssertEqual(summary.hourGrid(mac: "desktop")[4][0], 20)
-        XCTAssertEqual(summary.names["codex-codex-arthur"], "codex-arthur")
+        XCTAssertEqual(summary.names["codex-codex-team"], "codex-team")
     }
 
     func testWeeklyChartCombinesClaudeAndCodex() throws {
@@ -337,19 +339,17 @@ final class CoreTests: XCTestCase {
          "codexQuota":[{"account":"primary","minutes":10080,"t":2,"pct":64},
                        {"account":"primary","minutes":300,"t":3,"pct":81},
                        {"account":"primary","minutes":10080,"t":4,"pct":2},
-                       {"account":"codex-arthur","minutes":10080,"t":5,"pct":0}],
+                       {"account":"codex-team","minutes":10080,"t":5,"pct":0}],
          "grokQuota":[{"account":"primary","t":6,"pct":72}]}
         """#.utf8)
         let history = try Insights.decode(data)
         let weekly = history.weeklyAccounts
-        XCTAssertEqual(weekly.map(\.alias), ["work", "codex-codex-arthur", "codex", "codex · 5h", "grok"])
-        XCTAssertEqual(weekly[1].chartName, "codex-arthur")
-        let entry = try JSONDecoder().decode(UsageEntry.self, from: Data(#"{"alias":"codex-codex-arthur","kind":"codex"}"#.utf8))
-        XCTAssertEqual(entry.displayName, "codex-arthur")
+        // One line per account, like Claude: the 5h window is left out when a week exists.
+        XCTAssertEqual(weekly.map(\.alias), ["work", "codex-codex-team", "codex", "grok"])
+        XCTAssertEqual(weekly[1].chartName, "codex-team")
+        let entry = try JSONDecoder().decode(UsageEntry.self, from: Data(#"{"alias":"codex-codex-team","kind":"codex"}"#.utf8))
+        XCTAssertEqual(entry.displayName, "codex-team")
         XCTAssertEqual(weekly[2].series?.compactMap(\.w), [64, 2])
-        XCTAssertEqual(weekly[3].series?.compactMap(\.w), [81])
-        XCTAssertEqual(weekly[3].shortWindow, true)
-        XCTAssertEqual(weekly[3].chartAccount, weekly[2].chartAccount)
         XCTAssertEqual(weekly.last?.chartAccount, "grok")
         XCTAssertEqual(weekly.last?.series?.compactMap(\.w), [72])
         XCTAssertEqual(history.accounts?.count, 1)
@@ -373,6 +373,118 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(activity.sessions.last?.usd, 5)
     }
 
+    func testHistoryFilterNarrowsEveryCount() throws {
+        let data = Data(#"""
+        {"days":7,"claudeActivity":[
+          {"account":"work","mac":"laptop","session":"c1","folder":"~/p","title":"Build","h":0,"usd":5,"tokens":10,"models":{"opus":4,"fable":1}},
+          {"account":"work","mac":"hub","session":"c2","folder":"~/q","title":"","h":7200,"usd":3},
+          {"account":"home","mac":"laptop","session":"c3","folder":"~/p","title":"","h":90000,"usd":2,"models":{"sonnet":2}}],
+         "codexActivity":[{"account":"primary","mac":"laptop","session":"x1","folder":"~/p","h":3600,"tokens":40,"usd":1.5}],
+         "swaps":[{"t":100,"mac":"laptop","from":"work","to":"home"},{"t":95000,"mac":"hub","from":"home","to":"work"}]}
+        """#.utf8)
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let ins = try Insights.decode(data)
+        let all = ActivitySummary(ins, calendar: utc)
+        XCTAssertEqual(all.total, 4)
+        XCTAssertEqual(all.usd, 11.5, accuracy: 0.001)
+        XCTAssertEqual(all.days.first?.models["codex"], 1.5)
+        XCTAssertEqual(all.days.first?.models["opus"], 4)
+        XCTAssertEqual(all.sessions.first { $0.id.hasSuffix("c1") }?.models["fable"], 1)
+        // An old Mac without the model split: the hour still counts, with no models.
+        XCTAssertEqual(all.sessions.first { $0.id.hasSuffix("c2") }?.models.isEmpty, true)
+
+        var f = HistoryFilter()
+        f.pick(account: "work", add: false)
+        XCTAssertEqual(f.accounts, ["work"])
+        f.pick(account: "codex", add: true)
+        XCTAssertEqual(f.accounts, ["work", "codex"])
+        f.pick(account: "codex", add: true)
+        f.pick(account: "work", add: false)     // clicking the only one again shows all
+        XCTAssertTrue(f.isEmpty)
+
+        let work = ActivitySummary(ins, filter: HistoryFilter(accounts: ["work"]), calendar: utc)
+        XCTAssertEqual(work.total, 2)
+        XCTAssertEqual(work.accountUsd["work"], 8)
+        let laptopDay1 = ActivitySummary(ins, filter: HistoryFilter(to: Date(timeIntervalSince1970: 86_400), macs: ["laptop"]), calendar: utc)
+        XCTAssertEqual(laptopDay1.total, 2)
+        XCTAssertEqual(Set(laptopDay1.accountHours.keys), ["work", "codex"])
+        let early = ActivitySummary(ins, filter: HistoryFilter(hours: 0..<2), calendar: utc)
+        XCTAssertEqual(early.total, 3)          // 00:00 work, 01:00 codex, the next day's 01:00; 02:00 out
+        let thursday = ActivitySummary(ins, filter: HistoryFilter(weekday: 3), calendar: utc)
+        XCTAssertEqual(thursday.total, 3)       // 1 Jan 1970 was a Thursday
+        XCTAssertEqual(ins.swaps(matching: HistoryFilter(macs: ["hub"]), calendar: utc).count, 1)
+        XCTAssertEqual(ins.swaps(matching: HistoryFilter(accounts: ["home"]), calendar: utc).count, 2)
+        XCTAssertEqual(ins.swaps(matching: HistoryFilter(from: Date(timeIntervalSince1970: 1_000)), calendar: utc).count, 1)
+    }
+
+    func testQuotaStatsAndFindings() throws {
+        let h = 3600.0, week = 7 * 86_400.0
+        // "busy": fills up and sits full for 10 h, resets (reset date moves on) from 100%.
+        // "idle": resets at 6% (a fall under 10 points, still a reset: the date moved on).
+        // A Codex line (no reset date): a fall of 10 or more counts as its reset.
+        let json = """
+        {"days":7,
+         "accounts":[
+          {"alias":"busy","series":[{"t":0,"w":60,"r":\(week)},{"t":\(h),"w":99,"r":\(week)},{"t":\(6 * h),"w":100,"r":\(week)},
+                                     {"t":\(11 * h),"w":2,"r":\(2 * week)},{"t":\(12 * h),"w":30,"r":\(2 * week)}]},
+          {"alias":"idle","series":[{"t":0,"w":2,"r":\(week)},{"t":\(5 * h),"w":6,"r":\(week)},{"t":\(6 * h),"w":0,"r":\(2 * week)},{"t":\(8 * h),"w":0,"r":\(2 * week)}]}],
+         "codexQuota":[{"account":"primary","minutes":10080,"t":0,"pct":40},{"account":"primary","minutes":10080,"t":\(4 * h),"pct":70},
+                       {"account":"primary","minutes":10080,"t":\(5 * h),"pct":5},{"account":"primary","minutes":300,"t":\(5 * h),"pct":90}],
+         "claudeActivity":[]}
+        """
+        let ins = try Insights.decode(Data(json.utf8))
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let stats = QuotaStats.compute(ins.weeklyAccounts, from: Date(timeIntervalSince1970: 0), to: Date(timeIntervalSince1970: 20 * h),
+                                       cap: 99, usd: { k, _, _ in ["busy": 400, "idle": 10, "codex": 30][k] }, calendar: utc)
+        XCTAssertEqual(stats.map(\.id), ["busy", "idle", "codex"])      // the 5-hour window is left out
+        let busy = stats[0], idle = stats[1], codex = stats[2]
+        XCTAssertEqual(busy.resets.map(\.left), [0])
+        // 1 h → 6 h full to full (5 h), then the next reading is the reset: an hour at most.
+        XCTAssertEqual(busy.cappedSeconds, 6 * h)
+        XCTAssertEqual(busy.cappedDays, 1)
+        XCTAssertEqual(busy.usedPct, 40 + 30)                           // 60→99→100, then 2 and 30 after the reset (2 + 28)
+        XCTAssertEqual(busy.perPct ?? 0, 400 / 70, accuracy: 0.001)
+        XCTAssertEqual(idle.resets.map(\.left), [94])
+        XCTAssertNil(idle.perPct)                                       // under 5% used: too little to say
+        XCTAssertEqual(codex.resets.map(\.left), [30])
+        XCTAssertEqual(codex.latest, 5)
+
+        var activity = ActivitySummary(ins, calendar: utc)
+        for h in 13..<18 { activity.grid[1][h] = 4 }
+        activity.grid[4][2] = 2
+        let findings = HistoryFinding.compute(quota: stats, activity: activity, days: 7)
+        XCTAssertEqual(findings.map(\.id), ["full", "unused", "value", "hours"])
+        XCTAssertEqual(findings[0].title, "busy was used up in the last day")   // readings cover one day
+        XCTAssertEqual(findings[0].focus, .account("busy"))
+        XCTAssertTrue(findings[0].detail.contains("idle is at 0% now"))
+        XCTAssertEqual(findings[1].title, "idle left 94% unused at its last reset")
+        XCTAssertEqual(findings[2].focus, .account("busy"))
+        XCTAssertEqual(findings[3].title, "Most work happens 13–18h")
+        XCTAssertEqual(findings[3].focus, .hours(13..<18))
+        XCTAssertTrue(findings[3].detail.hasSuffix("busiest on Tue and Fri."))
+        // Claude work is never pointed at a Codex account, however empty.
+        let noIdle = HistoryFinding.compute(quota: stats.filter { $0.id != "idle" }, activity: activity, days: 7)
+        XCTAssertFalse(noIdle[0].detail.contains("codex"))
+        // A stretch that starts mid-day: that day doesn't count, so it never says 8 of 7.
+        let late = QuotaStats.compute(ins.weeklyAccounts, from: Date(timeIntervalSince1970: 2 * h), to: Date(timeIntervalSince1970: 20 * h), calendar: utc)
+        XCTAssertEqual(late[0].cappedDays, 0)
+        XCTAssertEqual(late[0].cappedSeconds, 5 * h)
+        // Readings that start mid-range: value and days count from the first reading.
+        var spans: [String: (Date, Date)] = [:]
+        let midRange = try Insights.decode(Data(#"{"days":7,"accounts":[{"alias":"a","series":[{"t":180000,"w":99,"r":900000},{"t":183600,"w":99,"r":900000}]}]}"#.utf8))
+        let m = QuotaStats.compute(midRange.weeklyAccounts, from: Date(timeIntervalSince1970: 0), to: Date(timeIntervalSince1970: 4 * 86_400), cap: 99,
+                                   usd: { k, a, b in spans[k] = (a, b); return 1 }, calendar: utc)
+        XCTAssertEqual(spans["a"]?.0, Date(timeIntervalSince1970: 180000))
+        XCTAssertEqual(m[0].daysCovered, 2)       // from 3 Jan 02:00 to the end of 4 Jan
+        let ins2 = try Insights.decode(Data(#"{"days":7,"claudeActivity":[{"account":"a","mac":"m","session":"s","folder":"","title":"","h":0,"usd":2},{"account":"a","mac":"m","session":"s","folder":"","title":"","h":7200,"usd":3}],"codexActivity":[{"account":"primary","mac":"m","session":"x","folder":"","h":0,"tokens":5,"usd":4}]}"#.utf8))
+        XCTAssertEqual(ins2.usd(account: "a", filter: HistoryFilter(from: Date(timeIntervalSince1970: 3600)), calendar: utc), 3)
+        XCTAssertEqual(ins2.usd(account: "codex", filter: HistoryFilter(), calendar: utc), 4)
+        // Nothing stands out: no findings at all.
+        XCTAssertTrue(HistoryFinding.compute(quota: [], activity: ActivitySummary(ins, calendar: utc), days: 7).isEmpty)
+    }
+
     func testWeekDropsWeeklyVersusEarly() throws {
         let json = #"{"days":7,"accounts":[{"alias":"a","series":[{"t":0,"w":80,"r":1000000},{"t":3600,"w":86,"r":1000000},{"t":7200,"w":42,"r":1000050},{"t":10800,"w":95,"r":1000050},{"t":14400,"w":3,"r":1604800}]}]}"#
         let ins = try Insights.decode(Data(json.utf8))
@@ -385,6 +497,36 @@ final class CoreTests: XCTestCase {
         let ci = try Insights.decode(Data(#"{"days":7,"accounts":[{"alias":"a","series":[{"t":0,"w":70,"r":5000},{"t":3600,"w":1,"r":5000}]}]}"#.utf8))
         let c = Insights.drops(ci.accounts?.first?.series ?? [])
         XCTAssertEqual(c.first?.kind, .coupon) // same date, back to ~0%: a reset coupon
+    }
+
+    func testCodexDisplayNameOneRule() throws {
+        let suite = "huddle-tests-\(UUID().uuidString)"
+        let d = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { d.removePersistentDomain(forName: suite) }
+        // No name set: the CLI's default, lowercase, everywhere.
+        XCTAssertEqual(CodexDisplayName.primary(d), "codex")
+        XCTAssertEqual(CodexDisplayName.forAlias("codex", defaults: d), "codex")
+        XCTAssertEqual(CodexDisplayName.forProfile("primary", defaults: d), "codex")
+        // Named profiles read codex-<name>, never the raw profile or codex-codex-….
+        XCTAssertEqual(CodexDisplayName.forProfile("work", defaults: d), "codex-work")
+        XCTAssertEqual(CodexDisplayName.forProfile("codex-team", defaults: d), "codex-team")
+        XCTAssertEqual(CodexDisplayName.forAlias("codex-work", defaults: d), "codex-work")
+        XCTAssertEqual(CodexDisplayName.forAlias("codex-codex-team", defaults: d), "codex-team")
+        // A set name replaces the primary's only; blank counts as unset.
+        d.set("Team Codex", forKey: "primaryCodexDisplayName")
+        XCTAssertEqual(CodexDisplayName.forProfile("primary", defaults: d), "Team Codex")
+        XCTAssertEqual(CodexDisplayName.forProfile("work", defaults: d), "codex-work")
+        d.set("  ", forKey: "primaryCodexDisplayName")
+        XCTAssertEqual(CodexDisplayName.primary(d), "codex")
+    }
+
+    func testTokenCountsReadable() {
+        XCTAssertEqual(Burn.tokens(950), "950")
+        XCTAssertEqual(Burn.tokens(42_000), "42k")
+        XCTAssertEqual(Burn.tokens(383_800_000), "383.8M")
+        XCTAssertEqual(Burn.tokens(999_940_000), "999.9M")
+        XCTAssertEqual(Burn.tokens(999_960_000), "1.0B")
+        XCTAssertEqual(Burn.tokens(60_928_100_000), "60.9B")
     }
 
     func testBurnDecodeAndFindings() throws {
