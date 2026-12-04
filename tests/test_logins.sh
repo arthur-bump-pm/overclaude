@@ -120,7 +120,7 @@ item claude-swap account-2-personal@example.com $(( 25 * 86400 ))
 assert_eq "$([ -f "$B/keepalive-ending-alerted-2" ] && echo kept || echo cleared)" "cleared" "renewed → the alert stamp clears"
 item "Claude Code-credentials" tester 7200
 rm -f "$HOME/notified"; "$SG" keepalive tick >/dev/null
-assert_contains "$(cat "$HOME/notified")" "/login in Claude Code with the same account, then: cswap add" "the active account's renew is /login + cswap add"
+assert_contains "$(cat "$HOME/notified")" "/login in Claude Code with the same account (the memory watch saves it into cswap" "the active account's renew is /login (cswap add is automatic)"
 
 # No deadline cases → unknown, never a false alarm.
 item "Claude Code-credentials" tester none

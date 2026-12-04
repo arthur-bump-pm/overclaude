@@ -1050,6 +1050,66 @@ _self_report_tick() {
   return 0
 }
 
+# _capture_tick [--no-notify] — after a /login in Claude Code, save the new login into
+# cswap: the "then run: cswap add" step, done for you. Runs from the 60 s memory tick (a
+# launchd agent, so it can open the keychain). Only when the live login is the SAME
+# account as cswap's active slot and newer than cswap's saved copy of it: a later
+# refreshTokenExpiresAt, which only a sign-in moves (a token refresh keeps the date, a
+# switch copies the saved one in). A login with another account is left to you. Each
+# new login is saved once it has been seen on two ticks in a row, and tried once (a
+# stamp), so a failing cswap is never retried in a loop.
+_capture_tick() {
+  [ -z "${SWAP_NO_CAPTURE:-}" ] && [ -z "${CLAUDE_CONFIG_DIR:-}" ] && [ -z "${CLAUDE_SECURESTORAGE_CONFIG_DIR:-}" ] &&
+    command -v cswap >/dev/null 2>&1 || return 0
+  local notify=1 seq="$STATE_ROOT/sequence.json" stamp="$STATE_ROOT/cache/capture.last" pend="$STATE_ROOT/cache/capture.pending"
+  local n email live bk lv out label ok key same
+  case " $* " in *" --no-notify "*) notify=0;; esac
+  n="$(jq -r '(.activeAccountNumber // "") | tostring' "$seq" 2>/dev/null)"
+  case "$n" in ''|*[!0-9]*) return 0;; esac
+  email="$(jq -r --arg n "$n" '.accounts[$n].email // empty' "$seq" 2>/dev/null)"; [ -n "$email" ] || return 0
+  # The same account as cswap's active slot: email, and organization and account ids
+  # when both sides have them (cswap keys a slot on email + organization).
+  same="$(jq -r --slurpfile q "$seq" --arg n "$n" '
+    ($q[0].accounts[$n] // {}) as $a | (.oauthAccount // {}) as $o
+    | def eq($x; $y): $x == null or $y == null or $x == "" or $y == "" or ($x | ascii_downcase) == ($y | ascii_downcase);
+    if (($o.emailAddress // "") | ascii_downcase) == (($a.email // "") | ascii_downcase)
+       and eq($o.organizationUuid; $a.organizationUuid) and eq($o.accountUuid; $a.uuid) then "yes" else "no" end' \
+    "$HOME/.claude.json" 2>/dev/null)"
+  [ "$same" = yes ] || return 0
+  lv="$(_logins_item "Claude Code-credentials" "${USER:-$(id -un)}")"; lv="${lv%% *}"
+  case "$lv" in ''|*[!0-9]*) return 0;; esac
+  key="$n:$lv"
+  [ "$(cat "$stamp" 2>/dev/null)" = "$key" ] && return 0
+  # cswap's saved copy must be readable: an unread one is not an old one.
+  bk="$(_logins_item claude-swap "account-$n-$email")" || return 0
+  [ -n "$bk" ] || return 0
+  bk="${bk%% *}"; case "$bk" in ''|*[!0-9]*) bk=0;; esac
+  [ "$lv" -gt $(( bk + 60000 )) ] || { rm -f "$pend"; return 0; }
+  # Seen on two ticks in a row (a minute apart): never in the middle of a /login or a
+  # switch that has written the keychain but not ~/.claude.json and sequence.json yet.
+  if [ "$(cat "$pend" 2>/dev/null)" != "$key" ]; then
+    mkdir -p "$STATE_ROOT/cache" 2>/dev/null; printf '%s\n' "$key" > "$pend" 2>/dev/null; return 0
+  fi
+  printf '%s\n' "$key" > "$stamp" 2>/dev/null || return 0
+  rm -f "$pend"
+  label="$(jq -r --arg n "$n" '.accounts[$n].alias // empty' "$seq" 2>/dev/null)"; [ -n "$label" ] || label="${email%%@*}"
+  ok=false
+  # "could not verify … Registering anyway": cswap could not ask whose token it is.
+  if out="$(perl -e 'alarm shift; exec @ARGV or exit 127' 60 cswap add </dev/null 2>&1)" &&
+     ! printf '%s' "$out" | grep -qi -e 'cancelled' -e 'could not verify'; then ok=true; fi
+  jq -cn --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg n "$n" --argjson ok "$ok" --arg d "$(printf '%s' "$out" | tail -c 200)" \
+    '{ts:$ts, action:"capture", slot:$n, saved:$ok} + (if $ok then {} else {detail:$d} end)' >> "$STATE_ROOT/capture.log" 2>/dev/null
+  if [ "$ok" = true ]; then
+    # The new login end date and the report other Macs read, right away.
+    _logins_refresh >/dev/null 2>&1
+    _usage_history_record "$(perl -e 'alarm shift; exec @ARGV or exit 127' 60 cswap list --json 2>/dev/null)"
+    [ "$notify" -eq 1 ] && osascript -e "display notification \"$(printf 'Saved your new %s login into cswap (no need to run cswap add).' "$label" | tr -d '"\\')\" with title \"overclaude\"" >/dev/null 2>&1
+  else
+    [ "$notify" -eq 1 ] && osascript -e "display notification \"$(printf 'Your new %s login could not be saved into cswap for sure. In a terminal: cswap add' "$label" | tr -d '"\\')\" with title \"overclaude\"" >/dev/null 2>&1
+  fi
+  return 0
+}
+
 # _usage_history_record <cswap-list-json> — write self.json and any history rows due.
 # Prints nothing and never fails: a tick's own output and exit code stay as they were.
 _usage_history_record() {
@@ -2795,7 +2855,7 @@ _logins_blocked() { # JSON array of slots never to switch to: the login ends wit
 }
 
 _logins_fix() { # _logins_fix <slot> <active:true|false> — how to start a new login for that account
-  if [ "$2" = true ]; then printf '/login in Claude Code with the same account, then: cswap add'
+  if [ "$2" = true ]; then printf '/login in Claude Code with the same account (the memory watch saves it into cswap within 2 minutes; else run: cswap add)'
   else printf 'swap-guard login %s' "$1"; fi
 }
 
@@ -5794,7 +5854,7 @@ cmd_mem() {
   case "$sub" in
     tick) shift; local rc; _mem_tick "$@"; rc=$?
       # Every Mac has the memory agent, so the self report rides here too (see above).
-      case " $* " in *" --probe "*) ;; *) _self_report_tick;; esac
+      case " $* " in *" --probe "*) ;; *) _capture_tick "$@"; _self_report_tick;; esac
       exit "$rc";;
     --gate) _mem_gate; exit 0;;
     clean)
@@ -6243,7 +6303,7 @@ cmd_login() {
   live="$(printf '%s' "$list_json" | jq -r '[.accounts[]? | select(.active == true) | .number] | first // empty' 2>/dev/null)"
   if [ "$new" -eq 0 ] && [ "$slot" = "$live" ]; then
     # Re-logging the live account itself: the live keychain item IS the target.
-    echo "Account $slot is the live account: sign in with /login inside Claude Code, then run: cswap add" >&2
+    echo "Account $slot is the live account: sign in with /login inside Claude Code (the memory watch saves it into cswap within 2 minutes; else run: cswap add)" >&2
     jq -cn --arg s "$slot" '{error:"target-is-live", slot:$s}'; exit 1
   fi
   echo "1/4 saving the live account's newest token (cswap add)…" >&2
