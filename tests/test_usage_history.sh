@@ -71,6 +71,32 @@ STUB_DRY='{"event":"no-switch","reason":"below-threshold"}' STUB_DRY_RC=2 "$SG" 
 assert_absent "$(cat "$HOME/cswap-calls")" "list --json" "within 5 minutes of the last report the auto tick adds no list call"
 assert_eq "$(rows)" "$n" "and no rows"
 
+# The memory tick refreshes the report too: every Mac has that agent, and a Mac with
+# auto-swap off otherwise reported only every 2 h (keepalive). Same 5-minute cadence,
+# never as a probe, one fetch at a time; a lock left by a crash is taken over.
+# (Clean-up is off and limited to a name nothing has, so no real process is touched.)
+touch "$B/mem-autoclean.off"; export SWAP_MEM_TEST_ONLY="ocmem-nomatch-$$-$RANDOM"
+old_report() { touch -t "$(date -v-10M +%Y%m%d%H%M)" "$B/cache/self.json"; rm -f "$B/cache/self-report.tried"; : > "$HOME/cswap-calls"; }
+old_report; L 96 41
+mo="$("$SG" mem tick --no-notify)"; rc=$?
+assert_eq "$(grep -c 'list --json' "$HOME/cswap-calls")" "1" "a memory tick refreshes a 10-minute-old self report"
+assert_eq "$rc,$(printf '%s\n' "$mo" | wc -l | tr -d ' ')" "0,1" "the memory tick's exit code and one-line output are unchanged"
+assert_eq "$(jq -r '.list.accounts[0].usage.sevenDay.pct' "$B/cache/self.json")" "96" "with the new reading"
+: > "$HOME/cswap-calls"; "$SG" mem tick --no-notify >/dev/null
+assert_eq "$(grep -c 'list --json' "$HOME/cswap-calls")" "0" "a fresh report is left alone"
+old_report; "$SG" mem tick --probe --no-notify >/dev/null
+assert_eq "$(grep -c 'list --json' "$HOME/cswap-calls")" "0" "a memory probe fetches nothing"
+mkdir "$B/cache/self-report.lock"; "$SG" mem tick --no-notify >/dev/null
+assert_eq "$(grep -c 'list --json' "$HOME/cswap-calls")" "0" "while another tick is fetching, no second fetch"
+touch -t "$(date -v-5M +%Y%m%d%H%M)" "$B/cache/self-report.lock"; "$SG" mem tick --no-notify >/dev/null
+assert_eq "$(grep -c 'list --json' "$HOME/cswap-calls"),$([ -d "$B/cache/self-report.lock" ] && echo held || echo free)" "1,free" "a crashed fetch's lock is taken over and let go"
+# A failing read is retried every 5 minutes, not at every (1-minute) tick.
+old_report; SAVED_LIST="$STUB_LIST"; export STUB_LIST="not json"
+"$SG" mem tick --no-notify >/dev/null; "$SG" mem tick --no-notify >/dev/null
+assert_eq "$(grep -c 'list --json' "$HOME/cswap-calls")" "1" "a failed read is not retried at the next tick"
+export STUB_LIST="$SAVED_LIST"
+unset SWAP_MEM_TEST_ONLY; rm -f "$B/mem-autoclean.off"
+
 # A swap row waits for the history lock (the trim's copy + mv would drop it otherwise).
 mkdir "$B/cache/usage-history.lock"
 n="$(grep -c '"ev":"swap"' "$H")"

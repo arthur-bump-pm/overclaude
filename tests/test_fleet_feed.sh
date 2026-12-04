@@ -21,8 +21,8 @@ mkdir -p "$W1/.local/bin" "$WB/cache" "$WB/ctx" "$W1/Library/LaunchAgents" "$W1/
 mkdir -p "$WB/configs"
 printf '%s\n' '{"oauthAccount":{"organizationRateLimitTier":"default_claude_max_20x"},"secret":"must-not-leak"}' > "$WB/configs/.claude-config-1-work.json"
 printf '1.11.0' > "$WB/kit-version"
-LIVE='{"activeAccountNumber":1,"accounts":[{"number":1,"email":"work@example.com","alias":"work","active":true,"usageStatus":"token_expired","usage":null,"loginExpiresAt":null},{"number":2,"email":"personal@example.com","alias":"personal","active":false,"usageStatus":"keychain_unavailable","loginExpiresAt":null},{"number":3,"email":"dead@example.com","alias":"dead","active":false,"usageStatus":"relogin_required"}]}'
-SELFL="{\"accounts\":[{\"number\":1,\"email\":\"work@example.com\",\"alias\":\"work\",\"active\":true,\"usageStatus\":\"ok\",\"usage\":$(U 40 12 true),\"loginExpiresAt\":\"$(iso -864000)\",\"usageFetchedAt\":\"$(iso 150)\",\"usageAgeSeconds\":1},{\"number\":2,\"email\":\"personal@example.com\",\"alias\":\"personal\",\"active\":false,\"usageStatus\":\"ok\",\"usage\":$(U 90 70 false),\"usageFetchedAt\":\"$(iso 400)\"}]}"
+LIVE='{"activeAccountNumber":1,"accounts":[{"number":1,"email":"work@example.com","alias":"work","active":true,"usageStatus":"token_expired","usage":null,"loginExpiresAt":"'"$(iso -1728000)"'"},{"number":2,"email":"personal@example.com","alias":"personal","active":false,"usageStatus":"keychain_unavailable","loginExpiresAt":null},{"number":3,"email":"dead@example.com","alias":"dead","active":false,"usageStatus":"relogin_required"},{"number":4,"email":"relog@example.com","alias":"relog","active":false,"usageStatus":"no_credentials","loginExpiresAt":"'"$(iso 3600)"'"}]}'
+SELFL="{\"accounts\":[{\"number\":1,\"email\":\"work@example.com\",\"alias\":\"work\",\"active\":true,\"usageStatus\":\"ok\",\"usage\":$(U 40 12 true),\"loginExpiresAt\":\"$(iso -864000)\",\"usageFetchedAt\":\"$(iso 150)\",\"usageAgeSeconds\":1},{\"number\":2,\"email\":\"personal@example.com\",\"alias\":\"personal\",\"active\":false,\"usageStatus\":\"ok\",\"usage\":$(U 90 70 false),\"usageFetchedAt\":\"$(iso 400)\"},{\"number\":4,\"email\":\"relog@example.com\",\"alias\":\"relog\",\"active\":false,\"usageStatus\":\"ok\",\"loginExpiresAt\":\"$(iso -2592000)\",\"usageFetchedAt\":\"$(iso 150)\"}]}"
 printf '{"schema":1,"reportedAt":%s,"mac":"worker1","kit":"1.11.0","list":%s}\n' "$(( NOW - 120 ))" "$SELFL" > "$WB/cache/self.json"
 printf '{"checkedAt":%s,"accounts":[{"slot":"2","email":"personal@example.com","endsAt":%s}]}' "$NOW" "$(( NOW + 432000 ))" > "$WB/cache/logins.json"
 printf '{"pct":71,"ts":%s}\n' "$NOW" > "$WB/ctx/s1.json"
@@ -84,6 +84,13 @@ for k in name online host kit claude overclaude sessions busy accounts dead keep
   assert_eq "$(printf '%s' "$st" | jq -r --arg k "$k" '.macs[] | select(.name == "worker1") | has($k)')" "true" "old key $k kept"
 done
 assert_eq "$(printf '%s' "$st" | jq -r '.macs[] | select(.name == "gone") | .online')" "false" "an unreachable Mac is still just offline"
+# Once it has answered before, an offline Mac keeps when that was (not its accounts).
+jq -c --argjson t "$(( NOW - 600 ))" '.macs |= map(if .name == "gone" then . + {online:true, reportedAt:$t, accounts:[{email:"old@example.com"}]} else . end)' \
+  "$HOME/.claude-swap-backup/cache/fleet.json" > "$HOME/fc.tmp" && mv "$HOME/fc.tmp" "$HOME/.claude-swap-backup/cache/fleet.json"
+g="$(SWAP_FLEET_DEADLINE=10 "$SG" fleet status | jq -c '.macs[] | select(.name == "gone")')"
+assert_eq "$(printf '%s' "$g" | jq -r '[.online, .stale, .reportedAt, (.dataAgeSec >= 600), (.accounts == null)] | map(tostring) | join(",")')" "false,true,$(( NOW - 600 )),true,true" "an offline Mac keeps its last read time, not its old accounts"
+g="$(SWAP_FLEET_DEADLINE=10 "$SG" fleet status | jq -c '.macs[] | select(.name == "gone")')"
+assert_eq "$(printf '%s' "$g" | jq -r .reportedAt)" "$(( NOW - 600 ))" "and still while it stays offline"
 me="$(printf '%s' "$st" | jq -c '.macs[0]')"
 assert_eq "$(printf '%s' "$me" | jq -r '[.self, .source, .macName] | join(",")')" "true,self,testmac" "this Mac: read in place, with its fleet name"
 assert_eq "$(printf '%s' "$me" | jq -c .codexProfiles)" '[{"name":"primary","selected":false}]' "local profile evidence does not invent a selection"
@@ -100,12 +107,17 @@ assert_eq "$(printf '%s' "$st" | grep -c 'must-not-leak')" "0" "config secrets n
 assert_eq "$(printf '%s' "$a1" | jq -r '[.status, .source, .liveStatus] | join(",")')" "ok,self-report,token_expired" "a keychain-blind SSH read gives way to the Mac's own report"
 assert_eq "$(printf '%s' "$a1" | jq -r '[.sevenDay.pct, .fable.pct, .sevenDay.willLastToReset, .sevenDay.expectedPct] | join(",")')" "40,12,true,50" "week %, Fable % and pace from that report"
 assert_eq "$(printf '%s' "$a1" | jq -r '[.alias, .active, .number] | join(",")')" "work,true,1" "alias and active state from the live read"
-assert_eq "$(printf '%s' "$a1" | jq -r .loginExpiresAt)" "$(iso -864000)" "login end date as that Mac sees it"
+assert_eq "$(printf '%s' "$a1" | jq -r .loginExpiresAt)" "$(iso -1728000)" "token_expired read the real login: its date wins over an older self report's"
 age="$(printf '%s' "$a1" | jq -r .usageAgeSeconds)"
 [ "$age" -ge 150 ] && [ "$age" -lt 200 ] && pass || fail "data age is worked out from the fetch time, not copied" "$age"
 a2="$(printf '%s' "$w" | jq -c '.accounts[] | select(.email == "personal@example.com")')"
 assert_eq "$(printf '%s' "$a2" | jq -r .loginExpiresAt)" "$(date -u -r $(( NOW + 432000 )) '+%Y-%m-%dT%H:%M:%SZ')" "no date in either read → that Mac's login cache"
 assert_eq "$(printf '%s' "$w" | jq -r '.accounts[] | select(.alias == "dead") | "\(.status),\(.source)"')" "relogin_required,live" "a real verdict from the live read stands"
+# Re-logged in at the Mac (keychain), while a leftover credentials file from the old
+# login is all SSH can see: no_credentials + the old, past end date. Its report wins.
+a4="$(printf '%s' "$w" | jq -c '.accounts[] | select(.alias == "relog")')"
+assert_eq "$(printf '%s' "$a4" | jq -r '[.status, .source, .liveStatus] | join(",")')" "ok,self-report,no_credentials" "a re-login SSH cannot see gives way to the Mac's own report"
+assert_eq "$(printf '%s' "$a4" | jq -r .loginExpiresAt)" "$(iso -2592000)" "and its new login end date, not the leftover file's"
 assert_eq "$(printf '%s' "$w" | jq -c .dead)" '["dead@example.com"]' "dead logins as before"
 assert_eq "$(printf '%s' "$w" | jq -r '[.activeAlias, .source, .autoThreshold, .instantSwap] | join(",")')" "work,self,95,false" "active alias, source (its own report), auto threshold, instant swap"
 sa="$(printf '%s' "$w" | jq -r .selfReportAgeSec)"

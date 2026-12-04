@@ -32,6 +32,8 @@ printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> "%s/notes"\n' "$HOME" > "$STUB/osas
 chmod +x "$STUB"/*
 export PATH="$STUB:$PATH"
 export SWAP_GUARD_NO_LAUNCHCTL=1
+# The self report rides on mem tick (tested in test_usage_history): never the real cswap here.
+export SWAP_NO_USAGE_HISTORY=1
 # The whole file looks at no real process as an orphan: only the orphan tests widen
 # this, to their own tagged processes.
 NOMATCH="ocmem-nomatch-$$-$RANDOM"

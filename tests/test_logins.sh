@@ -131,13 +131,16 @@ assert_eq "$(printf '%s' "$out" | jq -r '.accounts[1].state')" "unknown" "an acc
 CLAUDE_CONFIG_DIR="$HOME/other" "$SG" logins --refresh > "$HOME/o.json"
 assert_eq "$(jq -r '.accounts[0].source' "$HOME/o.json")" "backup" "custom CLAUDE_CONFIG_DIR → the live item isn't the default one; use the backup"
 
-# A keychain read that hangs is cut off.
+# A keychain read that hangs is cut off. A leftover ~/.claude/.credentials.json (an
+# old login's date) is never read instead: it would be cached as fresh.
+mkdir -p "$HOME/.claude"
+printf '{"claudeAiOauth":{"expiresAt":0,"refreshTokenExpiresAt":%s}}' "$(( (NOW - 3600) * 1000 ))" > "$HOME/.claude/.credentials.json"
 touch "$HOME/kc-hang"; t0="$(date +%s)"
 SWAP_KEYCHAIN_TIMEOUT=1 "$SG" logins --refresh > "$HOME/o.json"
 assert_le "$(( $(date +%s) - t0 ))" 6 "a hanging keychain read times out"
-assert_eq "$(jq -r '.accounts[0] | "\(.source) \(.endsAt)"' "$HOME/o.json")" "previous $(( NOW + 9 * 86400 ))" "and keeps an account's last known date instead of forgetting it"
+assert_eq "$(jq -r '.accounts[0] | "\(.source) \(.endsAt)"' "$HOME/o.json")" "previous $(( NOW + 9 * 86400 ))" "and keeps an account's last known date (not the leftover file's) instead of forgetting it"
 assert_eq "$(jq -r '.accounts[1] | "\(.source) \(.state)"' "$HOME/o.json")" "none unknown" "one with no known date stays unknown"
-rm -f "$B/cache/logins.json"
+rm -f "$B/cache/logins.json" "$HOME/.claude/.credentials.json"
 SWAP_KEYCHAIN_TIMEOUT=1 "$SG" logins --refresh > "$HOME/o.json"
 assert_eq "$(jq -r '[.accounts[].state] | unique | join(",")' "$HOME/o.json")" "unknown" "with nothing known before, it reads as unknown"
 rm -f "$HOME/kc-hang"

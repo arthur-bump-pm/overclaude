@@ -316,7 +316,7 @@ struct PanelView: View {
                 }
             }
             if let open = macs.first(where: { $0.id == model.expandedMac }) {
-                SessionList(mac: open).padding(.leading, 35)
+                SessionList(mac: open, age: open.dataAge(now: model.now, checkedAt: model.status?.checkedAt?.date)).padding(.leading, 35)
                     .transition(.asymmetric(insertion: .opacity.combined(with: .scale(scale: 0.96, anchor: .topLeading)),
                                             removal: .opacity))
             }
@@ -389,7 +389,7 @@ struct PanelView: View {
                 .filter { $0.1 > now }.min { $0.1 < $1.1 }
             detail = wrong.map { "\($0.mac) says \($0.alias), but its live login reads another account: a switch there didn't reach its keychain. Switch it on that Mac, or Move it again once that Mac is updated.\n" }.joined()
                 + (next.map { "Next login end: \($0.0) \(Fmt.day($0.1))\n" } ?? "") + "Data: " + s.allMacs.map { m in
-                m.online == false ? "\(m.displayName) offline" : "\(m.displayName) \(Fmt.age(m.dataAgeSec ?? 0)) old"
+                m.online == false ? "\(m.displayName) offline" : "\(m.displayName) \(Fmt.age(m.dataAge(now: now, checkedAt: s.checkedAt?.date) ?? 0)) old"
             }.joined(separator: ", ")
         }
         return HStack(spacing: 6) {
@@ -522,6 +522,8 @@ struct MacChip: View {
 /// The sessions on one Mac, with context %.
 struct SessionList: View {
     let mac: MacStatus
+    /// How old its data is now (MacStatus.dataAge), for "last read X ago".
+    var age: Double? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -537,7 +539,7 @@ struct SessionList: View {
             }
             if (mac.sessionList ?? []).isEmpty {
                 Text(mac.online == false
-                     ? "Not answering" + (mac.dataAgeSec.map { " · last read \(Fmt.age($0)) ago" } ?? "")
+                     ? "Not answering" + ((age ?? mac.dataAgeSec).map { " · last read \(Fmt.age($0)) ago" } ?? "")
                      : "No sessions open").foregroundStyle(DS.faint)
             }
         }

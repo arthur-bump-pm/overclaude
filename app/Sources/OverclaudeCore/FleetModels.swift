@@ -281,6 +281,12 @@ public struct MacStatus: Decodable, Sendable, Identifiable {
     public var moveTarget: String { isThisMac ? "local" : name }
 
     public var activeAccount: MacAccount? { (accounts ?? []).first { $0.active == true } }
+
+    /// How old its data is now: `dataAgeSec` was worked out when the status was read
+    /// (`checkedAt`), so the time since then is added (a failing refresh keeps showing it).
+    public func dataAge(now: Date, checkedAt: Date?) -> Double? {
+        dataAgeSec.map { $0 + (checkedAt.map { max(0, now.timeIntervalSince($0)) } ?? 0) }
+    }
 }
 
 public struct FleetStatus: Decodable, Sendable {
@@ -305,7 +311,19 @@ public struct FleetStatus: Decodable, Sendable {
         allMacs.filter { $0.online == true && $0.activeAlias == alias }
     }
 
+    public struct NoMacs: Error, CustomStringConvertible {
+        public let detail: String
+        public var description: String { detail.isEmpty ? "no Macs in the answer" : detail }
+    }
+
+    /// Every field is lenient, so an error answer ({"error":"fleet-status-failed"}) would
+    /// decode as an empty fleet read just now: an answer without `macs` is an error.
     public static func decode(_ data: Data) throws -> FleetStatus {
-        try JSONDecoder().decode(FleetStatus.self, from: data)
+        let s = try JSONDecoder().decode(FleetStatus.self, from: data)
+        guard s.macs != nil else {
+            let e = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+            throw NoMacs(detail: e ?? "")
+        }
+        return s
     }
 }

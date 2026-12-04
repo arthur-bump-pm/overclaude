@@ -655,10 +655,11 @@ struct DashboardView: View {
     }
 
     private func macLine(_ m: MacStatus) -> String {
-        if m.online == false { return "not answering" }
+        let age = m.dataAge(now: model.now, checkedAt: model.status?.checkedAt?.date)
+        if m.online == false { return "not answering" + (age.map { " · last read \(Fmt.age($0)) ago" } ?? "") }
         var parts = ["\(m.busy ?? 0)/\(m.sessions ?? 0) busy"]
         if let k = m.kit { parts.append(k) }
-        if let age = m.dataAgeSec, age > 300 { parts.append("\(Fmt.age(age)) old") }
+        if let age, age > 300 { parts.append("\(Fmt.age(age)) old") }
         return parts.joined(separator: " · ")
     }
 

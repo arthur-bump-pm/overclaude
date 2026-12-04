@@ -38,10 +38,12 @@ EOF
 chmod +x "$STUB"/*
 export PATH="$STUB:$PATH"
 
-echo '{"checkedAt":1,"accounts":[{"slot":"1","endsAt":5},{"slot":"2","endsAt":9}]}' > "$HOME/.claude-swap-backup/cache/logins.json"
+echo '{"checkedAt":1,"accounts":[{"slot":"1","email":"work@example.com","endsAt":5},{"slot":"2","email":"personal@example.com","endsAt":9}]}' > "$HOME/.claude-swap-backup/cache/logins.json"
 out="$("$SG" login work 2>/dev/null)"; rc=$?
 assert_eq "$rc" "0" "re-login succeeds"
-assert_eq "$(jq -c '[.accounts[].slot]' "$HOME/.claude-swap-backup/cache/logins.json")" '["2"]' "a new sign-in drops that account's cached end date (only that one)"
+assert_eq "$(jq -c '[.accounts[] | select(.endsAt != null) | .slot]' "$HOME/.claude-swap-backup/cache/logins.json")" '["2"]' "a new sign-in drops that account's cached end date (only that one)"
+assert_le "$(( $(date +%s) - $(jq -r .checkedAt "$HOME/.claude-swap-backup/cache/logins.json") ))" 60 "and the login cache is read again right away (other Macs read it)"
+assert_eq "$(jq -r .reportedAt "$HOME/.claude-swap-backup/cache/self.json" | grep -c '^[0-9]')" "1" "so is this Mac's self report"
 assert_eq "$(printf '%s' "$out" | jq -r .liveUntouched)" "true" "result says the live login was untouched"
 assert_eq "$(sed -n 1p "$LOG")" "cswap add cfg=default" "step 1: the live account's token is captured first"
 assert_contains "$(sed -n 2p "$LOG")" "claude auth login --email work@example.com cfg=$HOME/.claude-swap-backup/login." "step 2: sign-in happens in a throwaway profile"
@@ -49,7 +51,7 @@ assert_contains "$(sed -n 3p "$LOG")" "cswap add --slot 1 cfg=$HOME/.claude-swap
 assert_eq "$(sed -n 4p "$LOG")" "cswap add cfg=default" "step 4: cswap is re-anchored on the live account"
 tmpdir="$(sed -n 2p "$LOG" | sed 's/.*cfg=//')"
 want="Claude Code-credentials-$(printf '%s' "$tmpdir" | shasum -a 256 | cut -c1-8)"
-assert_eq "$(sed -n 5p "$LOG")" "security delete-generic-password -s $want" "the throwaway keychain item is deleted"
+assert_eq "$(grep -c "^security delete-generic-password -s $want\$" "$LOG")" "1" "the throwaway keychain item is deleted"
 assert_eq "$([ -d "$tmpdir" ] && echo exists || echo gone)" "gone" "the throwaway profile dir is deleted"
 assert_absent "$(cat "$LOG")" "auth login --email work@example.com cfg=default" "the default profile is never signed into"
 

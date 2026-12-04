@@ -10,6 +10,25 @@ final class CoreTests: XCTestCase {
 
     func date(_ s: String) -> Date { FlexDate.parse(s)! }
 
+    // A failed `fleet status` is an error, never an empty fleet read just now.
+    func testErrorAnswerIsNotAnEmptyFleet() {
+        XCTAssertThrowsError(try FleetStatus.decode(Data(#"{"error":"fleet-status-failed"}"#.utf8))) { e in
+            XCTAssertEqual("\(e)", "fleet-status-failed")
+        }
+        XCTAssertThrowsError(try FleetStatus.decode(Data("{}".utf8)))
+        XCTAssertEqual(try FleetStatus.decode(Data(#"{"macs":[]}"#.utf8)).allMacs.count, 0)
+    }
+
+    // Data ages keep growing after the read (a failing refresh shows the old status).
+    func testDataAgeGrowsSinceTheRead() throws {
+        let s = try FleetStatus.decode(Data(#"{"checkedAt":1000,"macs":[{"name":"hub","online":true,"dataAgeSec":60},{"name":"x","online":false}]}"#.utf8))
+        let read = s.checkedAt!.date
+        XCTAssertEqual(s.allMacs[0].dataAge(now: read.addingTimeInterval(600), checkedAt: read), 660)
+        XCTAssertEqual(s.allMacs[0].dataAge(now: read.addingTimeInterval(-5), checkedAt: read), 60)
+        XCTAssertEqual(s.allMacs[0].dataAge(now: read, checkedAt: nil), 60)
+        XCTAssertNil(s.allMacs[1].dataAge(now: read, checkedAt: read))
+    }
+
     func fixture(_ name: String) throws -> Data {
         let url = Bundle.module.url(forResource: "Fixtures/\(name)", withExtension: "json")!
         return try Data(contentsOf: url)

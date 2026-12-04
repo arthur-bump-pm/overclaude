@@ -805,13 +805,7 @@ cmd_auto() {
     tick)
       local rc; _auto_tick "$@"; rc=$?
       # The history log and self report ride on the tick; a probe writes nothing.
-      # At most every 5 minutes (the plan's report cadence), so an idle account is
-      # never fetched more often than cswap's own polling would.
-      case " $* " in *" --probe "*) ;; *)
-        if [ -z "${SWAP_NO_USAGE_HISTORY:-}" ] && command -v cswap >/dev/null 2>&1 &&
-           [ $(( $(date +%s) - $(stat -f %m "$SELF_REPORT" 2>/dev/null || echo 0) )) -ge 300 ]; then
-          _usage_history_record "$(cswap list --json 2>/dev/null)"
-        fi;; esac
+      case " $* " in *" --probe "*) ;; *) _self_report_tick;; esac
       exit "$rc";;
     install)   _auto_install "$@"; exit $?;;
     uninstall) _auto_uninstall; exit 0;;
@@ -1029,6 +1023,32 @@ _uh_lock() {
   done
 }
 _uh_unlock() { rmdir "$STATE_ROOT/cache/usage-history.lock" 2>/dev/null; return 0; }
+
+# _self_report_tick — write self.json and any history rows due, at most every 5
+# minutes (the plan's report cadence), so an idle account is never fetched more often
+# than cswap's own polling would. Rides on the auto-swap tick AND the memory tick: a
+# Mac with auto-swap off otherwise reported only from keepalive (every 2 h), so other
+# Macs showed its usage and logins up to 2 h late. One fetch at a time (both agents
+# can be due in the same minute); a lock older than 2 minutes is a crash leftover.
+_self_report_tick() {
+  [ -z "${SWAP_NO_USAGE_HISTORY:-}" ] && command -v cswap >/dev/null 2>&1 || return 0
+  # Gated on the last ATTEMPT (a stamp), not on self.json: a failing cswap read is
+  # then retried every 5 minutes, not every minute.
+  local l="$STATE_ROOT/cache/self-report.lock" stamp="$STATE_ROOT/cache/self-report.tried" t
+  t=$(stat -f %m "$stamp" 2>/dev/null || echo 0)
+  [ "$(stat -f %m "$SELF_REPORT" 2>/dev/null || echo 0)" -gt "$t" ] && t=$(stat -f %m "$SELF_REPORT")
+  [ $(( $(date +%s) - t )) -ge 300 ] || return 0
+  mkdir -p "$STATE_ROOT/cache" 2>/dev/null || return 0
+  if ! mkdir "$l" 2>/dev/null; then
+    [ -n "$(find "$l" -maxdepth 0 -mmin +2 2>/dev/null)" ] || return 0
+    rmdir "$l" 2>/dev/null; mkdir "$l" 2>/dev/null || return 0
+  fi
+  touch "$stamp" 2>/dev/null
+  # A hung read never stalls the memory watch (launchd waits for the tick to end).
+  _usage_history_record "$(perl -e 'alarm shift; exec @ARGV or exit 127' 60 cswap list --json 2>/dev/null)"
+  rmdir "$l" 2>/dev/null
+  return 0
+}
 
 # _usage_history_record <cswap-list-json> — write self.json and any history rows due.
 # Prints nothing and never fails: a tick's own output and exit code stay as they were.
@@ -2718,9 +2738,9 @@ _logins_refresh() { # read every account's dates, write the cache, print it
     if [ "$n" = "$active" ] && [ -z "${CLAUDE_CONFIG_DIR:-}" ]; then
       d="$(_logins_item "Claude Code-credentials" "${USER:-$(id -un)}")"
       [ -n "$d" ] && src="live"
-      if [ -z "$d" ] && [ -r "$HOME/.claude/.credentials.json" ]; then
-        d="$(jq -r "$LOGINS_JQ_DATES" "$HOME/.claude/.credentials.json" 2>/dev/null)"; [ -n "$d" ] && src="file"
-      fi
+      # No ~/.claude/.credentials.json fallback: on a Mac Claude Code keeps the login in
+      # the keychain, and that file is a leftover (an old login, or another account's)
+      # that a keychain-blind session would cache as fresh. The last date stands instead.
     fi
     if [ -z "$d" ] && [ -n "$email" ]; then
       d="$(_logins_item claude-swap "account-$n-$email")"; [ -n "$d" ] && src="backup"
@@ -3614,7 +3634,9 @@ EOF
     --argjson maxage "$SELF_REPORT_MAX_AGE" \
     "$JQ_EPOCH"'
     def lc: ascii_downcase;
-    def bad: . == null or . == "keychain_unavailable" or . == "token_expired" or . == "unknown";
+    # What an SSH login that cannot open the keychain reports. no_credentials: it found
+    # no usable login, or only a leftover ~/.claude/.credentials.json from before a re-login.
+    def bad: . == null or . == "keychain_unavailable" or . == "token_expired" or . == "no_credentials" or . == "unknown";
     def win($w): if ($w | type) != "object" then null
       else {pct: $w.pct, resetsAt: $w.resetsAt, expectedPct: $w.expectedPct, aheadOfPace: $w.aheadOfPace,
             projectedExhaustionAt: $w.projectedExhaustionAt, willLastToReset: $w.willLastToReset}
@@ -3640,7 +3662,12 @@ EOF
         | (((first($la[] | select((.email // "" | lc) == $e))) // {}) | .endsAt // null) as $le
         | {email: $live.email, active: ($live.active // false), status: ($a.usageStatus // "unknown"),
            alias: ($live.alias // $a.alias // null), number: ($live.number // null), plan: ($planmap[$live.number | tostring] // null),
-           loginExpiresAt: ($live.loginExpiresAt // ($s // {}).loginExpiresAt // (if ($le | type) == "number" then ($le | todate) else null end)),
+           # A keychain-blind read (keychain_unavailable / no_credentials) can only see a
+           # leftover credentials file, whose date may be the login before a re-login: then
+           # the self report and login cache win. Any other answer read the real login.
+           loginExpiresAt: ((($s // {}).loginExpiresAt // null) as $sle | (if ($le | type) == "number" then ($le | todate) else null end) as $ce
+             | if ($live.usageStatus == "keychain_unavailable" or $live.usageStatus == "no_credentials")
+               then ($sle // $ce // $live.loginExpiresAt) else ($live.loginExpiresAt // $sle // $ce) end),
            sevenDay: win($a.usage.sevenDay), fable: win(fable($a.usage)),
            usageFetchedAt: ($a.usageFetchedAt // null), usageAgeSeconds: age($a.usageFetchedAt // null),
            source: $p.src}
@@ -4102,8 +4129,18 @@ _fleet_status() {
       rows="$rows
 $(_fleet_snapshot_json "$h" "$(cat "$d/$n.raw")")"
     else
+      # Offline: no accounts (old ones would pass for current), but when it last
+      # answered, from the last status, so "last read X ago" can show.
+      local off
+      off="$(jq -c --arg h "$h" --argjson now "$(date +%s)" '
+        (first((.macs // [])[] | select(.name == $h and .online != false)) // first((.macs // [])[] | select(.name == $h)) // {}) as $l
+        | ((($l.readAt // $l.reportedAt) | numbers) // null) as $r
+        | {name:$h, online:false}
+          + (if $r == null then {} else {reportedAt:$r, dataAgeSec:([$now - $r, 0] | max), stale:true} end)
+          + (if ($l.macName | type) == "string" then {macName:$l.macName} else {} end)' "$FLEET_CACHE" 2>/dev/null)"
+      printf '%s' "$off" | jq -e '.online == false' >/dev/null 2>&1 || off="$(jq -cn --arg h "$h" '{name:$h, online:false}')"
       rows="$rows
-$(jq -cn --arg h "$h" '{name:$h, online:false}')"
+$off"
     fi
     n=$((n + 1))
   done
@@ -5755,7 +5792,10 @@ _mem_gate() {
 cmd_mem() {
   local sub="${1:-}" snap text=0 fp=0 a
   case "$sub" in
-    tick) shift; _mem_tick "$@"; exit $?;;
+    tick) shift; local rc; _mem_tick "$@"; rc=$?
+      # Every Mac has the memory agent, so the self report rides here too (see above).
+      case " $* " in *" --probe "*) ;; *) _self_report_tick;; esac
+      exit "$rc";;
     --gate) _mem_gate; exit 0;;
     clean)
       shift
@@ -6287,6 +6327,11 @@ EOF
   fi
   if [ -n "$live" ] && ! cswap add </dev/null >/dev/null 2>&1; then reanchored=false; fi
   [ -z "$live" ] && reanchored=false
+  # Other Macs read this Mac's login cache and self report: write both now, so the new
+  # login shows there at their next poll rather than after the next tick or TTL.
+  # (Not after a failed re-anchor: cswap may then name the wrong account as active.)
+  _logins_refresh >/dev/null 2>&1
+  [ "$reanchored" = true ] && _uh_lock 30 && { _uh_unlock; _usage_history_record "$(cswap list --json 2>/dev/null)"; }
   jq -cn --arg s "${slot:-new}" --arg e "${email:-$got}" --arg l "${live:-}" --argjson r "$reanchored" \
     '{loggedIn:$e, slot:$s, live:(if $l == "" then null else $l end), liveUntouched:true, reanchored:$r}
      + (if $r then {} else {detail:"cswap may now think the re-logged account is active — run: cswap add   (while the live account is logged in)"} end)'
