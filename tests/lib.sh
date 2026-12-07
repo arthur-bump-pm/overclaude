@@ -28,6 +28,9 @@ new_home() {
   # preflight). Tests that need one put their own stub earlier on PATH.
   mkdir -p "$TH/.stub-security"
   printf '#!/bin/bash\nexit 44\n' > "$TH/.stub-security/security"; chmod +x "$TH/.stub-security/security"
+  # And no real notification ever pops up from a test: a default osascript that does
+  # nothing (tests that record notifications put their own stub earlier on PATH).
+  printf '#!/bin/bash\nexit 0\n' > "$TH/.stub-security/osascript"; chmod +x "$TH/.stub-security/osascript"
   export PATH="$TH/.stub-security:$PATH"
 }
 

@@ -24,7 +24,9 @@ enum Space {
 
 extension DS {
     /// The page behind the cards.
-    static let canvas = Color(hex: 0xF5F6F8)
+    static let canvas = Color(nsColor: canvasNS)
+    /// The same, for window backgrounds (no round trip through Color, which would fix it to one appearance).
+    static let canvasNS = NSColor.pair(0xF5F6F8, 0x181A1F)
     static let radius: CGFloat = 14
     /// Cards inside a card (per-Mac cards, finding cards, the hero picture).
     static let radiusInner: CGFloat = 12
@@ -35,7 +37,13 @@ extension DS {
     /// Categorical colours for charts (projects, models, Macs): distinct in hue and
     /// lightness, readable on white. "Other" is a quiet grey.
     static let chart: [Color] = [0x2F6FDE, 0x22A39A, 0xE59A2F, 0xD8576B, 0x8A6BD8, 0x7A8496].map { Color(hex: $0) }
-    static let chartOther = Color(hex: 0xD5D9E0)
+    static let chartOther = Color(light: 0xD5D9E0, dark: 0x4B515C)
+    /// The blue ramp of the heat maps, from a little to the peak: pale to deep in light
+    /// mode, dim to bright in dark mode (the most stands out either way).
+    static let heat: [Color] = [
+        Color(light: 0xD3EEFC, dark: 0x1D3A4E), Color(light: 0x9FD8F8, dark: 0x22597A),
+        Color(light: 0x5CBCF0, dark: 0x2F86B8), Color(light: 0x2F86B8, dark: 0x5CBCF0),
+    ]
     static func chartColor(_ i: Int) -> Color { chart[((i % chart.count) + chart.count) % chart.count] }
 
     /// A model's family ("opus", "fable", "sonnet", "haiku"; every Codex model is "codex").

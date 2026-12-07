@@ -36,7 +36,8 @@ final class AppModel: ObservableObject {
     @Published var controls = SwapControls()
     /// The control being changed right now (its key), so it shows as working.
     @Published var controlBusy: String?
-    /// A move waiting for its one confirm (the card over the Accounts page).
+    /// A move waiting for its one confirm (the card over the Accounts page, or the
+    /// panel's confirm-in-place: `origin` says which).
     @Published var pendingMove: MoveRequest?
     /// A login to renew, with its steps (the card over the Accounts page).
     @Published var renewing: LoginIssue?
@@ -50,7 +51,7 @@ final class AppModel: ObservableObject {
     @Published var now = Date()
     /// The usage history; read only while the dashboard is open, dropped when it closes.
     @Published var history: History?
-    var dashboardOpen = false { didSet { if !dashboardOpen { pendingMove = nil; renewing = nil; history = nil; insights = nil; burn = nil; burnShown = false; historyShown = false; historyFilter = HistoryFilter(); historyOpenSession = nil } } }
+    var dashboardOpen = false { didSet { if !dashboardOpen { if pendingMove?.origin == .dashboard { pendingMove = nil }; renewing = nil; history = nil; insights = nil; burn = nil; burnShown = false; historyShown = false; historyFilter = HistoryFilter(); historyOpenSession = nil } } }
     /// History across every Mac, for the dashboard's History tab (read on demand).
     @Published var insights: Insights? { didSet { rebuildHistory() } }
     /// What the History tab is narrowed to (a stretch of time, accounts, Macs, hours).
@@ -80,7 +81,7 @@ final class AppModel: ObservableObject {
             activitySummary = nil; quotaStats = []; historyFindings = []; return
         }
         let f = historyFilter
-        let end = Date(), start = end.addingTimeInterval(-Double(ins.days) * 86_400)
+        let end = Date(), start = QuotaStats.start(days: ins.days, before: end)
         let whole = historyActivity(HistoryFilter())
         activitySummary = historyActivity(f)
         let weekly = ins.weeklyAccounts
@@ -384,7 +385,7 @@ final class AppModel: ObservableObject {
     var needsYou: Bool {
         guard let s = status else { return error != nil }
         if suggestion != nil { return true }
-        if s.accounts.contains(where: { !Rules.deadOn($0.email, in: s, now: now).isEmpty }) { return true }
+        if s.accounts.contains(where: { !Rules.deadOn($0.email, org: $0.organizationUuid, in: s, now: now).isEmpty }) { return true }
         if s.accounts.contains(where: { !($0.suspectOn ?? []).isEmpty }) { return true }
         return s.allMacs.contains { !$0.isThisMac && $0.online == false }
     }

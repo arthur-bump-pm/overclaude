@@ -4,6 +4,7 @@
 # Subcommands:
 #   whoami                          own session registry JSON (compact); exit 1 if not in a session
 #   sessions                        JSON array of OTHER live claude sessions (always exit 0)
+#   switch <account> [--force] [--json]  the one switching command: checks, cswap switch, log, notification
 #   preflight <target>              switch-safety verdict JSON for slot number / alias / email (always exit 0)
 #   path flag|handoff|codex-handoff|remote-handoff [--cwd <dir>]
 #                                   print per-cwd state-file path (codex-handoff: overcodex's pending file)
@@ -13,7 +14,7 @@
 #   history [--cwd <dir>] [--all]   archived handoff packages (newest first, numbered) as JSON
 #   restore [<n>|<path>] [--cwd <dir>] [--force]
 #                                   re-arm an archived package as this cwd's pending handoff
-#   auto tick|install|uninstall|status [opts]
+#   auto tick|install|uninstall|on|off|status [opts]
 #                                   busy-aware wrapper around `cswap auto --once` (+ opt-in LaunchAgent)
 #   keepalive tick|on|off|status    keep idle accounts' logins alive (LaunchAgent, on by default)
 #   logins [--refresh|--cached] [--text]  when each account's login ends (keychain dates only)
@@ -49,12 +50,16 @@ ARCHIVE_DIR="$STATE_ROOT/handoff-archive"
 ARTIFACTS_DIR="$STATE_ROOT/handoff-artifacts"
 SESSIONS_DIR="$HOME/.claude/sessions"
 
-usage() {
-  cat >&2 <<'EOF'
-usage: swap-guard <subcommand> [args]
+usage_text() {
+  cat <<'EOF'
+usage: swap-guard <subcommand> [args]   (swap-guard help: this list)
   whoami                          own session registry JSON (compact)
   sessions                        JSON array of other live claude sessions
-  preflight <target>              switch-safety verdict for slot / alias / email
+  switch <account> [--force] [--json] [--no-notify]
+                                  switch this Mac (every session) to an account: refuses a dead or ending
+                                  login, and busy sessions unless --force; logs it and notifies
+                                  (exit 0 switched or already on it, 1 refused or failed)
+  preflight <target>              switch-safety verdict for slot / alias / email (checks only)
   path flag|handoff|codex-handoff|remote-handoff [--cwd <dir>]
                                   print per-cwd state-file path (codex-handoff: where overcodex picks it up)
   flag <json>                     write relaunch flag ({"mode":"handoff"|"restart",...}); prints path
@@ -68,6 +73,7 @@ usage: swap-guard <subcommand> [args]
   auto install [--interval SEC] [--threshold PCT] [--model NAMES] [--strategy best|consume-first]
                [--cooldown SEC] [--no-notify]
   auto uninstall | auto status    manage the LaunchAgent that runs `auto tick` periodically
+  auto on [opts] | auto off       same as auto install | auto uninstall
   keepalive on [--interval SEC] | off | status | tick
                                   keep every account's login alive while no session runs (every 2 h),
                                   and warn 3 days before a login reaches its end date
@@ -82,6 +88,13 @@ usage: swap-guard <subcommand> [args]
                                   your other Macs (Tailscale SSH): sessions, accounts, dead logins, load;
                                   swap moves them off a capped account; status JSON (schema 2) also has
                                   usage per account, login end dates per Mac, sessions with context %, data ages
+  fleet move <mac|local> --to <account> [--expect <email>]
+                                  switch one Mac to an account (the menu bar app's Move; dead or ending logins refused)
+  fleet agent on|off|status       the take agent that runs those switches in this Mac's login session (on)
+  fleet follow|take ...           run ON this Mac by another Mac's fleet swap or the menu bar app (internal)
+  dash                            everything at a glance: each account's week and Fable, the Macs on it, sessions
+  insights [--days N] [--cached|--fresh]
+                                  the merged usage JSON behind the menu bar app's History page
   usage-history [--days N] [--mac NAME] [--text]
                                   usage log per account (week %, Fable %, active, status; swaps), 180 days kept
   remote start <mac> [--dir D] [--name N] [goal…] | handoff <mac> [--dir D] [--name N] [--force] | list <mac> | logs|stop|attach <mac> <id|name>
@@ -126,8 +139,9 @@ usage: swap-guard <subcommand> [args]
                                   cross-family second opinion: read-only, ephemeral `codex exec`
   schedule-kill <pid>             phase-2 stub
 EOF
-  exit 2
 }
+
+usage() { usage_text >&2; exit 2; }
 
 # HASH(cwd) per shared constants: first 12 hex of sha256
 hash_cwd() { printf '%s' "$1" | /usr/bin/shasum -a 256 | awk '{print $1}' | cut -c1-12; }
@@ -574,6 +588,12 @@ auto_plist() { printf '%s/Library/LaunchAgents/%s.plist\n' "$HOME" "$AUTO_LABEL"
 MENUBAR_ALIVE="$STATE_ROOT/cache/menubar-app.alive"
 _menubar_alive() { [ -f "$MENUBAR_ALIVE" ] && [ -z "$(find "$MENUBAR_ALIVE" -mmin +15 2>/dev/null)" ]; }
 
+_auto_on() { # the auto-swap LaunchAgent is installed (and, outside tests, loaded)
+  [ -f "$(auto_plist)" ] || return 1
+  [ -n "${SWAP_GUARD_NO_LAUNCHCTL:-}" ] && return 0
+  launchctl print "gui/$(id -u)/$AUTO_LABEL" >/dev/null 2>&1
+}
+
 _auto_log() { # _auto_log <json> — append + keep the last 500 lines
   mkdir -p "$STATE_ROOT" 2>/dev/null || return 0
   printf '%s\n' "$1" >> "$AUTO_LOG"
@@ -586,6 +606,22 @@ _auto_log() { # _auto_log <json> — append + keep the last 500 lines
 _auto_notify() { # _auto_notify <message>
   command -v osascript >/dev/null 2>&1 || return 0
   osascript -e "display notification \"$(printf '%s' "$1" | tr -d '"\\')\" with title \"overclaude auto-swap\"" >/dev/null 2>&1 || true
+}
+
+_first_room() { # "work has room again Tue 21:15": the first capped account to reset (usage cache), or nothing
+  local r n at
+  r="$(jq -r --argjson now "$(date +%s)" '
+    def ep: if type == "string" then (sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | try fromdateiso8601 catch null)
+            elif type == "number" then . else null end;
+    [(.accounts // {}) | to_entries[]
+     | select(((.value.lastError // "") != "invalid_grant") and ((.value.authDeadStrikes // 0) == 0))
+     | .key as $n | (.value.lastGood // {}) as $g
+     | [$g.five_hour, $g.seven_day, ($g.scoped // [])[]] | map(select(. != null and ((.pct // 0) >= 97)) | (.resets_at | ep))
+     | select(length > 0 and all(. != null)) | {n: $n, at: max}]
+    | map(select(.at > $now)) | sort_by(.at) | .[0] // empty | "\(.n) \(.at | floor)"' "$STATE_ROOT/cache/usage.json" 2>/dev/null)"
+  read -r n at <<< "$r"
+  case "$at" in ''|*[!0-9]*) return 0;; esac
+  printf '%s has room again %s' "$(_label_for "$n")" "$(date -r "$at" '+%a %H:%M')"
 }
 
 _auto_tick() {
@@ -627,7 +663,8 @@ _auto_tick() {
     [ -n "$out" ] || out="$(jq -cn --arg ts "$now" --argjson rc "$rc" '{ts:$ts, action:"none", rc:$rc}')"
     _auto_log "$out"; printf '%s\n' "$out"
     if [ "$rc" -eq 3 ] && [ "$notify" -eq 1 ]; then
-      _auto_notify "Every account is at its limit — nothing to switch to."
+      local room; room="$(_first_room)"
+      _auto_notify "Every account is at its limit — nothing to switch to.${room:+ $room.}"
     fi
     return "$rc"
   fi
@@ -651,16 +688,59 @@ _auto_tick() {
   out="$(cswap auto --once --json ${cargs[@]+"${cargs[@]}"} 2>/dev/null)"; real_rc=$?
   ev="$(printf '%s\n' "$out" | jq -c 'select(.event == "switch")' 2>/dev/null | tail -n 1)"
   if [ "$real_rc" -eq 0 ] && [ -n "$ev" ]; then
+    local pre_to="$to_num"
     to_num="$(printf '%s' "$ev" | jq -r '.to.number // ""')"
     to_email="$(printf '%s' "$ev" | jq -r '.to.email // ""')"
-    out="$(printf '%s' "$ev" | jq -c --arg ts "$now" --arg v "$verdict" --argjson n "${busy_n:-0}" \
-      '{ts:$ts, action:"switched", trigger, from:.from.number, to:.to.number, warnings, preflight:$v, busySessions:$n}')"
-    _auto_log "$out"; printf '%s\n' "$out"
-    if [ "$notify" -eq 1 ]; then
-      local label
-      label="$(jq -r --arg n "$to_num" '.accounts[$n].alias // empty' "$STATE_ROOT/sequence.json" 2>/dev/null)"
-      _auto_notify "Switched to ${label:-${to_email%%@*}} ($trigger). A paused session continues when you send any message."
+    # The real tick decides again (usage can move between the two calls), and cswap has
+    # no way to name the target, so it can land on another account than the one
+    # preflighted: check that one too, and log its own verdict.
+    if [ "$to_num" != "$pre_to" ]; then
+      verdict="$( (cmd_preflight "$to_num") 2>/dev/null | jq -r '.verdict // "unknown"' 2>/dev/null)"
+      [ -n "$verdict" ] || verdict=unknown
     fi
+    local from_num; from_num="$(printf '%s' "$ev" | jq -r '.from.number // ""')"
+    out="$(printf '%s' "$ev" | jq -c --arg ts "$now" --arg v "$verdict" --argjson n "${busy_n:-0}" --arg pt "$pre_to" \
+      '{ts:$ts, action:"switched", trigger, from:.from.number, to:.to.number, warnings, preflight:$v, busySessions:$n}
+       + (if (.to.number | tostring) != $pt then {preflightedTo:$pt} else {} end)')"
+    local label msg=""
+    label="$(jq -r --arg n "$to_num" '.accounts[$n].alias // empty' "$STATE_ROOT/sequence.json" 2>/dev/null)"
+    label="${label:-${to_email%%@*}}"
+    case "$verdict" in
+      relogin-required|login-ending)
+        # C4: it landed on a dead or ending login. Record that switch, then step off it
+        # once: onto the account with the most room whose preflight passes (it may be
+        # the one it left, if that still has room), else back to the one it left.
+        _switch_record "$from_num" "$to_num" auto "$out"
+        local why fb="" cand="" back=false
+        why="$([ "$verdict" = login-ending ] && echo "ends within hours" || echo "needs a new login")"
+        cand="$(_preflight_first "$(_rl_ranked "$(cswap list --json 2>/dev/null)" "" "$(date +%s)")" 2>/dev/null | jq -r '.number // empty' 2>/dev/null)"
+        [ -n "$cand" ] || cand="$from_num"
+        [ "$cand" = "$from_num" ] && back=true
+        if [ -n "$cand" ] && _switch_lock; then
+          fb="$(_switch_core "$cand" --force --by auto)"
+          _switch_unlock
+        fi
+        if [ "$(printf '%s' "$fb" | jq -r '.switched // false' 2>/dev/null)" = true ]; then
+          out="$(printf '%s' "$out" | jq -c --argjson fb "$fb" --argjson back "$back" '. + {steppedOff:{to:($fb.toSlot | tonumber? // $fb.toSlot), back:$back}}')"
+          if [ "$back" = true ]; then
+            msg="Auto-swap ($trigger) landed on $label, whose login $why, so it switched back to $(printf '%s' "$fb" | jq -r .toLabel). Renew $label: $(_logins_fix "$to_num" false)"
+          else
+            msg="Auto-swap ($trigger) landed on $label, whose login $why, so it moved on to $(printf '%s' "$fb" | jq -r .toLabel). Renew $label: $(_logins_fix "$to_num" false)"
+          fi
+        else
+          # Still on it: it is the account in use now, which swap-guard login refuses.
+          out="$(printf '%s' "$out" | jq -c --arg r "$(printf '%s' "$fb" | jq -r '.reason // "lock-busy"' 2>/dev/null)" '. + {steppedOff:{failed:$r}}')"
+          msg="Switched to $label ($trigger), which needs a new login ($verdict): $(_logins_fix "$to_num" true)"
+        fi
+        [ "$notify" -eq 1 ] && _switch_notify "$msg"
+        printf '%s\n' "$out";;
+      unknown-target)
+        [ "$notify" -eq 1 ] && msg="Switched to $label ($trigger), an account that could not be checked first. See: swap-guard preflight $to_num"
+        _switch_record "$from_num" "$to_num" auto "$out" "$msg"; printf '%s\n' "$out";;
+      *)
+        [ "$notify" -eq 1 ] && msg="Switched to $label ($trigger). A paused session continues when you send any message."
+        _switch_record "$from_num" "$to_num" auto "$out" "$msg"; printf '%s\n' "$out";;
+    esac
     return 0
   fi
   out="$(printf '%s\n' "$out" | jq -c --arg ts "$now" --argjson rc "$real_rc" \
@@ -807,8 +887,8 @@ cmd_auto() {
       # The history log and self report ride on the tick; a probe writes nothing.
       case " $* " in *" --probe "*) ;; *) _self_report_tick;; esac
       exit "$rc";;
-    install)   _auto_install "$@"; exit $?;;
-    uninstall) _auto_uninstall; exit 0;;
+    install|on)    _auto_install "$@"; exit $?;;
+    uninstall|off) _auto_uninstall; exit 0;;
     status)    _auto_status; exit 0;;
     instant)
       case "${1:-status}" in
@@ -818,7 +898,7 @@ cmd_auto() {
         *) echo "usage: swap-guard auto instant on|off|status" >&2; exit 1;;
       esac
       jq -cn --argjson on "$([ -f "$INSTANT_OFF" ] && echo false || echo true)" '{instantSwap:$on}'; exit 0;;
-    *) echo "usage: swap-guard auto tick|install|uninstall|status|instant" >&2; exit 1;;
+    *) echo "usage: swap-guard auto tick|on|off|install|uninstall|status|instant" >&2; exit 1;;
   esac
 }
 
@@ -872,9 +952,12 @@ _keepalive_tick() {
     m="$(stat -f %m "$stamp" 2>/dev/null || echo 0)"
     [ $(( now - m )) -ge 86400 ] || continue
     label="$(printf '%s' "$list" | jq -r --argjson n "$n" '.accounts[] | select(.number == $n) | (.alias // (.email // "" | split("@")[0]))' 2>/dev/null)"
+    act="$(printf '%s' "$list" | jq -r --argjson n "$n" 'first(.accounts[] | select(.number == $n)) | (.active // false) | tostring' 2>/dev/null)"
     [ "$notify" -eq 1 ] || continue
+    if [ "$act" = true ]; then msg="$(printf '%s (the account in use) needs a new login: %s' "${label:-account $n}" "$(_logins_fix "$n" true)")"
+    else msg="$(printf '%s needs a new login. In a terminal: %s' "${label:-account $n}" "$(_logins_fix "$n" false)")"; fi
     command -v osascript >/dev/null 2>&1 &&
-      osascript -e "display notification \"$(printf '%s needs a new login. In a terminal: swap-guard login %s' "${label:-account $n}" "$n" | tr -d '"\\')\" with title \"overclaude\"" >/dev/null 2>&1
+      osascript -e "display notification \"$(printf '%s' "$msg" | tr -d '"\\')\" with title \"overclaude\"" >/dev/null 2>&1
     touch "$stamp"
   done
   # A login that came back (re-login done) clears its stamp, so a later death alerts again.
@@ -1010,19 +1093,59 @@ _mac_name() {
   printf '%s\n' "$n"
 }
 
-# The history lock: every writer (rows, events, the monthly trim's copy + mv) holds it.
-# _uh_lock [wait-tenths] — take it, waiting up to that long (default: not at all);
-# a lock older than 2 minutes is a crash leftover and is taken over.
-_uh_lock() {
-  local l="$STATE_ROOT/cache/usage-history.lock" i=0
-  mkdir -p "$STATE_ROOT/cache" 2>/dev/null || return 1
-  until mkdir "$l" 2>/dev/null; do
-    if [ -n "$(find "$l" -maxdepth 0 -mmin +2 2>/dev/null)" ]; then rmdir "$l" 2>/dev/null; continue; fi
-    [ "$i" -lt "${1:-0}" ] || return 1
+# _dir_lock <dir> <wait-tenths> <var> — take a lock held as a directory with one owner
+# file in it (a unique name, kept in <var>), waiting up to that long. A lock older
+# than 2 minutes is a crash leftover and is taken over, but only by removing the very
+# owner file seen before judging it old: one that someone else took over in the
+# meantime has another owner and is left alone. An empty one (an older kit's, or a
+# crash right after mkdir) is removed as it is. _dir_unlock <dir> <owner> lets go only
+# of a lock it still owns, so a holder that lost a stale lock cannot free the new one.
+_dir_lock() {
+  local l="$1" w="${2:-0}" i=0 seen t e ok
+  printf -v "$3" '%s' ""
+  mkdir -p "${l%/*}" 2>/dev/null || return 1
+  while :; do
+    if mkdir "$l" 2>/dev/null; then
+      t="$(mktemp "$l/owner.XXXXXX" 2>/dev/null)"; t="${t##*/}"
+      # Ours only if our owner file is the one thing in it (two takers that raced
+      # into one directory both let go and wait).
+      if [ -n "$t" ] && [ "$(ls -A "$l" 2>/dev/null)" = "$t" ]; then printf -v "$3" '%s' "$t"; return 0; fi
+      [ -n "$t" ] && rm -f "$l/$t" 2>/dev/null
+    else
+      seen="$(ls -A "$l" 2>/dev/null)"
+      if [ -n "$(find "$l" -maxdepth 0 -mmin +2 2>/dev/null)" ]; then
+        ok=1; for e in $seen; do rm "$l/$e" 2>/dev/null || ok=0; done
+        [ "$ok" -eq 1 ] && rmdir "$l" 2>/dev/null && continue
+      fi
+    fi
+    [ "$i" -lt "$w" ] || return 1
     sleep 0.1; i=$((i + 1))
   done
 }
-_uh_unlock() { rmdir "$STATE_ROOT/cache/usage-history.lock" 2>/dev/null; return 0; }
+_dir_unlock() { [ -n "${2:-}" ] && rm "$1/$2" 2>/dev/null && rmdir "$1" 2>/dev/null; return 0; }
+
+# The history lock: every writer (rows, events, the monthly trim's copy + mv) holds it.
+# _uh_lock [wait-tenths] — take it, waiting up to that long (default: not at all).
+# A row that cannot wait for it goes to a spool file of its own, which the next
+# writer that holds the lock adds (_uh_fold), so the trim's copy + mv never drops it.
+_UH_OWNER=""
+_uh_lock() { _dir_lock "$STATE_ROOT/cache/usage-history.lock" "${1:-0}" _UH_OWNER; }
+_uh_unlock() { _dir_unlock "$STATE_ROOT/cache/usage-history.lock" "$_UH_OWNER"; _UH_OWNER=""; return 0; }
+_uh_fold() { # under the lock: spooled rows into the history, each file once
+  local f
+  for f in "$STATE_ROOT"/cache/usage-history.spool.*; do
+    [ -f "$f" ] || continue
+    case "$f" in *.tmp) continue;; esac
+    cat "$f" >> "$USAGE_HISTORY" 2>/dev/null && rm -f "$f"
+  done
+  return 0
+}
+_uh_spool() { # <row> — a whole file appears at once (mv), so a fold never reads half
+  local f
+  f="$(mktemp "$STATE_ROOT/cache/usage-history.spool.XXXXXX" 2>/dev/null)" || return 1
+  printf '%s\n' "$1" > "$f.tmp" 2>/dev/null && mv "$f.tmp" "$f" 2>/dev/null && return 0
+  rm -f "$f" "$f.tmp"; return 1
+}
 
 # _self_report_tick — write self.json and any history rows due, at most every 5
 # minutes (the plan's report cadence), so an idle account is never fetched more often
@@ -1039,14 +1162,12 @@ _self_report_tick() {
   [ "$(stat -f %m "$SELF_REPORT" 2>/dev/null || echo 0)" -gt "$t" ] && t=$(stat -f %m "$SELF_REPORT")
   [ $(( $(date +%s) - t )) -ge 300 ] || return 0
   mkdir -p "$STATE_ROOT/cache" 2>/dev/null || return 0
-  if ! mkdir "$l" 2>/dev/null; then
-    [ -n "$(find "$l" -maxdepth 0 -mmin +2 2>/dev/null)" ] || return 0
-    rmdir "$l" 2>/dev/null; mkdir "$l" 2>/dev/null || return 0
-  fi
+  local own
+  _dir_lock "$l" 0 own || return 0
   touch "$stamp" 2>/dev/null
   # A hung read never stalls the memory watch (launchd waits for the tick to end).
   _usage_history_record "$(perl -e 'alarm shift; exec @ARGV or exit 127' 60 cswap list --json 2>/dev/null)"
-  rmdir "$l" 2>/dev/null
+  _dir_unlock "$l" "$own"
   return 0
 }
 
@@ -1127,7 +1248,9 @@ _usage_history_record() {
     ($now | todate) as $ts | ($ses | length) as $n | ([$ses[] | select(.status == "busy")] | length) as $busy
     | [.accounts[] | select(.email != null)
        | (first((.usage.scoped // [])[]? | select((.name // "" | ascii_downcase) == "fable")) // {}) as $f
-       | {k: (.email | ascii_downcase),
+       # One state per account: cswap keys a slot on email + organization, so two
+       # slots can share an email. A personal one keeps the email alone, as before.
+       | {k: ((.email | ascii_downcase) + (if (.organizationUuid // "") != "" then "|" + .organizationUuid else "" end)),
           row: {ts: $ts, mac: $mac, acct: (.alias // (.email | split("@")[0])), active: (.active // false),
                 w: (.usage.sevenDay.pct // null), fable: ($f.pct // null), resetsAt: (.usage.sevenDay.resetsAt // null),
                 last: (.usage.sevenDay.willLastToReset), status: (.usageStatus // "unknown"), sessions: $n, busy: $busy}}
@@ -1135,6 +1258,7 @@ _usage_history_record() {
        | . + {due: (($st[.k].key // "") != .key or ($now - ($st[.k].at // 0)) >= 3600)}] as $a
     | {rows: [$a[] | select(.due) | .row],
        state: ($st + ([$a[] | select(.due) | {key: .k, value: {key: .key, at: $now}}] | from_entries))}' 2>/dev/null)"
+  _uh_fold
   if [ -n "$out" ]; then
     printf '%s' "$out" | jq -c '.rows[]' >> "$USAGE_HISTORY" 2>/dev/null
     printf '%s' "$out" | jq -c '.state' > "$USAGE_HISTORY_STATE.tmp.$$" 2>/dev/null &&
@@ -1167,9 +1291,9 @@ _usage_history_event() {
       + (if .trigger then {trigger} else {} end) + (if (.model // "") != "" then {model} else {} end)' 2>/dev/null)"
   [ -n "$row" ] || return 0
   # Under the lock, so the monthly trim (copy + mv) can never drop it. A swap row is
-  # worth a short wait (3 s); past that the writer is stuck and the row goes in anyway.
-  if _uh_lock 30; then printf '%s\n' "$row" >> "$USAGE_HISTORY" 2>/dev/null; _uh_unlock
-  else printf '%s\n' "$row" >> "$USAGE_HISTORY" 2>/dev/null; fi
+  # worth a short wait (3 s); past that it is spooled, and the next writer adds it.
+  if _uh_lock 30; then _uh_fold; printf '%s\n' "$row" >> "$USAGE_HISTORY" 2>/dev/null; _uh_unlock
+  else _uh_spool "$row" || printf '%s\n' "$row" >> "$USAGE_HISTORY" 2>/dev/null; fi
   return 0
 }
 
@@ -1480,14 +1604,26 @@ EOF
 
 # --- burn: where the usage goes, and what wastes it -------------------------------
 # The per-log facts and kind-of-work rules follow codeburn (MIT, getagentseal/codeburn).
-_burn_script() { # _burn_script <days> — the burn collector, a bash script on stdout
+_burn_script() { # _burn_script <days> [force 0|1] [tick] — the burn collector, a bash script on stdout
   printf 'DAYS=%s\n' "$1"
+  printf 'FORCE=%s\n' "$([ "${2:-0}" = 1 ] && echo 1 || echo 0)"
+  printf 'TICK=%s\n' "$([ "${3:-}" = tick ] && echo 1 || echo 0)"
   printf 'PRICE_AWK=%q\n' "$SPEND_PRICE_AWK"
   local lw="${SWAP_INSIGHTS_LOCK_WAIT:-900}"; case "$lw" in ''|*[!0-9]*) lw=900;; esac
   printf 'LW=%s\n' "$lw"
   cat <<'EOF'
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 SR="$HOME/.claude-swap-backup"; BD="$SR/cache/burn"; mkdir -p "$BD" || exit 1
+# This Mac's last read (OWN) is sent as is while it is under 10 minutes old; FORCE=1
+# (burn --fresh, and the tick that keeps OWN fresh) reads the logs again. A request
+# (not the tick) leaves a stamp, so the tick knows Burn is in use and which range.
+OWN="$SR/cache/burn-own.$DAYS.raw"
+[ "$TICK" = 1 ] || date +%s > "$SR/cache/burn-wanted.$DAYS" 2>/dev/null
+own_fresh() {
+  [ "$FORCE" != 1 ] && [ -f "$OWN" ] && [ "$(tail -n 1 "$OWN" 2>/dev/null)" = END ] &&
+    [ $(( $(date +%s) - $(stat -f %m "$OWN" 2>/dev/null || echo 0) )) -lt 600 ]
+}
+own_fresh && { cat "$OWN"; exit 0; }
 # Same rules as the insights read: one at a time per Mac, and a read cut off at the
 # deadline keeps saving each log's facts so the next read is quick.
 trap '' HUP PIPE   # the link closing (deadline) must not kill it before the lock is let go
@@ -1498,9 +1634,12 @@ for _ in $(seq 1 "$LW"); do
   sleep 1
 done
 [ "$got" = 1 ] || exit 1
-rm -f "$BD"/*.f1 "$BD"/*.f2 "$BD"/*.f3 "$BD"/*.f4 "$BD"/*.f5 2>/dev/null   # facts from older versions
+# A read that finished while this one waited for the lock is as good as a new one.
+own_fresh && { rmdir "$LK" 2>/dev/null; cat "$OWN"; exit 0; }
+# Facts from older versions (.f6 stays while another Mac's older kit may still read it).
+rm -f "$BD"/*.f1 "$BD"/*.f2 "$BD"/*.f3 "$BD"/*.f4 "$BD"/*.f5 2>/dev/null
 list=""; todo=""; sf=""; fa=""; ba=""; out=""
-trap 'rm -f ${list:+"$list"} ${todo:+"$todo" "$todo.n"} ${sf:+"$sf"} ${fa:+"$fa"} ${ba:+"$ba"} ${out:+"$out"} "$BD"/*.f6.tmp.$$ 2>/dev/null; rmdir "$LK" 2>/dev/null' EXIT
+trap 'rm -f ${list:+"$list"} ${todo:+"$todo" "$todo.n"} ${sf:+"$sf"} ${fa:+"$fa"} ${ba:+"$ba"} ${out:+"$out"} "$BD"/*.f7.tmp.$$ "$OWN.tmp.$$" 2>/dev/null; rmdir "$LK" 2>/dev/null' EXIT
 trap 'exit 1' TERM INT
 now=$(date +%s); start=$(( now - DAYS * 86400 ))
 TD="${TMPDIR:-/tmp}"
@@ -1707,7 +1846,7 @@ cat > "$ba" <<'AWK'
   # Calls are deduplicated by message id (the copy with the most output wins), as in insights.
   function fam(m) { return (m ~ /fable|mythos/) ? "fable" : (m ~ /opus/) ? "opus" : (m ~ /sonnet/) ? "sonnet" : (m ~ /haiku/) ? "haiku" : "other" }
   function usd(m, a, b5, b1, r, o,   pr, x) {
-    x = price(m, "standard", a + b5 + b1 + r); if (x == "") return 0
+    x = price(m, (m ~ /:fast$/) ? "fast" : "standard", a + b5 + b1 + r); if (x == "") return 0
     split(x, pr, " ")
     return (a * pr[1] + o * pr[2] + b5 * pr[3] + b1 * pr[4] + r * pr[5]) / 1e6
   }
@@ -1749,7 +1888,7 @@ cat > "$ba" <<'AWK'
       if (ctx > maxctx[s]) maxctx[s] = ctx
       if (!(s in minctx) || ctx < minctx[s]) minctx[s] = ctx
       # Big context: what the calls over 200k cost, and the part spent re-reading above 200k.
-      if (ctx > 200000) { hc += c; hn++; split(price(m[id], "standard", ctx), pr, " "); hx += (ctx - 200000) * pr[5] / 1e6 }
+      if (ctx > 200000) { hc += c; hn++; split(price(m[id], (m[id] ~ /:fast$/) ? "fast" : "standard", ctx), pr, " "); hx += (ctx - 200000) * pr[5] / 1e6 }
       # Paused over 5 minutes, then the whole context written to cache again.
       if ((s in lastts) && ts[id] - lastts[s] > 300 && (w5[id] + w1[id]) > 50000 && r[id] < (w5[id] + w1[id])) { mc += usd(m[id], 0, w5[id], w1[id], 0, 0); mn++ }
       lastts[s] = ts[id]
@@ -1798,7 +1937,7 @@ cat > "$ba" <<'AWK'
     for (s in scost) printf "S\t%s\t%s\t%.4f\t%d\t%d\t%d\t%d\t%d\t%s\t%.0f\n", s, sproj[s], scost[s], scalls[s], maxctx[s], kn[s] + 0, sed[s], srt[s], sacl[s], stokens[s] > sfile
   }
 AWK
-# Each log's facts are kept (BD/<key>.f6; the number goes up when the facts change) and read again only when the log changed.
+# Each log's facts are kept (BD/<key>.f7; the number goes up when the facts change) and read again only when the log changed.
 IDX="$BD/index.tsv"; touch "$IDX"
 find "$HOME/.claude/projects" -name '*.jsonl' -type f -mtime "-$((DAYS + 1))" -exec stat -f '%m %z%t%N' {} + 2>/dev/null > "$list"
 awk -F '\t' -v bd="$BD" '
@@ -1807,7 +1946,7 @@ awk -F '\t' -v bd="$BD" '
     if (!(p in k)) { print "N\t" mt "\t" p; next }
     key = k[p]; cur = ""; f = bd "/" key ".m"
     if ((getline cur < f) <= 0) cur = ""; close(f)
-    t = bd "/" key ".f6"
+    t = bd "/" key ".f7"
     if (cur != mt || (getline x < t) < 0) print "C\t" mt "\t" p "\t" key
     else print "K\t" mt "\t" p "\t" key
     close(t) }' "$IDX" "$list" > "$todo"
@@ -1815,7 +1954,7 @@ grep '^N' "$todo" | while IFS="$(printf '\t')" read -r _ meta f; do
   key=$(printf '%s' "$f" | /usr/bin/shasum | cut -c1-20)
   [ -n "$key" ] || continue
   printf '%s\t%s\n' "$f" "$key" >> "$IDX"
-  if [ "$meta" = "$(cat "$BD/$key.m" 2>/dev/null)" ] && [ -f "$BD/$key.f6" ]; then
+  if [ "$meta" = "$(cat "$BD/$key.m" 2>/dev/null)" ] && [ -f "$BD/$key.f7" ]; then
     printf 'K\t%s\t%s\t%s\n' "$meta" "$f" "$key"
   else
     printf 'C\t%s\t%s\t%s\n' "$meta" "$f" "$key"
@@ -1830,7 +1969,7 @@ grep '^C' "$todo" | while IFS="$(printf '\t')" read -r _ meta f key; do
   (fromjson? // empty) | . as $l | (.sessionId // "") as $s |
   if .type == "assistant" and (.message.usage | type) == "object" then
     .message.usage as $u | ($u.cache_creation // null) as $cc |
-    ["A", (.message.id // .requestId // ""), ts, (.message.model // "unknown"), ($u.input_tokens // 0),
+    ["A", (.message.id // .requestId // ""), ts, ((.message.model // "unknown") + (if $u.speed == "fast" then ":fast" else "" end)), ($u.input_tokens // 0),
      (if $cc != null then ($cc.ephemeral_5m_input_tokens // 0) else ($u.cache_creation_input_tokens // 0) end),
      (if $cc != null then ($cc.ephemeral_1h_input_tokens // 0) else 0 end),
      ($u.cache_read_input_tokens // 0), ($u.output_tokens // 0), $s, (.gitBranch // ""), (.cwd // ""),
@@ -1851,8 +1990,8 @@ grep '^C' "$todo" | while IFS="$(printf '\t')" read -r _ meta f key; do
   elif .type == "system" then ["K", ts, $s, (.compactMetadata.preTokens // 0), (.compactMetadata.postTokens // 0), (.compactMetadata.trigger // "")]
   elif .type == "pr-link" then ["P", $s, (.prUrl // "")]
   else empty end
-  | map(tostring | gsub("[\t\r\n]+"; " ")) | @tsv' 2>/dev/null | awk -F '\t' -v home="$HOME" -v atype="$at" -f "$fa" > "$BD/$key.f6.tmp.$$" && mv "$BD/$key.f6.tmp.$$" "$BD/$key.f6" && printf '%s\n' "$meta" > "$BD/$key.m"
-  rm -f "${BD:?}/${key:?}.f6.tmp.$$"
+  | map(tostring | gsub("[\t\r\n]+"; " ")) | @tsv' 2>/dev/null | awk -F '\t' -v home="$HOME" -v atype="$at" -f "$fa" > "$BD/$key.f7.tmp.$$" && mv "$BD/$key.f7.tmp.$$" "$BD/$key.f7" && printf '%s\n' "$meta" > "$BD/$key.m"
+  rm -f "${BD:?}/${key:?}.f7.tmp.$$"
 done
 # Paths in this home folder are sent as ~/..., so the same folder matches on every Mac.
 {
@@ -1876,7 +2015,7 @@ offs=$(date +%z | awk '{ s = (substr($0, 1, 1) == "-") ? -1 : 1; print s * (subs
       | {t: (.ts | sub("\\.[0-9]+"; "") | try fromdateiso8601 catch 0), a: .acct}] | sort_by(.t)
     | . as $r | range(1; length) | select($r[.].a != $r[. - 1].a) | ["Z", $r[.].t, $r[. - 1].a, $r[.].a] | @tsv' "$SR/usage-history.jsonl" 2>/dev/null
   } | sort -t "$(printf '\t')" -k2,2n
-  cut -f4 "$todo" | awk -v bd="$BD" '{ f = bd "/" $0 ".f6"; while ((getline l < f) > 0) print l; close(f) }'
+  cut -f4 "$todo" | awk -v bd="$BD" '{ f = bd "/" $0 ".f7"; while ((getline l < f) > 0) print l; close(f) }'
 } | awk -F '\t' -v start="$start" -v sfile="$sf" "$PRICE_AWK"" $(cat "$ba")" > "$out"
 cat "$out"
 cat "$sf"
@@ -1926,9 +2065,35 @@ jq -R -r --argjson cut "$start" 'fromjson? | select(type == "object" and (.ts | 
   | ((.ts | sub("\\.[0-9]+"; "") | try fromdateiso8601 catch 0)) as $t | select($t >= $cut)
   | ["H", $t, .acct, (if .active == true then 1 else 0 end), (.w // ""), ((.resetsAt // "") | .[0:16]), (.fable // "")] | @tsv' "$SR/usage-history.jsonl" 2>/dev/null
 } | awk -v h="$HOME" 'BEGIN { FS = OFS = "\t"; gsub(/\/\/+/, "/", h); sub(/\/$/, "", h); n = length(h) }
-  { for (i = 2; i <= NF; i++) if (index($i, h) == 1 && (length($i) == n || substr($i, n + 1, 1) == "/")) $i = "~" substr($i, n + 1); print }'
-echo END
+  { for (i = 2; i <= NF; i++) if (index($i, h) == 1 && (length($i) == n || substr($i, n + 1, 1) == "/")) $i = "~" substr($i, n + 1); print }' > "$OWN.tmp.$$"
+echo END >> "$OWN.tmp.$$"
+mv "$OWN.tmp.$$" "$OWN" && cat "$OWN"
 EOF
+}
+
+# _burn_tick — keeps this Mac's burn read (burn-own.<days>.raw) under 10 minutes old
+# while Burn is in use: a range asked for in the last 2 hours and read over 5 minutes
+# ago is read again, one range per tick, so a Burn request is answered from it at once.
+# Not while memory is critical, nor while another read holds the lock; a hung read is
+# stopped after 2 minutes, so it never stalls the tick it rides on.
+_burn_tick() {
+  [ -z "${SWAP_NO_BURN_TICK:-}" ] || return 0
+  jq -e '.level == "critical"' "$MEM_CACHE" >/dev/null 2>&1 && return 0
+  [ -d "$STATE_ROOT/cache/burn.lock" ] && return 0
+  local f d now
+  now=$(date +%s)
+  for f in "$STATE_ROOT"/cache/burn-wanted.*; do
+    [ -f "$f" ] || continue
+    d="${f##*.}"; case "$d" in ''|*[!0-9]*) continue;; esac
+    [ $(( now - $(stat -f %m "$f" 2>/dev/null || echo 0) )) -le 7200 ] || continue
+    [ $(( now - $(stat -f %m "$STATE_ROOT/cache/burn-own.$d.raw" 2>/dev/null || echo 0) )) -ge 300 ] || continue
+    local rc lk="$STATE_ROOT/cache/burn.lock"
+    { SWAP_INSIGHTS_LOCK_WAIT=1 _burn_script "$d" 1 tick | perl -e 'alarm shift; exec @ARGV or exit 127' "${SWAP_BURN_TICK_LIMIT:-120}" bash -s >/dev/null 2>&1; rc=$?; } 2>/dev/null
+    # Stopped by the alarm (142): its EXIT trap never ran, so the lock it held is let go here.
+    [ "$rc" -eq 142 ] && rmdir "$lk" 2>/dev/null
+    return 0
+  done
+  return 0
 }
 
 # burn fix [list|apply <id>|undo <id>]: the fixes burn can make on this Mac, each with
@@ -1938,6 +2103,9 @@ EOF
 #   autocompact:<N>    set the auto-compact window to N tokens wherever it is set
 BF_LOG="$STATE_ROOT/burn-fixes.jsonl"
 BF_PARK="$STATE_ROOT/parked/skills"
+# apply keeps settings.json's bytes from before and after the change here, so an undo
+# with nothing edited since gives back the very same file (jq would reformat it).
+BF_KEEP="$STATE_ROOT/burn-fixes"
 
 _bf_metric() { # <fix id> → the number that fix should move, from the last 14-day burn
   local b="$STATE_ROOT/cache/burn.14.json"
@@ -2010,22 +2178,35 @@ cmd_burn_fix() {
       # What it replaces: the top-level setting and each per-model one that is set.
       prev="$(jq -c '{top: .autoCompactWindow, models: ((.modelSettings // {}) | with_entries(select(.value | type == "object" and has("autoCompactWindow"))) | map_values(.autoCompactWindow))}' "$s")" || return 1
       before="$(_bf_metric "$id")"
+      local keep="$BF_KEEP/autocompact-$n.$now"
+      mkdir -p "$BF_KEEP" && cp "$s" "$keep.before" || { rm -f "$keep.before"; return 1; }
       jq --argjson n "$n" 'if ((.modelSettings // {}) | map(select(type == "object" and has("autoCompactWindow"))) | length) > 0
           then .modelSettings |= with_entries(if (.value | type == "object" and has("autoCompactWindow")) then .value.autoCompactWindow = $n else . end)
           else . end
         | if has("autoCompactWindow") or ((.modelSettings // {}) | map(select(type == "object" and has("autoCompactWindow"))) | length) == 0 then .autoCompactWindow = $n else . end' \
-        "$s" > "$s.bf.$$" && mv "$s.bf.$$" "$s" || return 1
-      jq -cn --arg id "$id" --argjson ts "$now" --arg b "$before" --argjson p "$prev" '{id:$id, action:"apply", ts:$ts, before:($b|tonumber? // null), metric:"% of usage in calls over 200k", prev:$p}' >> "$BF_LOG"
+        "$s" > "$s.bf.$$" && cp "$s.bf.$$" "$keep.after" && mv "$s.bf.$$" "$s" || { rm -f "$s.bf.$$" "$keep.before" "$keep.after"; return 1; }
+      jq -cn --arg id "$id" --argjson ts "$now" --arg b "$before" --argjson p "$prev" --arg k "${keep##*/}" '{id:$id, action:"apply", ts:$ts, before:($b|tonumber? // null), metric:"% of usage in calls over 200k", prev:$p, keep:$k}' >> "$BF_LOG"
       echo "Auto-compact set to ${n} tokens in $s (new sessions; running ones keep theirs). Undo: swap-guard burn fix undo $id";;
     undo:autocompact:*)
       _bf_active "$id" || { echo "burn fix: $id is not applied" >&2; return 1; }
       s="$HOME/.claude/settings.json"
       prev="$(jq -c --arg id "$id" 'select(.id == $id and .action == "apply") | .prev' "$BF_LOG" | tail -1)"
       [ -n "$prev" ] && [ "$prev" != "null" ] || { echo "burn fix: no earlier value recorded for $id" >&2; return 1; }
+      # Not edited since apply: the file as it was, byte for byte. Edited: only the
+      # setting goes back, and the edit stays.
+      local keep
+      keep="$(jq -r --arg id "$id" 'select(.id == $id and .action == "apply") | .keep // ""' "$BF_LOG" | tail -1 | tr -cd 'A-Za-z0-9.-')"
+      if [ -n "$keep" ] && [ -f "$BF_KEEP/$keep.before" ] && cmp -s "$s" "$BF_KEEP/$keep.after"; then
+        cp "$BF_KEEP/$keep.before" "$s.bf.$$" && mv "$s.bf.$$" "$s" || { rm -f "$s.bf.$$"; return 1; }
+        rm -f "$BF_KEEP/$keep.before" "$BF_KEEP/$keep.after"
+        jq -cn --arg id "$id" --argjson ts "$now" '{id:$id, action:"undo", ts:$ts}' >> "$BF_LOG"
+        echo "Auto-compact put back as it was."; return 0
+      fi
       jq --argjson p "$prev" '(if $p.top == null then del(.autoCompactWindow) else .autoCompactWindow = $p.top end)
         | reduce ($p.models | to_entries[]) as $e (.; .modelSettings[$e.key].autoCompactWindow = $e.value)
         | if $p.models == {} and (.modelSettings | type) == "object" then .modelSettings |= with_entries(.value |= (if type == "object" then del(.autoCompactWindow) else . end)) else . end' \
         "$s" > "$s.bf.$$" && mv "$s.bf.$$" "$s" || { rm -f "$s.bf.$$"; return 1; }
+      [ -n "$keep" ] && rm -f "$BF_KEEP/$keep.before" "$BF_KEEP/$keep.after"
       jq -cn --arg id "$id" --argjson ts "$now" '{id:$id, action:"undo", ts:$ts}' >> "$BF_LOG"
       echo "Auto-compact put back as it was.";;
     *) echo "burn fix: unknown fix $id (see: swap-guard burn fix list)" >&2; return 2;;
@@ -2303,7 +2484,7 @@ cmd_burn() {
   [ "$cached" -eq 1 ] && { echo '{"error":"no-cache"}'; return 1; }
   mkdir -p "$STATE_ROOT/cache" || return 1
   d="$(mktemp -d "${TMPDIR:-/tmp}/oc-burn.XXXXXX")" || return 1
-  script="$(_burn_script "$days")"
+  script="$(_burn_script "$days" "$fresh")"
   printf '%s\n' "$(_mac_name)" > "$d/0.name"
   ( printf '%s\n' "$script" | bash -s > "$d/0.raw" 2>/dev/null ) &
   pids="$!"
@@ -2318,7 +2499,7 @@ cmd_burn() {
   while :; do
     alive=0; for p in $pids; do kill -0 "$p" 2>/dev/null && alive=1; done
     [ "$alive" -eq 0 ] && break
-    if [ "$waited" -ge "$limit" ]; then for p in $pids; do _fleet_kill_tree "$p"; done; break; fi
+    if [ "$waited" -ge "$limit" ]; then _self_pid; for p in $pids; do _fleet_kill_tree "$p" "$_SELF_PID"; done; break; fi
     sleep 1; waited=$((waited + 1))
   done
   wait 2>/dev/null
@@ -2561,7 +2742,7 @@ cmd_insights() {
   while :; do
     alive=0; for p in $pids; do kill -0 "$p" 2>/dev/null && alive=1; done
     [ "$alive" -eq 0 ] && break
-    if [ "$waited" -ge "$limit" ]; then for p in $pids; do _fleet_kill_tree "$p"; done; break; fi
+    if [ "$waited" -ge "$limit" ]; then _self_pid; for p in $pids; do _fleet_kill_tree "$p" "$_SELF_PID"; done; break; fi
     sleep 1; waited=$((waited + 1))
   done
   wait 2>/dev/null
@@ -2855,8 +3036,11 @@ _logins_blocked() { # JSON array of slots never to switch to: the login ends wit
 }
 
 _logins_fix() { # _logins_fix <slot> <active:true|false> — how to start a new login for that account
-  if [ "$2" = true ]; then printf '/login in Claude Code with the same account (the memory watch saves it into cswap within 2 minutes; else run: cswap add)'
-  else printf 'swap-guard login %s' "$1"; fi
+  # The active account: swap-guard login refuses it, so it is renewed inside Claude Code;
+  # the memory watcher's tick saves that /login into cswap (_capture_tick).
+  if [ "$2" != true ]; then printf 'swap-guard login %s' "$1"
+  elif [ -f "$STATE_ROOT/memwatch.off" ]; then printf '/login in Claude Code with the same account, then run: cswap add'
+  else printf "/login in Claude Code with the same account (overclaude saves it within about 2 minutes; only if it says it couldn't: cswap add)"; fi
 }
 
 _logins_left() { # _logins_left <seconds> — "25d 7h" / "5h 12m" / "8m"
@@ -2865,6 +3049,8 @@ _logins_left() { # _logins_left <seconds> — "25d 7h" / "5h 12m" / "8m"
   elif [ "$l" -ge 3600 ]; then printf '%dh %dm' $(( l / 3600 )) $(( l % 3600 / 60 ))
   else printf '%dm' $(( l / 60 )); fi
 }
+
+_no_accounts_text() { echo "No accounts yet: run cswap add while logged in to Claude Code, then cswap alias 1 work."; }
 
 cmd_logins() {
   local mode="" text=0 j now n label act ends st fix
@@ -2877,6 +3063,7 @@ cmd_logins() {
     shift
   done
   j="$(_logins_json $mode)" || {
+    if [ "$text" -eq 1 ]; then _no_accounts_text; exit 1; fi
     jq -cn '{error:"no-data", detail:"could not read any login (needs jq and cswap'"'"'s sequence.json)"}'; exit 1; }
   now="$(date +%s)"
   j="$(printf '%s' "$j" | jq -c --argjson now "$now" --argjson soon "$LOGINS_SOON" --argjson min "$LOGINS_MIN" '
@@ -3017,7 +3204,12 @@ EOF
 cmd_forecast() {
   local text=0 j
   for a in "$@"; do case "$a" in --text) text=1;; *) echo "usage: swap-guard forecast [--text]" >&2; exit 2;; esac; done
-  j="$(_forecast_json)" || { jq -cn '{error:"no-data", detail:"no usage data yet (cswap list fetches it)"}'; exit 1; }
+  j="$(_forecast_json)" || {
+    if [ "$text" -eq 1 ]; then
+      if [ -s "$STATE_ROOT/sequence.json" ]; then echo "No usage data yet: run cswap list to fetch it, then try again."; else _no_accounts_text; fi
+      exit 1
+    fi
+    jq -cn '{error:"no-data", detail:"no usage data yet (cswap list fetches it)"}'; exit 1; }
   if [ "$text" -eq 0 ]; then printf '%s\n' "$j"; exit 0; fi
   if [ "$(printf '%s' "$j" | jq -r '.week.accounts')" = 0 ]; then
     echo "No account to forecast: every account is dead, disabled, ending, or has no usage data yet."
@@ -3714,13 +3906,19 @@ EOF
     | ($ctxraw | split("\n") | map(select(length > 0) | index("\t") as $i | select($i != null)
         | {key: .[0:$i], value: (.[($i + 1):] | fromjson? // null)}) | from_entries) as $ctx
     | ($plans | split("\n") | map(split("\t") | select(length == 2) | {key: .[0], value: .[1]}) | from_entries) as $planmap
+    # One account = one slot: email + organization (two slots can share an email), and
+    # the slot number where both sides have it.
     | [($acc.accounts // [])[] | . as $live | ($live.email // "" | lc) as $e
-        | (first($sa[] | select((.email // "" | lc) == $e)) // null) as $s
+        | def mine($x; $n): (($x.email // "") | lc) == $e
+            and ($live.organizationUuid == null or $x.organizationUuid == null or $x.organizationUuid == $live.organizationUuid)
+            and ($live.number == null or $n == null or ($n | tostring) == ($live.number | tostring));
+        (first($sa[] | select(mine(.; .number))) // null) as $s
         | (if ($live.usageStatus | bad) and $s != null and (($s.usageStatus | bad) | not)
            then {a: $s, src: "self-report"} else {a: $live, src: "live"} end) as $p
         | $p.a as $a
-        | (((first($la[] | select((.email // "" | lc) == $e))) // {}) | .endsAt // null) as $le
-        | {email: $live.email, active: ($live.active // false), status: ($a.usageStatus // "unknown"),
+        | (((first($la[] | select(mine(.; .slot)))) // {}) | .endsAt // null) as $le
+        | {email: $live.email, organizationUuid: ($live.organizationUuid // $a.organizationUuid // null),
+           active: ($live.active // false), status: ($a.usageStatus // "unknown"),
            alias: ($live.alias // $a.alias // null), number: ($live.number // null), plan: ($planmap[$live.number | tostring] // null),
            # A keychain-blind read (keychain_unavailable / no_credentials) can only see a
            # leftover credentials file, whose date may be the login before a re-login: then
@@ -3731,6 +3929,7 @@ EOF
            sevenDay: win($a.usage.sevenDay), fable: win(fable($a.usage)),
            usageFetchedAt: ($a.usageFetchedAt // null), usageAgeSeconds: age($a.usageFetchedAt // null),
            source: $p.src}
+          + (if ($live.organizationName // "") != "" then {organizationName: $live.organizationName} else {} end)
           + (if $p.src == "self-report" then {liveStatus: ($live.usageStatus // "unknown")} else {} end)] as $accts
     | ($alog | split("\n") | map(fromjson?) | map(select(type == "object" and .source == null)) | reverse) as $r
     | ([$r | to_entries[] | select(.value.action != "deferred") | .key] | first // ($r | length)) as $k
@@ -3785,10 +3984,22 @@ _fleet_usage() {
   codex="$(jq -c 'if type == "array" then . else [] end' "$STATE_ROOT/cache/codex-usage.json" 2>/dev/null)"; [ -n "$codex" ] || codex="[]"
   jq -c --argjson grok "$grok" --argjson codex "$codex" --argjson now "$(date +%s)" --argjson min "$LOGINS_MIN" "$JQ_EPOCH"'
     def lc: ascii_downcase;
+    # An account is its email and organization: cswap keys a slot on both, so a
+    # personal plan and a Team org can share an email. (A personal one, or one read
+    # without its organization, is keyed by the email alone.)
+    def akey: (.email | lc) + (if (.organizationUuid // "") != "" then "|" + .organizationUuid else "" end);
     . as $o
     | [($o.macs // [])[] | select(.online == true) | .name as $m | (.self == true) as $h
-        | (.accounts // [])[] | select(.email != null) | . + {mac: $m, here: $h}]
-    | group_by(.email | lc)
+        | (.accounts // [])[] | select(.email != null) | . + {mac: $m, here: $h}] as $all
+    # A reading without the organization (an older report) joins its email'"'"'s account
+    # only when that email has just one; with two it would pass for either, so it is
+    # left out of both.
+    | ([$all[] | select(.organizationUuid != null) | {e: (.email | lc), o: .organizationUuid}] | group_by(.e)
+        | map({key: .[0].e, value: (map(.o) | unique)}) | from_entries) as $orgs
+    | def resolve: if .organizationUuid != null then .
+        else ($orgs[.email | lc] // []) as $x | if ($x | length) <= 1 then . + {organizationUuid: ($x[0] // null)} else empty end end;
+    [$all[] | resolve]
+    | group_by(akey)
     | map(. as $rows
         # This Mac reads every account with its own saved logins, so its reading wins
         # unless it is over 30 min staler than the freshest; a Mac whose live login is
@@ -3798,7 +4009,11 @@ _fleet_usage() {
         | (first($rd[] | select(.here)) // null) as $hb
         | (if $hb != null and (($hb.usageAgeSeconds // 1e12) - (($rd[0].usageAgeSeconds) // 0)) <= 1800 then $hb else ($rd | first) end) as $b
         | ($b.sevenDay.resetsAt | ep) as $br
-        | {alias: (([$rows[] | .alias // empty] | first) // ($rows[0].email | split("@")[0])), email: $rows[0].email,
+        | {alias: (([$rows[] | .alias // empty] | first)
+                   // (($rows[0].email | split("@")[0])
+                       + (([$rows[] | .organizationName // empty] | first) as $on
+                          | if $on != null and (($orgs[$rows[0].email | lc] // []) | length) > 1 then " (" + $on + ")" else "" end))),
+           email: $rows[0].email, organizationUuid: ([$rows[] | .organizationUuid | strings] | first // null), zk: ($rows[0] | akey),
            plan: ($b.plan // ([$rows[] | .plan | strings] | first) // null),
            sevenDay: ($b.sevenDay // null), fable: ($b.fable // null),
            usageFetchedAt: ($b.usageFetchedAt // null), usageAgeSeconds: ($b.usageAgeSeconds // null), usageFrom: ($b.mac // null),
@@ -3811,18 +4026,18 @@ _fleet_usage() {
     # (An old reading from before a weekly reset differs by days, matching nobody.)
     | ($u0 | map(. as $a | . + {suspectOn: ([$a.zReadings[] | .r as $r | .mac as $m
         | select($r != null and ($a.zResetAt == null or (($r - $a.zResetAt) | fabs) > 120))
-        | select(any($u0[]; .email != $a.email and .zResetAt != null and ((.zResetAt - $r) | fabs) <= 120)) | $m] | unique)}
+        | select(any($u0[]; .zk != $a.zk and .zResetAt != null and ((.zResetAt - $r) | fabs) <= 120)) | $m] | unique)}
         | del(.zResetAt, .zReadings))) as $u
-    | def target($mac): [($mac.accounts // [])[] | select(.status == "ok" and .email != null)
+    | def target($mac): [($mac.accounts // [])[] | select(.status == "ok" and .email != null) | resolve
           | (.loginExpiresAt | ep) as $le | select($le == null or $le - $now > $min)
-          | (.email | lc) as $e
-          | first($u[] | select((.email | lc) == $e and .sevenDay.willLastToReset != false and .room != null and .room > 1))]
-        | max_by(.room) | .email // null;
+          | akey as $k
+          | first($u[] | select(.zk == $k and .sevenDay.willLastToReset != false and .room != null and .room > 1))]
+        | max_by(.room) | .zk // null;
     [($o.macs // [])[] | if .online == true
-        then . + {bestTarget: (target(.) as $t | if $t == null then null else (first($u[] | select(.email == $t)) | .alias) end)}
+        then . + {bestTarget: (target(.) as $t | if $t == null then null else (first($u[] | select(.zk == $t)) | .alias) end)}
         else . end] as $macs
     | ((first(($o.macs // [])[] | select(.self == true and .online == true)) // null) | if . == null then null else target(.) end) as $be
-    | ($u | map(. + (if $be != null and .email == $be then {best: true} else {} end)))
+    | ($u | map(. + (if $be != null and .zk == $be then {best: true} else {} end) | del(.zk)))
       + [$codex[] | select(type == "object")
         | {alias: (if (.name // "primary") == "primary" then "codex" else "codex-" + .name end), kind: "codex", plan: (.plan // null),
            windows: [(.windows // [])[] | {pct, resetsAt, label}], asOf: (.asOf // null), limitReached: .limitReached,
@@ -3843,11 +4058,28 @@ _fleet_hosts() { jq -r '.hosts[]?.name' "$FLEET_JSON" 2>/dev/null; }
 # leave half an answer).
 _fleet_complete() { printf '%s\n' "$1" | grep -q "^done$(printf '\t')1"; }
 
-_fleet_kill_tree() { # _fleet_kill_tree <pid> — the process and everything under it
-  local c
-  for c in $(pgrep -P "$1" 2>/dev/null); do _fleet_kill_tree "$c"; done
-  kill "$1" 2>/dev/null
+# _fleet_kill_tree <pid> <parent> — the process and everything under it, but only while
+# it is still <parent>'s child: a PID whose process has ended (and been reaped) can be
+# reused by any other process, which is never touched. Never by name or pattern.
+# The tree is read (and checked) first, then stopped with one kill, so no process in
+# it gets to run on after its children are gone.
+_fleet_kill_tree() {
+  local all
+  all="$(_fleet_tree "$1" "${2:-}")"
+  # shellcheck disable=SC2086
+  [ -n "$all" ] && kill $all 2>/dev/null
+  return 0
 }
+_fleet_tree() { # _fleet_tree <pid> <parent> — its PIDs, deepest first, while it is <parent>'s child
+  local c
+  _fleet_child_of "$1" "$2" || return 0
+  for c in $(pgrep -P "$1" 2>/dev/null); do _fleet_tree "$c" "$1"; done
+  echo "$1"
+}
+_fleet_child_of() { [ -n "$2" ] && [ "$(ps -o ppid= -p "$1" 2>/dev/null | tr -d ' ')" = "$2" ]; }
+# _self_pid — _SELF_PID = this shell's own PID, also in a subshell (where $$ is the top
+# shell's; bash 3.2 has no BASHPID): the PPID of a process it execs.
+_self_pid() { _SELF_PID="$(exec sh -c 'echo "$PPID"')"; }
 
 _fleet_valid_host() { case "$1" in ''|-*|*[!A-Za-z0-9._@-]*) return 1;; esac; return 0; }
 _fleet_valid_email() { case "$1" in ''|-*|*[!A-Za-z0-9@._+-]*) return 1;; esac; return 0; }
@@ -3983,12 +4215,170 @@ _take_agent() {
   esac
 }
 
-# fleet follow --from <email> --to <email> (runs ON a worker, called by the hub's
-# fleet swap): under this Mac's instant-swap lock, switch only if it is still on
-# <from>, then record the swap so this Mac's own rate-limit hook reuses it instead
-# of switching again.
+# --- switch: the one way to switch this Mac -------------------------------------------
+# Every switch on this Mac goes through the same two steps, so each one reads the same:
+#   _switch_core   the checked switch: resolve the account (slot, alias or email),
+#                  refuse what the preflight refuses (a dead or ending login always,
+#                  busy sessions unless forced), then cswap switch. Used by
+#                  `swap-guard switch` (/swap, /handoff, the `swap` alias), Huddle's
+#                  Move and Undo (fleet move local → fleet take) and another Mac's
+#                  instant swap (fleet follow). The caller holds the swap lock.
+#   _switch_record what every real switch leaves behind, including auto-swap's and
+#                  instant swap's (they keep their own engines): the last-switch record
+#                  (ratelimit-last.json: a late limit error from the old account reuses
+#                  this switch, and from/to with emails for an Undo), one "switched" row
+#                  in auto.log and the usage history, and the notification, if any.
+SWITCH_LOCK="$STATE_ROOT/ratelimit.lock"
+
+_switch_lock() { # take the swap lock (instant swap's too), waiting up to SWAP_FOLLOW_LOCK_WAIT s
+  local i=0
+  mkdir -p "$STATE_ROOT" || return 1
+  until mkdir "$SWITCH_LOCK" 2>/dev/null; do
+    if [ -n "$(find "$SWITCH_LOCK" -maxdepth 0 -mmin +2 2>/dev/null)" ]; then rmdir "$SWITCH_LOCK" 2>/dev/null; continue; fi
+    i=$((i + 1)); [ "$i" -lt "${SWAP_FOLLOW_LOCK_WAIT:-45}" ] || return 1
+    sleep 1
+  done
+  # The path is baked in now: at EXIT the caller's locals are out of scope.
+  trap "rmdir $(printf '%q' "$SWITCH_LOCK") 2>/dev/null" EXIT
+}
+_switch_unlock() { rmdir "$SWITCH_LOCK" 2>/dev/null; trap - EXIT; return 0; }
+
+_switch_notify() { # _switch_notify <message>
+  command -v osascript >/dev/null 2>&1 || return 0
+  osascript -e "display notification \"$(printf '%s' "$1" | tr -d '"\\')\" with title \"overclaude\"" >/dev/null 2>&1 || true
+}
+
+_switch_record() { # _switch_record <from slot> <to slot> <source> [<log row JSON>] [<notification>] [<model>]
+  local from="$1" to="$2" src="$3" row="${4:-}" msg="${5:-}" model="${6:-}" now emails
+  now="$(date +%s)"
+  emails="$(jq -c --arg f "$from" --arg t "$to" '{fromEmail:(.accounts[$f].email // ""), toEmail:(.accounts[$t].email // "")}' \
+    "$STATE_ROOT/sequence.json" 2>/dev/null)"
+  [ -n "$emails" ] || emails='{"fromEmail":"","toEmail":""}'
+  mkdir -p "$STATE_ROOT" 2>/dev/null
+  jq -cn --argjson ts "$now" --arg f "$from" --arg to "$to" --arg m "$model" --arg s "$src" --argjson e "$emails" \
+    '{ts:$ts, from:$f, to:$to, model:$m, source:$s} + $e' > "$RL_LAST.tmp.$$" && mv "$RL_LAST.tmp.$$" "$RL_LAST"
+  [ -n "$row" ] || row="$(jq -cn --argjson ts "$now" --arg f "$from" --arg to "$to" --arg s "$src" \
+    '{ts:($ts|todate), source:$s, action:"switched", from:$f, to:$to}')"
+  _auto_log "$row"
+  [ -z "$msg" ] || _switch_notify "$msg"
+  return 0
+}
+
+_switch_core() { # _switch_core <account> [--force] [--by SOURCE] [--expect EMAIL] [--notify] — JSON on stdout
+  local raw="${1:-}" force=0 by=you expect="" notify=0 list act act_n n pf verdict sw msg
+  [ $# -gt 0 ] && shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --force) force=1;; --notify) notify=1;;
+      --by) by="${2:-}"; shift;; --expect) expect="${2:-}"; shift;;
+    esac
+    shift
+  done
+  list="$(cswap list --json 2>/dev/null)"
+  printf '%s' "$list" | jq -e '.accounts | type == "array"' >/dev/null 2>&1 ||
+    { echo '{"switched":false,"reason":"cswap-list-failed","detail":"cswap list --json gave no answer"}'; return 1; }
+  act="$(printf '%s' "$list" | jq -r 'first(.accounts[]? | select(.active == true)) | .email // empty' 2>/dev/null)"
+  act_n="$(printf '%s' "$list" | jq -r '.activeAccountNumber // empty' 2>/dev/null)"
+  # Undo, and another Mac's instant swap, act only while this Mac is still where they think.
+  if [ -n "$expect" ] && [ "$(printf '%s' "$act" | tr 'A-Z' 'a-z')" != "$(printf '%s' "$expect" | tr 'A-Z' 'a-z')" ]; then
+    jq -cn --arg a "$act" '{switched:false, reason:"not-on-that-account", active:$a}'; return 0
+  fi
+  n="$(printf '%s' "$list" | jq -r --arg e "$raw" 'first(.accounts[]? | select((.number | tostring) == $e
+      or ((.email // "") | ascii_downcase) == ($e | ascii_downcase) or (.alias // "") == $e)) | .number // empty' 2>/dev/null)"
+  [ -n "$n" ] || { jq -cn --arg t "$raw" '{switched:false, reason:"target-not-logged-in-here", detail:("no account here matches " + ($t | tojson) + " (a slot number, alias or email)")}'; return 1; }
+  if [ "$n" = "$act_n" ]; then
+    jq -cn --arg a "$act" --arg l "$(_switch_label "$list" "$n")" '{switched:false, reason:"already-active", active:$a, toLabel:$l}'; return 0
+  fi
+  pf="$( (cmd_preflight "$n") 2>/dev/null)"; verdict="$(printf '%s' "$pf" | jq -r '.verdict // empty' 2>/dev/null)"
+  case "$verdict" in
+    ok) ;;
+    busy) if [ "$force" -ne 1 ]; then
+            printf '%s' "$pf" | jq -c '{switched:false, reason:"busy", detail, busy:(.busy // []), target}'; return 1
+          fi;;
+    *) jq -cn --arg v "${verdict:-preflight-failed}" --argjson pf "$( [ -n "$pf" ] && printf '%s' "$pf" || echo '{}')" \
+         '{switched:false, reason:$v, detail:($pf.detail // ""), target:($pf.target // null)}' 2>/dev/null ||
+         jq -cn --arg v "${verdict:-preflight-failed}" '{switched:false, reason:$v, detail:""}'
+       return 1;;
+  esac
+  sw="$(cswap switch "$n" --json 2>/dev/null)" &&
+    [ "$(printf '%s' "$sw" | jq -r '.switched // false' 2>/dev/null)" = true ] ||
+    { jq -cn --arg d "$(printf '%s' "$sw" | tail -c 200)" --arg n "$n" \
+        '{switched:false, reason:"switch-failed", detail:$d, rawCommand:("cswap switch " + $n)}'; return 1; }
+  local fl tl
+  fl="$(_switch_label "$list" "$act_n")"; tl="$(_switch_label "$list" "$n")"
+  [ "$notify" -eq 1 ] && msg="Switched from $fl to $tl. Every Claude session on this Mac follows within about 30 seconds."
+  _switch_record "$act_n" "$n" "$by" "" "${msg:-}"
+  jq -cn --arg f "$act" --arg t "$(printf '%s' "$list" | jq -r --arg n "$n" 'first(.accounts[]? | select((.number | tostring) == $n)) | .email // empty')" \
+     --arg fs "$act_n" --arg ts "$n" --arg fl "$fl" --arg tl "$tl" --arg by "$by" --arg v "$verdict" \
+     --argjson w "$(printf '%s' "$sw" | jq -c '.warnings // []' 2>/dev/null || echo '[]')" \
+    '{switched:true, from:$f, to:$t, fromSlot:$fs, toSlot:$ts, fromLabel:$fl, toLabel:$tl, by:$by, preflight:$v, warnings:$w}'
+}
+
+_switch_label() { # _switch_label <cswap list JSON> <slot> — alias, else the email's local part, else "account N"
+  printf '%s' "$1" | jq -r --arg n "$2" 'first(.accounts[]? | select((.number | tostring) == $n))
+    | (.alias // ((.email // "") | split("@")[0])) | select(. != "") // empty' 2>/dev/null | grep . || printf 'account %s\n' "$2"
+}
+
+# switch <account> [--force] [--json] [--no-notify]: the one switching command.
+cmd_switch() {
+  local target="" force=0 json=0 notify=1 out rc pf
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --force) force=1;; --json) json=1;; --no-notify) notify=0;;
+      -h|--help) echo "usage: swap-guard switch <account> [--force] [--json] [--no-notify]"; exit 0;;
+      -*) echo "switch: unknown option '$1' (--force --json --no-notify)" >&2; exit 2;;
+      *) if [ -z "$target" ]; then target="$1"; else echo "switch: give one account (got '$target' and '$1')" >&2; exit 2; fi;;
+    esac
+    shift
+  done
+  [ -n "$target" ] || { echo "usage: swap-guard switch <account> [--force] [--json] [--no-notify]   (account: slot number, alias or email)" >&2; exit 2; }
+  if ! command -v cswap >/dev/null 2>&1; then
+    out='{"switched":false,"reason":"cswap-not-found","detail":"cswap is not installed (overclaude install)"}'; rc=1
+  elif [ -z "${SWAP_TAKE_QUEUED:-}" ] && _keychain_locked; then
+    # An SSH session can't write the credentials: the take agent switches in the login
+    # session. It forces, so the busy check is made here first.
+    out=""
+    if [ "$force" -ne 1 ]; then
+      pf="$( (cmd_preflight "$target") 2>/dev/null)"
+      [ "$(printf '%s' "$pf" | jq -r '.verdict // empty' 2>/dev/null)" = busy ] &&
+        out="$(printf '%s' "$pf" | jq -c '{switched:false, reason:"busy", detail, busy:(.busy // []), target}')"
+    fi
+    if [ -n "$out" ]; then rc=1
+    elif _fleet_valid_email "$target"; then out="$(_take_via_agent take --to "$target" --by you)"; rc=$?
+    else out='{"switched":false,"reason":"bad-arguments","detail":"use the slot number, alias or email"}'; rc=1; fi
+  elif ! _switch_lock; then
+    out='{"switched":false,"reason":"lock-busy","detail":"another switch is running on this Mac; try again in a minute"}'; rc=1
+  else
+    local -a a=(--by you)
+    [ "$force" -eq 1 ] && a+=(--force)
+    [ "$notify" -eq 1 ] && a+=(--notify)
+    out="$(_switch_core "$target" "${a[@]}")"; rc=$?
+    _switch_unlock
+  fi
+  if [ "$json" -eq 1 ]; then printf '%s\n' "$out"
+  else
+    printf '%s' "$out" | jq -r --arg t "$target" '
+      if .switched == true then
+        "Switched this Mac from \(.fromLabel) to \(.toLabel). Every Claude session on it follows within about 30 seconds; a paused one continues when you send any message."
+        + ((.warnings // []) | map("\nHeads-up: \(.)") | join(""))
+      elif .reason == "already-active" then "Already on \(.toLabel // .active): nothing to do."
+      elif .reason == "busy" then
+        "Not switched: \(.busy | length) other session(s) are working, and a switch moves every session on this Mac. To switch anyway: swap-guard switch \($t) --force"
+        + (.busy | map("\n  pid \(.pid)  \(.cwd // "?")  \(.status // "unknown")") | join(""))
+      elif .reason == "switch-failed" then "Not switched: cswap switch failed (\(.detail)). Last resort, without the checks: \(.rawCommand)"
+      else "Not switched (\(.reason)): \(if (.detail // "") != "" then .detail else "see swap-guard preflight \($t)" end)" end' 2>/dev/null ||
+      printf '%s\n' "$out"
+  fi
+  [ "$rc" -eq 0 ] && [ "$(printf '%s' "$out" | jq -r '.reason // "switched"' 2>/dev/null)" != not-on-that-account ] && exit 0
+  exit 1
+}
+
+# fleet follow --from <email> --to <email> [--model M] (runs ON a worker, called by the
+# hub's fleet swap): under this Mac's swap lock, switch only if it is still on <from>
+# (the core's checks, busy sessions allowed: every session on <from> is capped), then
+# mark <from> capped so this Mac's own rate-limit hook never hops back onto it.
 _fleet_follow() {
-  local from="" to="" model="" lock i=0 list act to_n from_n sw now
+  local from="" to="" model="" out rc from_n now
   if [ -z "${SWAP_TAKE_QUEUED:-}" ] && _keychain_locked; then _take_via_agent follow "$@"; return $?; fi
   while [ $# -gt 0 ]; do
     case "$1" in --from) from="${2:-}"; shift;; --to) to="${2:-}"; shift;; --model) model="${2:-}"; shift;; esac
@@ -3996,56 +4386,36 @@ _fleet_follow() {
   done
   _fleet_valid_email "$from" && _fleet_valid_email "$to" || { echo '{"switched":false,"reason":"bad-arguments"}'; return 1; }
   command -v cswap >/dev/null 2>&1 || { echo '{"switched":false,"reason":"cswap-not-found"}'; return 1; }
-  # `swap-guard auto instant off` on this Mac means no automatic switching here,
-  # whichever Mac asks.
+  # Instant swap turned off here means "don't move this Mac on a cap", from whichever Mac asks.
   [ -f "$INSTANT_OFF" ] && { echo '{"switched":false,"reason":"instant-swap-off"}'; return 0; }
-  mkdir -p "$STATE_ROOT" || return 1
-  lock="$STATE_ROOT/ratelimit.lock"
   # This Mac's own instant swap may hold the lock through a usage fetch and a switch;
   # waiting it out lets the check below see what it did.
-  until mkdir "$lock" 2>/dev/null; do
-    if [ -n "$(find "$lock" -maxdepth 0 -mmin +2 2>/dev/null)" ]; then rmdir "$lock" 2>/dev/null; continue; fi
-    i=$((i + 1)); [ "$i" -lt "${SWAP_FOLLOW_LOCK_WAIT:-45}" ] || { echo '{"switched":false,"reason":"lock-busy"}'; return 1; }
-    sleep 1
-  done
-  # The path is baked in now: at EXIT this function's locals are out of scope.
-  trap "rmdir $(printf '%q' "$lock") 2>/dev/null" EXIT
-  list="$(cswap list --json 2>/dev/null)"
-  act="$(printf '%s' "$list" | jq -r 'first(.accounts[]? | select(.active == true)) | .email // empty' 2>/dev/null)"
-  if [ "$(printf '%s' "$act" | tr 'A-Z' 'a-z')" != "$(printf '%s' "$from" | tr 'A-Z' 'a-z')" ]; then
-    jq -cn --arg a "$act" '{switched:false, reason:"not-on-that-account", active:$a}'; return 0
+  _switch_lock || { echo '{"switched":false,"reason":"lock-busy"}'; return 1; }
+  out="$(_switch_core "$to" --force --by fleet --expect "$from")"; rc=$?
+  if [ "$(printf '%s' "$out" | jq -r '.switched // false' 2>/dev/null)" = true ]; then
+    # Like instant swap: remember <from> is capped here (5 h, or until the window the
+    # hub saw at 100% resets — unknown here, so 5 h), so a later cap never hops back.
+    from_n="$(printf '%s' "$out" | jq -r '.fromSlot // empty')"; now="$(date +%s)"
+    case "$model" in *[!A-Za-z0-9._-]*) model="";; esac
+    jq -cn --arg f "$from_n" --arg m "$model" --argjson now "$now" \
+        --argjson prev "$(jq -c 'if type == "array" then . else [] end' "$RL_CAPPED" 2>/dev/null || echo '[]')" \
+      '[$prev[] | select(.until > $now and (.slot != $f or .model != $m))] + [{slot:$f, model:$m, until:($now + 18000)}]' \
+      > "$RL_CAPPED.tmp.$$" 2>/dev/null && mv "$RL_CAPPED.tmp.$$" "$RL_CAPPED"
   fi
-  to_n="$(printf '%s' "$list" | jq -r --arg e "$to" 'first(.accounts[]? | select((.email // "" | ascii_downcase) == ($e | ascii_downcase))) | .number // empty' 2>/dev/null)"
-  from_n="$(printf '%s' "$list" | jq -r '.activeAccountNumber // empty' 2>/dev/null)"
-  [ -n "$to_n" ] || { echo '{"switched":false,"reason":"target-not-logged-in-here"}'; return 1; }
-  if _logins_blocked | jq -e --arg n "$to_n" 'index($n) != null' >/dev/null 2>&1; then
-    echo '{"switched":false,"reason":"target-login-ending"}'; return 1
-  fi
-  sw="$(cswap switch "$to_n" --json 2>/dev/null)" &&
-    [ "$(printf '%s' "$sw" | jq -r '.switched // false' 2>/dev/null)" = true ] ||
-    { jq -cn --arg d "$(printf '%s' "$sw" | tail -c 200)" '{switched:false, reason:"switch-failed", detail:$d}'; return 1; }
-  now="$(date +%s)"
-  jq -cn --argjson ts "$now" --arg f "$from_n" --arg to "$to_n" '{ts:$ts, from:$f, to:$to, model:"", source:"fleet"}' \
-    > "$RL_LAST.tmp.$$" && mv "$RL_LAST.tmp.$$" "$RL_LAST"
-  # Like instant swap: remember <from> is capped here (5 h, or until the window the
-  # hub saw at 100% resets — unknown here, so 5 h), so a later cap never hops back.
-  case "$model" in *[!A-Za-z0-9._-]*) model="";; esac
-  jq -cn --arg f "$from_n" --arg m "$model" --argjson now "$now" \
-      --argjson prev "$(jq -c 'if type == "array" then . else [] end' "$RL_CAPPED" 2>/dev/null || echo '[]')" \
-    '[$prev[] | select(.until > $now and (.slot != $f or .model != $m))] + [{slot:$f, model:$m, until:($now + 18000)}]' \
-    > "$RL_CAPPED.tmp.$$" 2>/dev/null && mv "$RL_CAPPED.tmp.$$" "$RL_CAPPED"
-  _auto_log "$(jq -cn --argjson ts "$now" --arg f "$from_n" --arg to "$to_n" '{ts:($ts|todate), source:"fleet", action:"switched", from:$f, to:$to}')"
-  jq -cn --arg f "$from" --arg t "$to" '{switched:true, from:$f, to:$t}'
+  _switch_unlock
+  printf '%s\n' "$out"; return "$rc"
 }
 
 # fleet take --to <email|alias> [--expect <email>] [--by panel|undo] (runs ON the Mac
 # being moved): the menu bar app's Move, so it is the user's own choice. Unlike
 # follow it ignores instant-swap.off and never marks the old account capped (Undo
-# would fight that mark). It keeps the safety gates: a dead login, a login ending
-# within hours or an unknown account is refused. --expect refuses unless the Mac is
-# still on that account (Undo must not undo someone else's later swap).
+# would fight that mark). The core's gates hold, with busy sessions allowed (the
+# click is the choice): a dead login, a login ending within hours or an unknown
+# account is refused. --expect refuses unless the Mac is still on that account (Undo
+# must not undo someone else's later swap). No notification: Huddle shows its own.
+# --by you is `swap-guard switch` over SSH, through the take agent (it notifies).
 _fleet_take() {
-  local to="" expect="" by="panel" lock i=0 list act pf verdict n from_n sw now
+  local to="" expect="" by="panel" out rc
   if [ -z "${SWAP_TAKE_QUEUED:-}" ] && _keychain_locked; then _take_via_agent take "$@"; return $?; fi
   while [ $# -gt 0 ]; do
     case "$1" in --to) to="${2:-}"; shift;; --expect) expect="${2:-}"; shift;; --by) by="${2:-}"; shift;; esac
@@ -4053,44 +4423,15 @@ _fleet_take() {
   done
   _fleet_valid_email "$to" || { echo '{"switched":false,"reason":"bad-arguments"}'; return 1; }
   [ -z "$expect" ] || _fleet_valid_email "$expect" || { echo '{"switched":false,"reason":"bad-arguments"}'; return 1; }
-  case "$by" in panel|undo) ;; *) by=panel;; esac
+  case "$by" in panel|undo|you) ;; *) by=panel;; esac
   command -v cswap >/dev/null 2>&1 || { echo '{"switched":false,"reason":"cswap-not-found"}'; return 1; }
-  mkdir -p "$STATE_ROOT" || return 1
-  lock="$STATE_ROOT/ratelimit.lock"
-  until mkdir "$lock" 2>/dev/null; do
-    if [ -n "$(find "$lock" -maxdepth 0 -mmin +2 2>/dev/null)" ]; then rmdir "$lock" 2>/dev/null; continue; fi
-    i=$((i + 1)); [ "$i" -lt "${SWAP_FOLLOW_LOCK_WAIT:-45}" ] || { echo '{"switched":false,"reason":"lock-busy"}'; return 1; }
-    sleep 1
-  done
-  trap "rmdir $(printf '%q' "$lock") 2>/dev/null" EXIT
-  list="$(cswap list --json 2>/dev/null)"
-  act="$(printf '%s' "$list" | jq -r 'first(.accounts[]? | select(.active == true)) | .email // empty' 2>/dev/null)"
-  from_n="$(printf '%s' "$list" | jq -r '.activeAccountNumber // empty' 2>/dev/null)"
-  if [ -n "$expect" ] && [ "$(printf '%s' "$act" | tr 'A-Z' 'a-z')" != "$(printf '%s' "$expect" | tr 'A-Z' 'a-z')" ]; then
-    jq -cn --arg a "$act" '{switched:false, reason:"not-on-that-account", active:$a}'; return 0
-  fi
-  n="$(printf '%s' "$list" | jq -r --arg e "$to" 'first(.accounts[]? | select(((.email // "") | ascii_downcase) == ($e | ascii_downcase) or (.alias // "") == $e)) | .number // empty' 2>/dev/null)"
-  [ -n "$n" ] || { echo '{"switched":false,"reason":"target-not-logged-in-here"}'; return 1; }
-  [ "$n" != "$from_n" ] || { jq -cn --arg a "$act" '{switched:false, reason:"already-active", active:$a}'; return 0; }
-  # The same gates as /swap: busy sessions are fine (the click is the choice), a dead
-  # or ending login is not.
-  pf="$(cmd_preflight "$n" 2>/dev/null)"; verdict="$(printf '%s' "$pf" | jq -r '.verdict // empty' 2>/dev/null)"
-  case "$verdict" in
-    ok|busy) ;;
-    *) jq -cn --arg v "${verdict:-preflight-failed}" --arg d "$(printf '%s' "$pf" | jq -r '.detail // ""' 2>/dev/null)" \
-         '{switched:false, reason:$v, detail:$d}'; return 1;;
-  esac
-  sw="$(cswap switch "$n" --json 2>/dev/null)" &&
-    [ "$(printf '%s' "$sw" | jq -r '.switched // false' 2>/dev/null)" = true ] ||
-    { jq -cn --arg d "$(printf '%s' "$sw" | tail -c 200)" '{switched:false, reason:"switch-failed", detail:$d}'; return 1; }
-  now="$(date +%s)"
-  # Tell this Mac's rate-limit hook about the switch, so a late limit error from the
-  # old account reuses it instead of swapping again (no capped mark, unlike follow).
-  jq -cn --argjson ts "$now" --arg f "$from_n" --arg to "$n" --arg by "$by" '{ts:$ts, from:$f, to:$to, model:"", source:$by}' \
-    > "$RL_LAST.tmp.$$" && mv "$RL_LAST.tmp.$$" "$RL_LAST"
-  _auto_log "$(jq -cn --argjson ts "$now" --arg f "$from_n" --arg to "$n" --arg by "$by" '{ts:($ts|todate), source:$by, action:"switched", from:$f, to:$to}')"
-  jq -cn --arg f "$act" --arg t "$(printf '%s' "$list" | jq -r --arg n "$n" 'first(.accounts[]? | select((.number|tostring) == $n)) | .email // empty')" \
-    '{switched:true, from:$f, to:$t}'
+  _switch_lock || { echo '{"switched":false,"reason":"lock-busy"}'; return 1; }
+  local -a a=(--force --by "$by")
+  [ -n "$expect" ] && a+=(--expect "$expect")
+  [ "$by" = you ] && a+=(--notify)
+  out="$(_switch_core "$to" "${a[@]}")"; rc=$?
+  _switch_unlock
+  printf '%s\n' "$out"; return "$rc"
 }
 
 # fleet move <mac> --to <email|alias> [--expect <email>] [--by panel|undo]: run take
@@ -4102,9 +4443,10 @@ _fleet_move() {
     case "$1" in --to) to="${2:-}"; shift;; --expect) expect="${2:-}"; shift;; --by) by="${2:-}"; shift;; esac
     shift
   done
-  _fleet_valid_host "$mac" || { echo '{"switched":false,"reason":"bad-arguments"}'; return 1; }
-  _fleet_valid_email "$to" || { echo '{"switched":false,"reason":"bad-arguments"}'; return 1; }
-  [ -z "$expect" ] || _fleet_valid_email "$expect" || { echo '{"switched":false,"reason":"bad-arguments"}'; return 1; }
+  local bad='{"switched":false,"reason":"bad-arguments","detail":"usage: swap-guard fleet move <mac|local> --to <account> [--expect <email>]"}'
+  _fleet_valid_host "$mac" || { echo "$bad"; return 1; }
+  _fleet_valid_email "$to" || { echo "$bad"; return 1; }
+  [ -z "$expect" ] || _fleet_valid_email "$expect" || { echo "$bad"; return 1; }
   case "$by" in panel|undo) ;; *) by=panel;; esac
   local -a argv=(--to "$to" --by "$by")
   [ -n "$expect" ] && argv+=(--expect "$expect")
@@ -4165,8 +4507,9 @@ _fleet_rm() {
 # fleet status: every Mac in parallel (this one first), one JSON array; cached for
 # the statusline and doctor. --text prints one line per Mac instead.
 _fleet_status() {
-  local text=0 d h i=0 pids="" out rows
+  local text=0 d h i=0 pids="" out rows me
   [ "${1:-}" = --text ] && text=1
+  _self_pid; me="$_SELF_PID"
   d="$(mktemp -d "${TMPDIR:-/tmp}/swap-guard-fleet.XXXXXX")" || return 1
   bash -s < <(_fleet_probe_script) > "$d/0.raw" 2>/dev/null &
   pids="$!"
@@ -4177,10 +4520,10 @@ _fleet_status() {
     pids="$pids $!"
   done
   # A hung host never holds the answer: anything not back in 15 s counts as offline.
-  ( sleep "${SWAP_FLEET_DEADLINE:-15}"; for p in $pids; do _fleet_kill_tree "$p"; done ) >/dev/null 2>&1 &
+  ( sleep "${SWAP_FLEET_DEADLINE:-15}"; for p in $pids; do _fleet_kill_tree "$p" "$me"; done ) >/dev/null 2>&1 &
   local watchdog=$!
   for p in $pids; do wait "$p" 2>/dev/null; done
-  _fleet_kill_tree "$watchdog"; wait "$watchdog" 2>/dev/null
+  _fleet_kill_tree "$watchdog" "$me"; wait "$watchdog" 2>/dev/null
   rows="$(_fleet_snapshot_json "this Mac" "$(cat "$d/0.raw" 2>/dev/null)" self | jq -c --arg mn "$(_mac_name)" '.self = true | .macName = $mn')"
   local n=1
   while [ "$n" -le "$i" ]; do
@@ -4190,13 +4533,17 @@ _fleet_status() {
 $(_fleet_snapshot_json "$h" "$(cat "$d/$n.raw")")"
     else
       # Offline: no accounts (old ones would pass for current), but when it last
-      # answered, from the last status, so "last read X ago" can show.
+      # answered, from the last status, so "last read X ago" can show. That time is
+      # on the other Mac's clock: the skew measured with that read puts it on ours
+      # (and is kept, for the next offline poll).
       local off
       off="$(jq -c --arg h "$h" --argjson now "$(date +%s)" '
         (first((.macs // [])[] | select(.name == $h and .online != false)) // first((.macs // [])[] | select(.name == $h)) // {}) as $l
         | ((($l.readAt // $l.reportedAt) | numbers) // null) as $r
+        | (($l.clockSkewSec | numbers) // 0) as $sk
         | {name:$h, online:false}
-          + (if $r == null then {} else {reportedAt:$r, dataAgeSec:([$now - $r, 0] | max), stale:true} end)
+          + (if $r == null then {} else {reportedAt:$r, dataAgeSec:([$now - ($r + $sk), 0] | max), stale:true}
+             + (if $sk != 0 then {clockSkewSec:$sk} else {} end) end)
           + (if ($l.macName | type) == "string" then {macName:$l.macName} else {} end)' "$FLEET_CACHE" 2>/dev/null)"
       printf '%s' "$off" | jq -e '.online == false' >/dev/null 2>&1 || off="$(jq -cn --arg h "$h" '{name:$h, online:false}')"
       rows="$rows
@@ -4375,13 +4722,14 @@ _remote_ssh() {
   d="$(mktemp -d "${TMPDIR:-/tmp}/swap-guard-remote.XXXXXX")" || return 1
   _RM_D="$d"; _remote_trap
   [ -n "$in" ] || in=/dev/null
+  _self_pid; _RM_ME="$_SELF_PID"
   ( _fleet_ssh "$@" < "$in" > "$d/out" 2>/dev/null; echo "$?" > "$d/rc" ) &
   p=$!; _RM_P="$p"
   # `&&`: a watchdog whose sleep was killed (the call finished first) does nothing.
-  ( sleep "$secs" && { touch "$d/timeout"; _fleet_kill_tree "$p"; } ) >/dev/null 2>&1 &
+  ( sleep "$secs" && { touch "$d/timeout"; _fleet_kill_tree "$p" "$_RM_ME"; } ) >/dev/null 2>&1 &
   w=$!; _RM_W="$w"
   wait "$p" 2>/dev/null
-  _fleet_kill_tree "$w"; wait "$w" 2>/dev/null
+  _fleet_kill_tree "$w" "$_RM_ME"; wait "$w" 2>/dev/null
   _RM_P=""; _RM_W=""
   cat "$d/out" 2>/dev/null
   # A call that finished on its own wins, even if the deadline fired at the same
@@ -4395,10 +4743,10 @@ _remote_ssh() {
 
 # Killed mid-call (Ctrl-C, TERM): remove the temp files and stop the ssh/watchdog
 # children. Globals, not locals: the trap runs after the function has returned.
-_RM_D=""; _RM_SF=""; _RM_P=""; _RM_W=""; _RM_PKGF=""; _RM_FORCE=0
+_RM_D=""; _RM_SF=""; _RM_P=""; _RM_W=""; _RM_ME=""; _RM_PKGF=""; _RM_FORCE=0
 _remote_cleanup() {
-  [ -n "$_RM_P" ] && _fleet_kill_tree "$_RM_P"
-  [ -n "$_RM_W" ] && _fleet_kill_tree "$_RM_W"
+  [ -n "$_RM_P" ] && _fleet_kill_tree "$_RM_P" "$_RM_ME"
+  [ -n "$_RM_W" ] && _fleet_kill_tree "$_RM_W" "$_RM_ME"
   [ -n "$_RM_D" ] && rm -rf "$_RM_D"
   [ -n "$_RM_SF" ] && rm -f "$_RM_SF"
   _RM_P=""; _RM_W=""; _RM_D=""; _RM_SF=""
@@ -4813,12 +5161,15 @@ _rl_model() { # the model a cap message names ("reached your Fable limit" -> Fab
   printf '%s\n' "$m"
 }
 
-# _rl_pick <cswap-list-json> <model> <now> — best OTHER account with room, as JSON.
+# _rl_ranked <cswap-list-json> <model> <now> — every OTHER account with room, as a JSON
+# array, most room first (instant swap takes the first whose preflight passes; auto-swap
+# steps off a dead landing onto it).
 # Room = every relevant window under 100% (a window whose reset passed counts as 0).
 # Skips disabled accounts, dead tokens, API-key accounts (those bill per use) and
 # logins within hours of their end date (_logins_blocked).
 RL_CAPPED="$STATE_ROOT/ratelimit-capped.json"   # [{slot, model, until}] — accounts that hit a cap
-_rl_pick() {
+_rl_pick() { _rl_ranked "$@" | jq -c '.[0] // empty' 2>/dev/null; }   # the first of them, without the preflight
+_rl_ranked() {
   local capped; capped="$(jq -c 'if type == "array" then . else [] end' "$RL_CAPPED" 2>/dev/null)" || capped="[]"
   [ -n "$capped" ] || capped="[]"
   local blocked; blocked="$(_logins_blocked)"
@@ -4828,7 +5179,8 @@ _rl_pick() {
       else ($w.pct // 0) end;
     (.activeAccountNumber // null) as $act
     | [.accounts[]?
-       | select(.number != $act and ((.disabled // false) | not))
+       # Compared as text: a slot number written as a string must still be the active one.
+       | select((.number | tostring) != ($act | tostring) and ((.disabled // false) | not))
        | (.number | tostring) as $n
        | select($blocked | index($n) | not)
        | select([$capped[] | select(.slot == $n and .until > $now
@@ -4842,7 +5194,26 @@ _rl_pick() {
        | .score = ([.h5, .d7, .m] | max) | select(.score < 100)]
     # Ties (same binding window) go to the account with more of the capped model left,
     # then more of its week.
-    | sort_by([.score, .m, .d7, .h5]) | first // empty' 2>/dev/null
+    | sort_by([.score, .m, .d7, .h5])' 2>/dev/null
+}
+
+# _preflight_first <ranked JSON array> [<max>] — the first account in it whose
+# preflight passes (ok or busy: a switch at the limit moves busy sessions anyway), as
+# JSON; "skipped" lists the ones refused, "<slot>:<verdict>". At most <max> (4) tried.
+_preflight_first() {
+  local ranked="$1" max="${2:-4}" i=0 c num v skipped=""
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    i=$((i + 1)); [ "$i" -le "$max" ] || break
+    num="$(printf '%s' "$c" | jq -r '.number // empty')"
+    v="$( (cmd_preflight "$num") </dev/null 2>/dev/null | jq -r '.verdict // "unknown"' 2>/dev/null)"
+    case "$v" in
+      ok|busy) printf '%s' "$c" | jq -c --arg s "$skipped" --arg v "$v" '. + {preflight:$v, skipped:($s | split(" ") | map(select(. != "")))}'; return 0;;
+      *) skipped="$skipped $num:${v:-unknown}";;
+    esac
+  done < <(printf '%s' "$ranked" | jq -c '.[]?' 2>/dev/null)
+  [ -z "$skipped" ] || jq -cn --arg s "$skipped" '{number:null, skipped:($s | split(" ") | map(select(. != "")))}'
+  return 1
 }
 
 _label_for() { # _label_for <slot> — alias, else the email's local part, else "account N"
@@ -4870,6 +5241,7 @@ _rl_wake() { # _rl_wake <sid> <text> [<to slot>] — print text for Claude and r
   [ $(( now - last )) -ge "$RL_WAKE_GAP" ] || return 1
   mkdir -p "$CTX_DIR" 2>/dev/null && printf '%s\n' "$now" > "$f"
   printf '%s\n' "$2" >&2
+  _notice_rec "$sid" "" limit   # never dropped, but it is this turn's limit notice
   # The session now knows which account it is on: its next prompt needn't repeat it.
   [ -n "${3:-}" ] && printf '%s\n' "$3" > "$CTX_DIR/$sid.acct"
   return 0
@@ -4919,7 +5291,7 @@ cmd_ratelimit() {
       # Another hook held the lock the whole time (slow cswap): if it switched, wake onto that.
       local lt; lt="$(jq -r '.ts // 0' "$RL_LAST" 2>/dev/null)"; case "$lt" in ''|*[!0-9]*) lt=0;; esac
       [ $(( $(date +%s) - lt )) -lt "$RL_COOLDOWN" ] && [ "$dry" -eq 0 ] &&
-        _rl_wake "$sid" "overclaude: the ${model:-usage} limit stopped this session; the account was just switched to $(_label_for "$(jq -r '.to // empty' "$RL_LAST" 2>/dev/null)"). Continue the task from where it stopped. If the same limit error comes back, stop and tell the user instead of retrying.$(_rl_art_note "$sid" "$(jq -r '.from // empty' "$RL_LAST" 2>/dev/null)" "$(jq -r '.to // empty' "$RL_LAST" 2>/dev/null)")" "$(jq -r '.to // empty' "$RL_LAST" 2>/dev/null)" && exit 2
+        _rl_wake "$sid" "overclaude (limit): the ${model:-usage} limit stopped this session; the account was just switched to $(_label_for "$(jq -r '.to // empty' "$RL_LAST" 2>/dev/null)"). Continue the task from where it stopped. If the same limit error comes back, stop and tell the user instead of retrying.$(_rl_art_note "$sid" "$(jq -r '.from // empty' "$RL_LAST" 2>/dev/null)" "$(jq -r '.to // empty' "$RL_LAST" 2>/dev/null)")" "$(jq -r '.to // empty' "$RL_LAST" 2>/dev/null)" && exit 2
       exit 0
     fi
     sleep 1
@@ -4934,19 +5306,27 @@ cmd_ratelimit() {
       '{ts:($ts|todate), source:"ratelimit", action:"reused", to:$to, session:$s}')"
     rmdir "$lock" 2>/dev/null; trap - EXIT
     [ "$dry" -eq 1 ] && exit 0
-    _rl_wake "$sid" "overclaude: the ${model:-usage} limit stopped this session; the account was already switched to $(_label_for "$last_to") moments ago. Continue the task from where it stopped. If the same limit error comes back, stop and tell the user instead of retrying.$(_rl_art_note "$sid" "$(jq -r '.from // empty' "$RL_LAST" 2>/dev/null)" "$last_to")" "$last_to" && exit 2
+    _rl_wake "$sid" "overclaude (limit): the ${model:-usage} limit stopped this session; the account was already switched to $(_label_for "$last_to") moments ago. Continue the task from where it stopped. If the same limit error comes back, stop and tell the user instead of retrying.$(_rl_art_note "$sid" "$(jq -r '.from // empty' "$RL_LAST" 2>/dev/null)" "$last_to")" "$last_to" && exit 2
     exit 0
   fi
 
   list="$(cswap list --json 2>/dev/null)"
   from="$(printf '%s' "$list" | jq -r '.activeAccountNumber // empty' 2>/dev/null)"
   from_l="$(_label_for "$from")"
-  pick="$(_rl_pick "$list" "$model" "$now")"
+  # The account with the most room whose preflight passes: a dead or ending login the
+  # usage cache doesn't know about yet is stepped over, never landed on.
+  local ranked pf_skip=""
+  ranked="$(_rl_ranked "$list" "$model" "$now")"
+  pick="$(_preflight_first "$ranked")" || { pf_skip="$(printf '%s' "$pick" | jq -c '.skipped // []' 2>/dev/null)"; pick=""; }
   if [ -z "$pick" ]; then
-    _rl_out "$(jq -cn --argjson ts "$now" --arg m "$model" --arg f "$from" \
-      '{ts:($ts|todate), source:"ratelimit", action:"none", reason:"no-account-with-room", model:$m, from:$f}')"
+    _rl_out "$(jq -cn --argjson ts "$now" --arg m "$model" --arg f "$from" --argjson sk "${pf_skip:-[]}" \
+      '{ts:($ts|todate), source:"ratelimit", action:"none", reason:(if ($sk | length) > 0 then "no-account-passes-preflight" else "no-account-with-room" end), model:$m, from:$f}
+       + (if ($sk | length) > 0 then {skipped:$sk} else {} end)')"
+    local needs
+    needs="$(printf '%s' "$list" | jq -r '[.accounts[]? | select(.usageStatus == "relogin_required" and ((.active // false) | not))
+      | "\(.alias // ((.email // "") | split("@")[0])): swap-guard login \(.number)"] | join(", ")' 2>/dev/null)"
     [ "$notify" -eq 1 ] && [ "$dry" -eq 0 ] &&
-      _auto_notify "${model:-Usage} limit on $from_l, and no other account has room (or they need: swap-guard login)."
+      _auto_notify "${model:-Usage} limit on $from_l, and no other account has room.${needs:+ Needs a new login: $needs.}"
     exit 0
   fi
   to="$(printf '%s' "$pick" | jq -r '.number')"
@@ -4968,8 +5348,6 @@ cmd_ratelimit() {
     [ "$notify" -eq 1 ] && _auto_notify "${model:-Usage} limit on $from_l — switching to $to_l failed (see auto.log)."
     exit 0
   fi
-  jq -cn --argjson ts "$now" --arg f "$from" --arg to "$to" --arg m "$model" \
-    '{ts:$ts, from:$f, to:$to, model:$m}' > "$RL_LAST.tmp.$$" && mv "$RL_LAST.tmp.$$" "$RL_LAST"
   # Remember that <from> is capped on <model> until its window resets (5 h if unknown),
   # so a later cap elsewhere never hops back onto it on stale cached numbers.
   printf '%s' "$list" | jq -c --arg f "$from" --arg m "$model" --argjson now "$now" \
@@ -4981,17 +5359,21 @@ cmd_ratelimit() {
     | [$prev[] | select(.until > $now and (.slot != $f or .model != $m))]
       + [{slot: $f, model: $m, until: (if $r != null and $r > $now then $r else $now + 18000 end)}]' \
     > "$RL_CAPPED.tmp.$$" 2>/dev/null && mv "$RL_CAPPED.tmp.$$" "$RL_CAPPED"
-  _rl_out "$(printf '%s' "$pick" | jq -c --argjson ts "$now" --arg m "$model" --arg f "$from" --arg s "$sid" \
-    '{ts:($ts|todate), source:"ratelimit", action:"switched", model:$m, from:$f, to:(.number|tostring), score, session:$s}')"
+  # The switch is recorded like every other one (last switch, log row, notification).
+  local row
+  row="$(printf '%s' "$pick" | jq -c --argjson ts "$now" --arg m "$model" --arg f "$from" --arg s "$sid" \
+    '{ts:($ts|todate), source:"ratelimit", action:"switched", model:$m, from:$f, to:(.number|tostring), score, session:$s}
+     + (if (.skipped // []) | length > 0 then {skipped} else {} end)')"
+  _switch_record "$from" "$to" ratelimit "$row" \
+    "$([ "$notify" -eq 1 ] && printf '%s limit on %s → switched to %s. If the session does not resume by itself, send any message.' "${model:-Usage}" "$from_l" "$to_l")" "$model"
+  [ "$print" -eq 1 ] && printf '%s\n' "$row"
   rmdir "$lock" 2>/dev/null; trap - EXIT
-  [ "$notify" -eq 1 ] &&
-    _auto_notify "${model:-Usage} limit on $from_l → switched to $to_l. If the session does not resume by itself, send any message."
   # Other Macs on the capped account follow (background: SSH must never delay the wake).
   if [ -n "$(_fleet_hosts)" ] && [ -z "${SWAP_NO_FLEET_SWAP:-}" ] && [ ! -f "$FLEET_SWAP_OFF" ]; then
     local from_e; from_e="$(printf '%s' "$list" | jq -r --arg f "$from" 'first(.accounts[]? | select((.number | tostring) == $f)) | .email // empty' 2>/dev/null)"
     [ -n "$from_e" ] && ( "$0" fleet swap --from "$from_e" --model "$model" $([ "$notify" -eq 1 ] && echo --notify) >/dev/null 2>&1 & )
   fi
-  wake_txt="overclaude: the ${model:-usage} limit stopped this session, so the account was switched from $from_l to $to_l (now $(printf '%s' "$pick" | jq -r --arg m "$model" '"5h \(.h5)% · week \(.d7)%" + (if $m != "" then " · \($m) \(.m)%" else "" end)')). Continue the task from where it stopped. If the same limit error comes back, stop and tell the user instead of retrying."
+  wake_txt="overclaude (limit): the ${model:-usage} limit stopped this session, so the account was switched from $from_l to $to_l (now $(printf '%s' "$pick" | jq -r --arg m "$model" '"5h \(.h5)% · week \(.d7)%" + (if $m != "" then " · \($m) \(.m)%" else "" end)')). Continue the task from where it stopped. If the same limit error comes back, stop and tell the user instead of retrying."
   local to_slot; to_slot="$(printf '%s' "$pick" | jq -r '.number // empty')"
   wake_txt="$wake_txt$(_rl_art_note "$sid" "$from" "$to_slot")"
   _rl_wake "$sid" "$wake_txt" "$to_slot" && exit 2
@@ -5112,13 +5494,19 @@ cmd_loop_guard() {
   # only come out low, so the guard stays quiet rather than nagging.
   { printf '%s %s %s\n' "$sig" "$n" "$now" > "$f"; } 2>/dev/null || exit 0
   max="${SWAP_LOOP_MAX:-3}"; case "$max" in ''|*[!0-9]*|0*|1) max=3;; esac
+  # One notice per turn: loop is the least urgent. Dropped, the count steps back one,
+  # so the next identical failure says it instead.
+  if { [ "$n" -eq "$max" ] || [ "$n" -eq $((max * 2)) ]; } && ! _notice_ok "$sid" "$aid" loop; then
+    { printf '%s %s %s\n' "$sig" "$((n - 1))" "$now" > "$f"; } 2>/dev/null
+    exit 0
+  fi
   if [ "$n" -eq "$max" ]; then
     _auto_log "$(jq -cn --argjson ts "$now" --arg t "$tool" --arg s "$sid" --argjson n "$n" '{ts:($ts|todate), source:"loop-guard", action:"rethink", tool:$t, repeats:$n, session:$s}')"
-    printf 'overclaude loop guard: this exact %s call has now failed the same way %s times in a row. Do not run it again unchanged: reread the error, question the assumption behind the call, and try a different approach (or ask the user if you are stuck).\n' "$tool" "$n" >&2
+    printf 'overclaude (loop): this exact %s call has now failed the same way %s times in a row. Do not run it again unchanged: reread the error, question the assumption behind the call, and try a different approach (or ask the user if you are stuck).\n' "$tool" "$n" >&2
     exit 2
   elif [ "$n" -eq $((max * 2)) ]; then
     _auto_log "$(jq -cn --argjson ts "$now" --arg t "$tool" --arg s "$sid" --argjson n "$n" '{ts:($ts|todate), source:"loop-guard", action:"stop", tool:$t, repeats:$n, session:$s}')"
-    printf 'overclaude loop guard: this exact %s call has failed the same way %s times in a row. Stop retrying it and tell the user what is failing and what you have tried.\n' "$tool" "$n" >&2
+    printf 'overclaude (loop): this exact %s call has failed the same way %s times in a row. Stop retrying it and tell the user what is failing and what you have tried.\n' "$tool" "$n" >&2
     exit 2
   fi
   exit 0
@@ -5143,15 +5531,23 @@ cmd_burn_guard() {
     --hook) :;;
     *) echo "usage: swap-guard burn-guard on|off|status" >&2; exit 1;;
   esac
-  input="$(cat 2>/dev/null)" || input=""
-  [ "$on" = true ] || exit 0
-  command -v jq >/dev/null 2>&1 || exit 0
-  [ -n "$(printf '%s' "$input" | jq -r '.agent_id // empty' 2>/dev/null)" ] && exit 0
-  sid="$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null | tr -cd 'A-Za-z0-9_-')"
-  tp="$(printf '%s' "$input" | jq -r '.transcript_path // empty' 2>/dev/null)"
+  [ "$on" = true ] || { cat >/dev/null 2>&1; exit 0; }
+  command -v jq >/dev/null 2>&1 || { cat >/dev/null 2>&1; exit 0; }
+  # Runs on every tool call: one jq pass straight off stdin (the input carries the
+  # tool's whole output, so reading it into bash and parsing it again costs more).
+  local aid=""
+  IFS=$'\x1f' read -r aid sid tp <<EOF
+$(jq -r '[(.agent_id // ""), (.session_id // ""), (.transcript_path // "")] | map(tostring | gsub("[\u001f\n\r]"; "")) | join("\u001f")' 2>/dev/null)
+EOF
+  [ -n "$aid" ] && exit 0
+  sid="$(printf '%s' "$sid" | tr -cd 'A-Za-z0-9_-')"
   [ -n "$sid" ] && [ -f "$tp" ] || exit 0
   mkdir -p "$CTX_DIR" 2>/dev/null || exit 0
   f="$CTX_DIR/$sid.burn"
+  # One hook per session at a time (two at once would both count the same lines);
+  # one that cannot get in within 2 s leaves the lines to the next call.
+  _dir_lock "$f.lock" 20 _BG_OWN || exit 0
+  _BG_LOCK="$f.lock"; trap '_dir_unlock "$_BG_LOCK" "$_BG_OWN"' EXIT
   { read -r off usd lvl ulvl lastid part < "$f"; } 2>/dev/null
   [ "$lastid" = "-" ] && lastid=""
   case "$off" in ''|*[!0-9]*) off=0;; esac
@@ -5159,27 +5555,38 @@ cmd_burn_guard() {
   case "$ulvl" in ''|*[!0-9]*) ulvl=0;; esac
   case "$usd" in ''|*[!0-9.]*) usd=0;; esac
   size="$(stat -f %z "$tp" 2>/dev/null || echo 0)"
-  [ "$size" -lt "$off" ] && { off=0; usd=0; lastid=""; }   # a rewritten log: start again
+  [ "$size" -lt "$off" ] && { off=0; usd=0; lvl=0; ulvl=0; lastid=""; }   # a rewritten log: start again (warnings too)
   # A log first seen already huge (an old session resumed): reading it all would outrun
   # the hook's timeout, so count from here on and say so.
   if [ ! -f "$f" ] && [ "$size" -gt "${SWAP_BG_MAXREAD:-40000000}" ]; then
     { printf '%s 0 0 0 - p\n' "$size" > "$f"; } 2>/dev/null; exit 0
   fi
   [ "$size" -gt "$off" ] || exit 0
+  # Only whole lines, and only the bytes there were when the size was read: a line
+  # still being written, and lines written since, are read by the next call.
+  local end
+  end="$(tail -c "+$((off + 1))" "$tp" 2>/dev/null | head -c "$((size - off))" | perl -e 'local $/; my $s = <STDIN>; print rindex($s // "", "\n") + 1')"
+  case "$end" in ''|*[!0-9]*) end=0;; esac
+  [ "$end" -gt 0 ] || exit 0
   # New calls since last time (a streamed message repeats its id: count it once), then
   # "<context of the latest call> <usage so far> <last id>".
-  new="$(tail -c "+$((off + 1))" "$tp" 2>/dev/null | /usr/bin/grep '"type":"assistant"' \
+  new="$(tail -c "+$((off + 1))" "$tp" 2>/dev/null | head -c "$end" | /usr/bin/grep '"type":"assistant"' \
     | jq -R -r 'fromjson? | select(.isSidechain != true and (.message.usage | type) == "object") | .message as $m | $m.usage as $u
-      | [($m.id // ""), ($m.model // ""), ($u.input_tokens // 0), ($u.cache_creation_input_tokens // 0), ($u.cache_read_input_tokens // 0), ($u.output_tokens // 0)] | @tsv' 2>/dev/null \
+      | ($u.cache_creation // null) as $cc
+      | [($m.id // ""), ($m.model // ""), ($u.input_tokens // 0),
+         (if $cc != null then ($cc.ephemeral_5m_input_tokens // 0) else ($u.cache_creation_input_tokens // 0) end),
+         ($u.cache_read_input_tokens // 0), ($u.output_tokens // 0), ($u.speed // "standard"),
+         (if $cc != null then ($cc.ephemeral_1h_input_tokens // 0) else 0 end)] | @tsv' 2>/dev/null \
     | awk -F '\t' -v prev="$lastid" -v usd0="$usd" "$SPEND_PRICE_AWK"'
-      function flush(   q, x, pr) { if (!pend) return; split(last, q, "\t"); x = price(q[2], "standard", q[3] + q[4] + q[5])
-        if (x != "") { split(x, pr, " "); usd0 += (q[3] * pr[1] + q[6] * pr[2] + q[4] * pr[3] + q[5] * pr[5]) / 1e6 }
-        ctx = q[3] + q[4] + q[5]; pend = 0 }
+      function flush(   q, x, pr) { if (!pend) return; split(last, q, "\t"); x = price(q[2], (q[7] == "fast") ? "fast" : "standard", q[3] + q[4] + q[5] + q[8])
+        if (x != "") { split(x, pr, " "); usd0 += (q[3] * pr[1] + q[6] * pr[2] + q[4] * pr[3] + q[8] * pr[4] + q[5] * pr[5]) / 1e6 }
+        ctx = q[3] + q[4] + q[5] + q[8]; pend = 0 }
       # Lines that continue a message already counted last time are skipped too.
       BEGIN { cur = prev; pend = 0 }
       { if ($1 != "" && $1 == cur) { last = $0; next } flush(); cur = $1; last = $0; pend = 1 }
       END { flush(); printf "%d %.4f %s\n", ctx, usd0, (cur != "" ? cur : prev) }')"
   [ -n "$new" ] || exit 0
+  size=$((off + end))   # read up to here
   read -r ctx tot lastid <<< "$new"
   case "$ctx" in ''|*[!0-9]*) ctx=0;; esac
   warn="${SWAP_CTX_WARN:-250000}"; case "$warn" in ''|*[!0-9]*) warn=250000;; esac
@@ -5187,23 +5594,106 @@ cmd_burn_guard() {
   pp="$(jq -r '.week.usdPerPct // empty' "$STATE_ROOT/cache/burn.14.json" 2>/dev/null)"
   wk=""; [ -n "$pp" ] && wk="$(awk -v u="$tot" -v p="$pp" 'BEGIN { if (p > 0) printf " (about %.0f%% of one account week)", u / p }')"
   # Context: warn past the line, again past 1.6x it; after a compaction it can warn again.
+  local plvl="$lvl" pulvl="$ulvl" cmsg="" umsg=""
   if [ "$ctx" -gt 0 ] && [ "$ctx" -lt "$warn" ]; then lvl=0
   elif [ "$lvl" -lt 1 ] && [ "$ctx" -ge "$warn" ] && [ "$ctx" -lt $((warn * 16 / 10)) ]; then lvl=1
-    msg="overclaude burn guard: this session's context is now $((ctx / 1000))k tokens, and every call pays to re-read all of it. If the next task is new, finish this step, write a short handoff, and continue in a fresh session; otherwise /compact at the next safe point."
+    cmsg="overclaude (context): this session's context is now $((ctx / 1000))k tokens, and every call pays to re-read all of it. If the next task is new, finish this step, then tell the user and offer /handoff to continue in a fresh session (only with their yes); otherwise /compact at the next safe point."
   elif [ "$lvl" -lt 2 ] && [ "$ctx" -ge $((warn * 16 / 10)) ]; then lvl=2
-    msg="overclaude burn guard: this session's context is $((ctx / 1000))k tokens, so each call now costs several times what it did at the start. At the next safe point, save progress and continue in a fresh session (or /compact)."
+    cmsg="overclaude (context): this session's context is $((ctx / 1000))k tokens, so each call now costs several times what it did at the start. At the next safe point, tell the user and offer /handoff to continue in a fresh session (only with their yes), or /compact."
   fi
   # Usage: warn at the line, then at each doubling.
   if awk -v t="$tot" -v s="$(( umax * (1 << ulvl) ))" 'BEGIN { exit !(t >= s) }'; then
     while awk -v t="$tot" -v s="$(( umax * (1 << (ulvl + 1)) ))" 'BEGIN { exit !(t >= s) }'; do ulvl=$((ulvl + 1)); done
     ulvl=$((ulvl + 1))
     [ "$part" = p ] && since=" since the guard started watching it"
-    msg="${msg:+$msg }overclaude burn guard: this session has used about \$$(printf '%.0f' "$tot") at API prices${since}${wk}. Long sessions get dearer per call; if the work can be split, hand the rest to a fresh session."
+    umsg="overclaude (cost): this session has used about \$$(printf '%.0f' "$tot") at API prices${since}${wk}. Long sessions get dearer per call; if the work can be split, tell the user and offer /handoff to continue in a fresh session (only with their yes)."
+  fi
+  # U27: once ctx-watch has offered a handoff for this session (its 60/75/85% bands of
+  # the auto-compact window), context is its subject: the burn guard keeps only the $
+  # part, and its context band counts as said (owned, not deferred).
+  if [ -n "$cmsg" ] && _ctx_watch_fired "$sid"; then cmsg=""; fi
+  # One notice per turn: context outranks cost; whatever is dropped keeps its level
+  # unspent, so it comes back on a later turn.
+  if [ -n "$cmsg" ]; then
+    if _notice_ok "$sid" "" context; then msg="$cmsg"; else lvl="$plvl"; fi
+    ulvl="$pulvl"
+  elif [ -n "$umsg" ]; then
+    if _notice_ok "$sid" "" cost; then msg="$umsg"; else ulvl="$pulvl"; fi
   fi
   { printf '%s %s %s %s %s %s\n' "$size" "$tot" "$lvl" "$ulvl" "${lastid:--}" "$part" > "$f"; } 2>/dev/null
   [ -n "$msg" ] || exit 0
   _auto_log "$(jq -cn --arg s "$sid" --argjson c "$ctx" --arg u "$tot" '{ts:(now|todate), source:"burn-guard", session:$s, context:$c, usd:($u|tonumber? // 0)}')"
   jq -cn --arg m "$msg" '{hookSpecificOutput:{hookEventName:"PostToolUse", additionalContext:$m}}'
+}
+
+# --- notices: one per turn, most urgent first -------------------------------------
+# Every note a hook injects for the model starts "overclaude (<topic>):" (topics:
+# limit, memory, context, cost, loop, handoff). Within one turn a less urgent notice
+# is dropped once a more urgent one was injected — limit > memory > context > cost >
+# loop — and its own throttle is left unspent, so it comes back on a later turn.
+# Same-topic repeats keep their own throttles (bands, once per window, ...).
+# The turn: the budget hook (UserPromptSubmit, every prompt) starts ctx/<sid>.notice
+# afresh with a "turn" line; every notice injected after that appends
+# "<epoch> <topic> <agent id or ->". Bash builtins only, and only when a hook already
+# has something to say (the quiet path costs one small write per prompt). Hooks of
+# one event run in parallel (ctx-watch with the budget hook, checkpoint with the burn
+# guard), so between those two the order is best effort; across the events of a turn
+# it holds. A suppression lasts at most NOTICE_MAX_AGE seconds, so one limit note
+# cannot mute a memory warning for the rest of an hours-long autonomous turn.
+# Never dropped: the memory gate's refusal, the instant swap's and the server retry's
+# wake-up texts, and the handoff package itself (they still count as injected).
+NOTICE_MAX_AGE=600
+
+_notice_rank() { # sets NOTICE_RANK for a topic (lower = more urgent)
+  case "$1" in limit) NOTICE_RANK=1;; memory) NOTICE_RANK=2;; context) NOTICE_RANK=3;; cost) NOTICE_RANK=4;; loop) NOTICE_RANK=5;; *) NOTICE_RANK=9;; esac
+}
+
+_notice_turn() { # _notice_turn <sid> — a prompt starts a new turn
+  [ -n "${1:-}" ] || return 0
+  [ -d "$CTX_DIR" ] || mkdir -p "$CTX_DIR" 2>/dev/null || return 0
+  { printf '0 turn\n' > "$CTX_DIR/$1.notice"; } 2>/dev/null   # no clock read: the quiet path stays fork-free
+  return 0
+}
+
+_notice_drop() { # _notice_drop <sid> <agent id|""> <topic> — 0 when a more urgent notice was injected this turn
+  local f="$CTX_DIR/$1.notice" a="${2:--}" r t w x hi=9 now
+  [ -n "${1:-}" ] && [ -f "$f" ] || return 1
+  _notice_rank "$3"; r="$NOTICE_RANK"; now="$(date +%s)"
+  while read -r t w x; do
+    case "$t" in ''|*[!0-9]*) continue;; esac
+    if [ "$w" = turn ]; then hi=9; continue; fi
+    [ "${x:--}" = "$a" ] && [ $(( now - t )) -lt "$NOTICE_MAX_AGE" ] || continue
+    _notice_rank "$w"; [ "$NOTICE_RANK" -lt "$hi" ] && hi="$NOTICE_RANK"
+  done < "$f"
+  [ "$hi" -lt "$r" ]
+}
+
+_notice_rec() { # _notice_rec <sid> <agent id|""> <topic> — record an injected notice
+  # Only the first of a topic per turn: a suppression runs from it, so a note that
+  # repeats (the 97% route note, every 5 min) cannot keep the others muted past
+  # NOTICE_MAX_AGE in a long autonomous turn.
+  local f="$CTX_DIR/${1:-}.notice" a="${2:--}" t w x seen=0
+  [ -n "${1:-}" ] || return 0
+  if [ -f "$f" ]; then
+    while read -r t w x; do
+      if [ "$w" = turn ]; then seen=0; continue; fi
+      [ "$w" = "$3" ] && [ "${x:--}" = "$a" ] && seen=1
+    done < "$f"
+    [ "$seen" -eq 1 ] && return 0
+  fi
+  { [ -d "$CTX_DIR" ] || mkdir -p "$CTX_DIR"; printf '%s %s %s\n' "$(date +%s)" "$3" "$a" >> "$f"; } 2>/dev/null
+  return 0
+}
+
+_notice_ok() { # _notice_ok <sid> <agent id|""> <topic> — 0: inject it (recorded); 1: drop it this turn
+  _notice_drop "$@" && return 1
+  _notice_rec "$@"
+}
+
+_ctx_watch_fired() { # _ctx_watch_fired <sid> — ctx-watch has fired a band for this session (no jq)
+  local line="" re='"fired":[[:space:]]*([0-9]+)'
+  { read -r line < "$CTX_DIR/$1.state"; } 2>/dev/null || return 1
+  [[ $line =~ $re ]] && [ "${BASH_REMATCH[1]}" -gt 0 ]
 }
 
 # --- checkpoint: wrap up before the account runs out (PostToolUse hook) -------------
@@ -5284,7 +5774,6 @@ EOF
   fi
   [ -n "$sid" ] || exit 0
   aid="$(printf '%s' "$aid" | cut -c1-64)"
-  [ -n "$mlvl" ] && mmsg="$(_mem_note "$sid" "$aid" "$mlvl")"
   msg=""
   IFS='|' read -r slot win reset pct lbl when <<EOF
 $band
@@ -5295,18 +5784,25 @@ EOF
   [ -n "$band" ] && [ "$(cat "$f" 2>/dev/null)" = "$key" ] && band=""
   # Can't record it (unwritable state)? Then stay silent rather than repeat on every call.
   if [ -n "$band" ] && { mkdir -p "$CTX_DIR" && printf '%s\n' "$key" > "$f"; } 2>/dev/null; then
-    msg="overclaude: account $lbl is at $win $pct%${when:+ (resets $when)}, close to its limit. "
+    msg="overclaude (limit): account $lbl is at $win $pct%${when:+ (resets $when)}, close to its limit. "
     if [ -n "$aid" ]; then
       msg="${msg}You are a subagent: finish the task you are on and return your result now, without starting more work."
     else
-      msg="${msg}Wrap up before it runs out: finish the step you are on and collect agent results, then use /checkpoint to save progress at a safe boundary (session ID: $sid), and do not start a new batch of subagents or a long workflow right now. If the limit is reached, the account switches automatically and you will be told to continue."
+      msg="${msg}Wrap up: finish the step you are on and collect agent results, then use /checkpoint to save progress (session ID: $sid); do not start a new batch of subagents now. If the limit hits, the account switches and you will be told to continue."
     fi
     _auto_log "$(jq -cn --argjson ts "$(date +%s)" --arg s "$sid" --arg a "$aid" --arg w "$win" --argjson p "$pct" \
       '{ts:($ts|todate), source:"checkpoint", action:"nudged", window:$w, pct:$p, session:$s} + (if $a != "" then {agent:$a} else {} end)')"
   fi
-  [ -n "$mmsg" ] && msg="${msg:+$msg }$mmsg"
   if [ -n "$route_possible" ] && [ -z "$aid" ]; then
     local rmsg; rmsg="$(_route_note "$sid")"; [ -n "$rmsg" ] && msg="${msg:+$msg }$rmsg"
+  fi
+  # One notice per turn: a limit note goes out alone; the memory note waits (its
+  # throttle unspent) while a more urgent one was injected this turn.
+  if [ -n "$msg" ]; then
+    _notice_rec "$sid" "$aid" limit
+  elif [ -n "$mlvl" ] && ! _notice_drop "$sid" "$aid" memory; then
+    mmsg="$(_mem_note "$sid" "$aid" "$mlvl")"
+    [ -n "$mmsg" ] && { _notice_rec "$sid" "$aid" memory; msg="$mmsg"; }
   fi
   [ -n "$msg" ] || exit 0
   jq -cn --arg m "$msg" '{hookSpecificOutput:{hookEventName:"PostToolUse", additionalContext:$m}}'
@@ -5778,7 +6274,8 @@ _mem_watch_off() {
   fi
   [ -f "$plist" ] && rm -f "$plist" && removed=true
   mkdir -p "$STATE_ROOT" && touch "$MEM_OFF"
-  jq -cn --argjson r "$removed" '{memWatch: false, removed: $r}'
+  jq -cn --argjson r "$removed" '{memWatch: false, removed: $r,
+    note: "This also stops: saving a /login into cswap by itself (run cswap add after one), this Mac'"'"'s report for your other Macs between auto-swap ticks, and the background burn refresh. Turn it back on: swap-guard mem watch on"}'
 }
 
 _mem_watch_status() {
@@ -5824,12 +6321,12 @@ _mem_note() {
   _mem_log "$(jq -cn --argjson ts "$now" --arg s "$sid" --arg a "$aid" --arg l "$lvl" \
     '{ts: ($ts | todate), action: "nudged", level: $l, session: $s} + (if $a != "" then {agent: $a} else {} end)')"
   if [ -n "$aid" ]; then
-    printf 'overclaude: this Mac is %s on memory (%s). You are a subagent: finish your task with as few new processes as possible, stop any background process you started, and return your result.' \
+    printf 'overclaude (memory): this Mac is %s on memory (%s). You are a subagent: finish your task with as few new processes as possible, stop any background process you started, and return your result.' \
       "$([ "$lvl" = critical ] && echo critically low || echo getting low)" "$line"
   elif [ "$lvl" = critical ]; then
-    printf 'overclaude: this Mac is critically low on memory (%s); if it keeps climbing, every session on it can freeze. Until it recovers: do not start subagents, workflows, parallel test runs or builds; run tests one file at a time or with few workers (e.g. --maxWorkers=2); stop background processes you started and no longer need; finish the step you are on and save progress (files, a commit). Tell the user, and point them at `swap-guard mem --text` for what is using the memory.' "$line"
+    printf 'overclaude (memory): this Mac is critically low on memory (%s); every session on it can freeze. Until it recovers: do not start subagents, workflows, parallel test runs or builds; run tests one file at a time; stop background processes you no longer need; save progress. Tell the user (`swap-guard mem --text` shows what uses the memory).' "$line"
   else
-    printf 'overclaude: memory on this Mac is getting tight (%s). Keep fan-out small (at most 2 subagents at a time), avoid running test suites or builds in parallel, and stop background processes you no longer need.' "$line"
+    printf 'overclaude (memory): memory on this Mac is getting tight (%s). Keep fan-out small (at most 2 subagents at a time), avoid running test suites or builds in parallel, and stop background processes you no longer need.' "$line"
   fi
 }
 
@@ -5845,7 +6342,10 @@ _mem_gate() {
   lvl="$(_mem_fresh_level)"; [ "$lvl" = critical ] || return 0
   tool="$(printf '%s' "$input" | jq -r '.tool_name // empty' | tr -cd 'A-Za-z0-9_')"; tool="${tool:-subagent}"
   _mem_log "$(jq -cn --argjson ts "$(date +%s)" --arg t "$tool" '{ts: ($ts | todate), action: "gated", tool: $t}')"
-  jq -cn --arg r "overclaude memory guard: this Mac is critically low on memory ($(jq -r '.reasons | join(", ")' "$MEM_CACHE" 2>/dev/null)), so starting a $tool now could freeze every session on it. Do this step yourself in this session, one thing at a time, or wait a few minutes and try again; if it cannot wait, tell the user (they can see what uses the memory with: swap-guard mem --text, and turn this gate off with: swap-guard mem gate off)." \
+  # A refusal is never dropped, but it counts as this turn's memory notice.
+  local sid; sid="$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null | tr -cd 'A-Za-z0-9_-')"
+  _notice_rec "$sid" "$(printf '%s' "$input" | jq -r '.agent_id // empty' 2>/dev/null | tr -cd 'A-Za-z0-9_-' | cut -c1-64)" memory
+  jq -cn --arg r "overclaude (memory): this Mac is critically low on memory ($(jq -r '.reasons | join(", ")' "$MEM_CACHE" 2>/dev/null)), so starting a $tool now could freeze every session on it. Do this step yourself, one thing at a time, or wait a few minutes; if it cannot wait, tell the user (swap-guard mem --text shows what uses memory; swap-guard mem gate off turns this gate off)." \
     '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}'
 }
 
@@ -5854,7 +6354,7 @@ cmd_mem() {
   case "$sub" in
     tick) shift; local rc; _mem_tick "$@"; rc=$?
       # Every Mac has the memory agent, so the self report rides here too (see above).
-      case " $* " in *" --probe "*) ;; *) _capture_tick "$@"; _self_report_tick;; esac
+      case " $* " in *" --probe "*) ;; *) _capture_tick "$@"; _self_report_tick; _burn_tick;; esac
       exit "$rc";;
     --gate) _mem_gate; exit 0;;
     clean)
@@ -5932,7 +6432,7 @@ _budget_eval() { # prints: key<US>pressure-message<US>cleared-message
         | . + {worst: ($rel | map(.p) | max)}]
        | sort_by(.worst) | first) as $alt
     | (if ($hot | length) == 0 then "" else
-        "[overclaude budget] Account \(lbl($n)): "
+        "overclaude (limit): Account \(lbl($n)): "
         + ($hot | map("\(.name) \(.p | p0) used\(when(.w))") | join(", ")) + ". "
         + (if ($hot | any(.b >= 100 and (.name == "5h" or .name == "week")))
            then "This account is out of quota until the reset: every call will fail. "
@@ -5943,7 +6443,7 @@ _budget_eval() { # prints: key<US>pressure-message<US>cleared-message
            then "Account \(lbl($alt.k)) has room (\($alt.ws | map(select(.name == "week" or (.name as $nm | $hot | any(.name == $nm))) | "\(.name) \(.p | p0)") | join(", ")))."
            else "" end) | sub(" $"; "")
       end) as $msg
-    | ("[overclaude budget] Budget pressure cleared: account \(lbl($n)) is at "
+    | ("overclaude (limit): Budget pressure cleared: account \(lbl($n)) is at "
        + ($ws | map("\(.name) \(.p | p0)") | join(", ")) + ".") as $clr
     | [$key, $msg, $clr] | join("\u001f") end' 2>/dev/null
 }
@@ -5966,6 +6466,7 @@ EOF
   [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || exit 0
   sid="$(printf '%s' "$input" | jq -r '.session_id // empty' | tr -cd 'A-Za-z0-9_-')"
   [ -n "$sid" ] || exit 0
+  _notice_turn "$sid"   # a prompt starts a new turn (one notice per turn)
   # The account changed since this session's last prompt (instant swap elsewhere,
   # /swap, auto-swap, cswap switch): tell it which of its artifacts stay behind.
   local acct now_slot now_email prev_slot af
@@ -5981,7 +6482,7 @@ EOF
   fi
   local aid rmsg
   aid="$(printf '%s' "$input" | jq -r '.agent_id // empty')"
-  if [ -z "$aid" ]; then rmsg="$(_route_note "$sid")"; [ -n "$rmsg" ] && printf '%s\n' "$rmsg"; fi
+  if [ -z "$aid" ]; then rmsg="$(_route_note "$sid")"; [ -n "$rmsg" ] && _notice_ok "$sid" "" limit && printf '%s\n' "$rmsg"; fi
   line="$(_budget_eval)" || exit 0
   [ -n "$line" ] || exit 0
   IFS=$'\x1f' read -r key msg clr <<EOF
@@ -5989,13 +6490,13 @@ $line
 EOF
   f="$CTX_DIR/$sid.budget"
   # Per-session state for sessions long gone is pruned as we go.
-  find "$CTX_DIR" -maxdepth 1 \( -name '*.budget' -o -name '*.rlwake' -o -name '*.retry' -o -name '*.loop' -o -name '*.acct' -o -name '*.ckpt' -o -name '*.mem' \) -mtime +7 -delete 2>/dev/null
+  find "$CTX_DIR" -maxdepth 1 \( -name '*.budget' -o -name '*.rlwake' -o -name '*.retry' -o -name '*.loop' -o -name '*.acct' -o -name '*.ckpt' -o -name '*.mem' -o -name '*.notice' \) -mtime +7 -delete 2>/dev/null
   prev="$(cat "$f" 2>/dev/null)"
   [ "$key" = "$prev" ] && exit 0
   if [ -n "$msg" ]; then
-    printf '%s\n' "$msg"
+    _notice_ok "$sid" "" limit; printf '%s\n' "$msg"
   elif [ -n "$prev" ] && printf '%s' "$prev" | grep -q '=[1-9]'; then
-    printf '%s\n' "$clr"
+    _notice_ok "$sid" "" limit; printf '%s\n' "$clr"
   fi
   mkdir -p "$CTX_DIR" && printf '%s\n' "$key" > "$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"
   exit 0
@@ -6270,7 +6771,7 @@ cmd_login() {
       --new) new=1;;
       --profile) profile_arg="${2:-}"; shift;;
       --profile=*) profile_arg="${1#--profile=}";;
-      -*) :;;
+      -*) echo "swap-guard login: unknown option: $1 (options: --new, --profile <Chrome profile>)" >&2; exit 2;;
       *) [ -z "$raw" ] && raw="$1";;
     esac
     shift
@@ -6776,9 +7277,15 @@ _route_note() { # shared per-session dedup across both hooks, independent of bud
   [ "$last" -gt 0 ] && [ $((now - last)) -lt 300 ] && return 0
   mkdir -p "$CTX_DIR" && printf '%s\n' "$now" > "$f" 2>/dev/null || return 0
   if [ "$key" = codex ]; then
-    printf '%s' 'overclaude: automatic Claude-first policy authorizes /handoff codex auto. Finish the current step and collect agent results first, then package the handoff and invoke overclaude-codex-continue. Respect pending packages and permission checks.'
+    printf '%s' 'overclaude (limit): automatic Claude-first policy authorizes /handoff codex auto. Finish the current step and collect agent results first, then package the handoff and invoke overclaude-codex-continue. Respect pending packages and permission checks.'
+  elif _auto_on; then
+    printf '%s' 'overclaude (limit): this Claude account is at 97% weekly usage and another has room. Finish the current step and collect agent results, then run swap-guard auto tick --threshold 97 to request the guarded account switch; respect its busy and preflight verdicts.'
   else
-    printf '%s' 'overclaude: this Claude account is at 97% weekly usage and another has room. Finish the current step and collect agent results, then run swap-guard auto tick --threshold 97 to request the guarded account switch; respect its busy and preflight verdicts.'
+    # Auto-swap is off: switching is the user's call (the swap skill's consent gate).
+    local alt
+    alt="$(printf '%s' "$decision" | jq -r '[.alternatives[]] | sort_by(.pct) | .[0].slot // empty')"
+    alt="$(_label_for "$alt")"
+    printf 'overclaude (limit): this Claude account is at 97%% weekly usage and %s has room. Auto-swap is off, so do not switch accounts yourself: at the next natural pause tell the user once and offer /swap %s; if they decline, drop it.' "$alt" "$alt"
   fi
 }
 
@@ -7122,6 +7629,7 @@ main() {
     whoami)        cmd_whoami "$@";;
     sessions)      cmd_sessions "$@";;
     preflight)     cmd_preflight "$@";;
+    switch)        cmd_switch "$@";;
     path)          cmd_path "$@";;
     flag)          cmd_flag "$@";;
     status)        cmd_status "$@";;
@@ -7168,7 +7676,9 @@ main() {
     route-guard)   cmd_route_guard "$@";;
     spend)         cmd_spend "$@";;
     schedule-kill) cmd_schedule_kill "$@";;
-    *) usage;;
+    help|-h|--help) usage_text; exit 0;;
+    "") usage;;
+    *) printf 'swap-guard: unknown command: %s\nRun swap-guard help to see the commands.\n' "$sub" >&2; exit 2;;
   esac
 }
 

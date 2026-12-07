@@ -261,11 +261,11 @@ struct ResetDot: View {
     var body: some View {
         if kind == .fable {
             RoundedRectangle(cornerRadius: 1.5).strokeBorder(color, lineWidth: 2)
-                .background(RoundedRectangle(cornerRadius: 1.5).fill(Color.white))
+                .background(RoundedRectangle(cornerRadius: 1.5).fill(DS.card))
                 .frame(width: 8, height: 8).rotationEffect(.degrees(45))
         } else {
             Circle().strokeBorder(color, lineWidth: 2)
-                .background(Circle().fill(kind == .coupon ? Color.white : color))
+                .background(Circle().fill(kind == .coupon ? DS.card : color))
                 .frame(width: 9, height: 9)
         }
     }
@@ -442,10 +442,10 @@ struct HeatGrid: View {
 
     static func color(_ f: Double) -> Color {
         if f <= 0 { return DS.row }
-        if f < 0.15 { return Color(hex: 0xD3EEFC) }
-        if f < 0.4 { return Color(hex: 0x9FD8F8) }
-        if f < 0.7 { return Color(hex: 0x5CBCF0) }
-        return Color(hex: 0x2F86B8)
+        if f < 0.15 { return DS.heat[0] }
+        if f < 0.4 { return DS.heat[1] }
+        if f < 0.7 { return DS.heat[2] }
+        return DS.heat[3]
     }
 }
 

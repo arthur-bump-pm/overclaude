@@ -31,7 +31,8 @@ assert_contains "$l3" "↳ work [1]" "other-account line present"
 assert_absent "$l3" "5h" "no 5h window (empty block) -> 5h left out of the other-account line"
 assert_contains "$l3" "↳ work [1] week 0%" "no column shift after dropping 5h"
 assert_contains "$l3" "week 0%" "passed reset on inactive account shows 0%"
-assert_contains "$l3" "⚠ relogin" "dead token flagged"
+assert_contains "$l3" "⚠ needs login" "dead token flagged (U34/Top-15 #12 wording)"
+assert_absent "$l3" "⚠ relogin" "not the old jargon"
 assert_contains "$l3" "(2h 0m old)" "staleness marker"
 assert_eq "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" "3" "three lines with two accounts"
 
@@ -39,7 +40,17 @@ assert_eq "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" "3" "three lines with tw
 write_seq 1
 l3=$(echo '{}' | bash "$SL" | strip_ansi | sed -n 3p)
 assert_contains "$l3" "↳ personal [2] 5h 11% · week 41% · Fable 34% ↻ " "healthy other account renders fully"
-assert_absent "$l3" "relogin" "healthy account not flagged"
+assert_absent "$l3" "needs login" "healthy account not flagged"
+# An account without a Fable bucket leaves Fable out (no "Fable n/a", no dangling "·").
+jq '.accounts["2"].lastGood.scoped = []' "$HOME/.claude-swap-backup/cache/usage.json" > "$HOME/u.json"
+l3=$(echo '{}' | SWAP_USAGE_JSON="$HOME/u.json" bash "$SL" | strip_ansi | sed -n 3p)
+assert_contains "$l3" "↳ personal [2] 5h 11% · week 41% ↻ " "U34: no Fable bucket: Fable left out"
+assert_absent "$l3" "Fable" "U34: no 'Fable n/a'"
+# The active account without a Fable bucket: line 2 leaves the Fable bar out too.
+jq '.accounts["1"].lastGood.scoped = []' "$HOME/.claude-swap-backup/cache/usage.json" > "$HOME/u.json"
+l2=$(echo '{}' | SWAP_USAGE_JSON="$HOME/u.json" bash "$SL" | strip_ansi | sed -n 2p)
+assert_absent "$l2" "Fable" "U34: line 2 has no Fable bar when the account has no Fable bucket"
+assert_contains "$l2" "week [" "control: the week bar stays"
 l1=$(echo '{}' | bash "$SL" | strip_ansi | sed -n 1p)
 assert_contains "$l1" "↻ week reset — refreshing" "active account with passed reset"
 
@@ -101,10 +112,27 @@ cat > "$HOME/.claude-swap-backup/cache/usage.json" <<EOF2
 {"accounts":{"1":{"fetchedAt":$(( $(date +%s) - 200 )),"lastGood":{"seven_day":{"pct":98,"resets_at":"$(iso_in 86400)"}}},"2":{"fetchedAt":$(date +%s),"lastGood":{"seven_day":{"pct":99,"resets_at":"$(iso_in 86400)"}}}}}
 EOF2
 PATH="$HOME/refresh-bin:$PATH" SWAP_GUARD_CMD="$SG" SWAP_NO_REFRESH= bash "$SL" <<<'{}' >/dev/null
-for i in 1 2 3 4 5 6 7 8 9 10; do [ -f "$HOME/status-refresh-calls" ] && break; sleep 0.1; done
+for i in $(seq 100); do [ -f "$HOME/status-refresh-calls" ] && break; sleep 0.1; done
 assert_eq "$(cat "$HOME/status-refresh-calls" 2>/dev/null)" "list --json" "stale sibling triggers a normal refresh despite fresh cache mtime"
 PATH="$HOME/refresh-bin:$PATH" SWAP_GUARD_CMD="$SG" SWAP_NO_REFRESH= bash "$SL" <<<'{}' >/dev/null
 assert_eq "$(wc -l < "$HOME/status-refresh-calls" | tr -d ' ')" 1 "repeated statuslines share the refresh debounce"
+# Within 20 s of the stamp swap-guard isn't even started; past it (or a stamp from the
+# future, or none) it is.
+cat > "$HOME/refresh-bin/sg-spy" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >> "$HOME/sg-spy-calls"
+STUB
+chmod +x "$HOME/refresh-bin/sg-spy"
+spy() { SWAP_GUARD_CMD="$HOME/refresh-bin/sg-spy" SWAP_NO_REFRESH= bash "$SL" <<<'{}' >/dev/null; { wc -l < "$HOME/sg-spy-calls"; } 2>/dev/null | tr -d ' '; }
+stamp="$HOME/.claude-swap-backup/cache/.usage-refresh.at"
+date +%s > "$stamp"
+assert_eq "$(spy)" "" "fresh refresh stamp: swap-guard not started"
+echo $(( $(date +%s) - 25 )) > "$stamp"
+assert_eq "$(spy)" "1" "stamp over 20 s old: swap-guard asked"
+echo $(( $(date +%s) + 500 )) > "$stamp"
+assert_eq "$(spy)" "2" "stamp from the future: swap-guard asked"
+rm -f "$stamp"
+assert_eq "$(spy)" "3" "no stamp: swap-guard asked"
 # Auto-compact window: a session started with --autocompact N gets its handoff offers
 # measured against N, not the model's full window (domo s0-dewiwin, 6 Nov).
 ctxj() { printf '{"session_id":"acw1","model":{"id":"m"},"context_window":{"used_percentage":%s,"context_window_size":1000000,"total_input_tokens":%s,"current_usage":{"input_tokens":4,"cache_creation_input_tokens":1000,"cache_read_input_tokens":%s}}}' "$1" "$2" "$(( $2 - 1004 ))"; }

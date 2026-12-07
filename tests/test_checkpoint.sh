@@ -78,5 +78,13 @@ hook s30 >/dev/null 2>&1
 assert_eq "$(hook s30 2>/dev/null)" "" "an unwritable state dir → silent, never a note on every call"
 chmod 755 "$B/ctx"
 
+# A tool's large output (over 32 KB, read by jq, not bash patterns): the same ids, and
+# an "agent_id" inside the tool's own output never makes the main agent a subagent.
+big="$(head -c 60000 /dev/zero | tr '\0' 'x')"
+usage 40 97 30
+out="$(jq -cn --arg b "$big" '{session_id:"bigs", tool_name:"Read", tool_input:{file_path:"/x"}, tool_response:{content:$b, agent_id:"inner"}}' | "$SG" checkpoint --hook)"
+assert_contains "$(printf '%s' "$out" | jq -r .hookSpecificOutput.additionalContext)" "session ID: bigs" "large input: main agent note with its session id"
+out="$(jq -cn --arg b "$big" '{session_id:"bigs", agent_id:"sub9", tool_name:"Read", tool_input:{}, tool_response:{content:$b}}' | "$SG" checkpoint --hook)"
+assert_contains "$(printf '%s' "$out" | jq -r .hookSpecificOutput.additionalContext)" "You are a subagent" "large input: subagent id read too"
 rm -rf "$HOME"
 finish

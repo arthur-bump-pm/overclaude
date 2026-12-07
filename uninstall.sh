@@ -117,10 +117,12 @@ echo
 # 2. CLAUDE.md — remove the @ULTRACODE.md import line older versions added.
 # ---------------------------------------------------------------------------
 echo "-- CLAUDE.md --"
-if [ -f "$CLAUDE_MD" ] && grep -qxF '@ULTRACODE.md' "$CLAUDE_MD"; then
+# Same rule as install.sh: a line that is @ULTRACODE.md once surrounding whitespace
+# (spaces, tabs, a CRLF's \r) is stripped.
+if [ -f "$CLAUDE_MD" ] && LC_ALL=C grep -qE $'^[ \t\r\v\f]*@ULTRACODE\\.md[ \t\r\v\f]*$' "$CLAUDE_MD"; then
   b=$(backup_file "$CLAUDE_MD")
-  # Delete only exact-match lines "@ULTRACODE.md".
-  awk '$0 != "@ULTRACODE.md"' "$CLAUDE_MD" >"$CLAUDE_MD.tmp-$EPOCH" \
+  # Delete only those lines; every other line is kept byte for byte.
+  LC_ALL=C awk '{ l = $0; gsub(/^[ \t\r\v\f]+|[ \t\r\v\f]+$/, "", l) } l != "@ULTRACODE.md"' "$CLAUDE_MD" >"$CLAUDE_MD.tmp-$EPOCH" \
     && cat "$CLAUDE_MD.tmp-$EPOCH" >"$CLAUDE_MD" && rm -f "$CLAUDE_MD.tmp-$EPOCH" \
     && note_did "removed @ULTRACODE.md line from $CLAUDE_MD (backup: $b)" \
     || note_warn "could not edit $CLAUDE_MD"
@@ -226,8 +228,18 @@ echo "  skipped:  ${#SKIPPED[@]}"
 echo "  warnings: ${#WARNED[@]}"
 echo
 echo "NOTE: runtime state under ~/.claude-swap-backup/ was left in place (user data)."
-echo "      To remove it as well, run:  rm -rf ~/.claude-swap-backup"
+echo "      It also holds cswap's account list (slots and names; the logins are in the keychain)."
+echo "      To remove it as well, run:  rm -rf ~/.claude-swap-backup   (cswap then forgets every account)"
 echo "      One-year tokens from 'swap-guard token add' stay in the keychain (service overclaude-token);"
 echo "      revoke them on claude.ai and remove them with:  security delete-generic-password -s overclaude-token -a <label>"
 echo "      Timestamped .bak-$EPOCH backups of edited files were kept alongside them."
+# The menu bar app polls swap-guard, which is gone now.
+for app in "/Applications/Huddle.app" "$HOME/Applications/Huddle.app"; do
+  if [ -d "$app" ]; then
+    echo "      Huddle (the menu bar app) is still installed at $app: quit it, remove it from"
+    echo "      System Settings > General > Login Items, then move it to the Trash."
+  fi
+done
+echo "      Last step, the packages themselves:  pipx uninstall overclaude   and   pipx uninstall claude-swap"
+echo "      (installed with uv instead? uv tool uninstall overclaude   and   uv tool uninstall claude-swap)"
 echo "Done."

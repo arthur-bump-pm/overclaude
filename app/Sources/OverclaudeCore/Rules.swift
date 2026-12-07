@@ -12,20 +12,24 @@ public struct Suggestion: Equatable, Sendable {
 public enum Rules {
     public static let loginSoon: TimeInterval = 3 * 86400
 
-    /// % left on an account's week (100 − used), or Codex's binding window.
+    /// % left on an account's week (100 − used), or Codex's binding window; always
+    /// 0–100 (a reading over 100% used is no room, not negative room).
     public static func room(_ u: UsageEntry) -> Double? {
-        if let r = u.room { return r }
-        if u.usesWindows, let p = u.codexWindow?.pct { return max(0, 100 - p) }
-        if let p = u.sevenDay?.pct { return max(0, 100 - p) }
-        return nil
+        let r: Double
+        if let v = u.room { r = v }
+        else if u.usesWindows, let p = u.codexWindow?.pct { r = 100 - p }
+        else if let p = u.sevenDay?.pct { r = 100 - p }
+        else { return nil }
+        return min(100, max(0, r))
     }
 
     /// The earliest login end for an account across the Macs that hold it.
-    public static func loginEnds(_ email: String?, in s: FleetStatus) -> (date: Date, mac: String)? {
+    /// `org`: the account's organization (two slots can share an email); nil matches by email.
+    public static func loginEnds(_ email: String?, org: String? = nil, in s: FleetStatus) -> (date: Date, mac: String)? {
         guard let email else { return nil }
         var best: (Date, String)?
         for m in s.allMacs {
-            for a in m.accounts ?? [] where (a.email ?? "").lowercased() == email.lowercased() {
+            for a in m.accounts ?? [] where AccountKey.same(a.email, a.organizationUuid, email, org) {
                 if let d = a.loginExpiresAt?.date, best == nil || d < best!.0 { best = (d, m.displayName) }
             }
         }
@@ -33,11 +37,11 @@ public enum Rules {
     }
 
     /// Dead on some Mac: relogin_required there, or its login has ended.
-    public static func deadOn(_ email: String?, in s: FleetStatus, now: Date) -> [String] {
+    public static func deadOn(_ email: String?, org: String? = nil, in s: FleetStatus, now: Date) -> [String] {
         guard let email else { return [] }
         return s.allMacs.compactMap { m in
             let hit = (m.accounts ?? []).contains { a in
-                (a.email ?? "").lowercased() == email.lowercased()
+                AccountKey.same(a.email, a.organizationUuid, email, org)
                     && (a.status == "relogin_required" || (a.loginExpiresAt.map { $0.date <= now } ?? false))
             }
             return hit ? m.displayName : nil
@@ -50,10 +54,10 @@ public enum Rules {
             return u.limitReached == true ? .sleepy : .happy
         }
         if let r = room(u), r <= 1 { return .sleepy }
-        if !deadOn(u.email, in: s, now: now).isEmpty { return .worried }
+        if !deadOn(u.email, org: u.organizationUuid, in: s, now: now).isEmpty { return .worried }
         let onMacs = !s.macs(on: u.alias).isEmpty
         if onMacs && u.sevenDay?.willLastToReset == false { return .worried }
-        if let end = loginEnds(u.email, in: s), end.date.timeIntervalSince(now) < loginSoon { return .worried }
+        if let end = loginEnds(u.email, org: u.organizationUuid, in: s), end.date.timeIntervalSince(now) < loginSoon { return .worried }
         return .happy
     }
 
@@ -70,7 +74,7 @@ public enum Rules {
             let wontLast = u.sevenDay?.willLastToReset == false
             guard capped || wontLast else { continue }
             let out = u.sevenDay?.projectedExhaustionAt?.date ?? now
-            let toRoom = s.usage(alias: to).flatMap(room).map { "used only \(Int((100 - $0).rounded()))%" } ?? "room"
+            let toRoom = s.usage(alias: to).flatMap(room).map { "used only \(Fmt.int((100 - $0).rounded()))%" } ?? "room"
             let why: String
             if capped {
                 why = "\(from) is out until \(Fmt.when(u.sevenDay?.resetsAt?.date, now: now)). \(to) has \(toRoom)."
@@ -94,7 +98,7 @@ public enum Rules {
 
     public static func advice(_ s: FleetStatus, now: Date) -> Advice? {
         guard let here = s.thisMac, let cur = here.activeAlias.flatMap({ s.usage(alias: $0) }), !cur.usesWindows else { return nil }
-        let deadHere = deadOn(cur.email, in: s, now: now).contains(here.displayName)
+        let deadHere = deadOn(cur.email, org: cur.organizationUuid, in: s, now: now).contains(here.displayName)
         let fine = (room(cur) ?? 100) > 1 && cur.sevenDay?.willLastToReset != false && !deadHere
         if fine { return Advice(kind: .stay, alias: cur.alias, left: room(cur), resets: cur.sevenDay?.resetsAt?.date) }
         let sug = suggestion(s, now: now).flatMap { $0.moveTarget == here.moveTarget ? $0.to : nil }
@@ -128,7 +132,7 @@ public enum Rules {
         for m in s.allMacs {
             for a in m.accounts ?? [] {
                 guard let u = s.accounts.first(where: { u in
-                    (u.email != nil && (a.email ?? "").lowercased() == (u.email ?? "").lowercased()) || (u.email == nil && a.alias == u.alias)
+                    (u.email != nil && a.isAccount(u)) || (u.email == nil && a.alias == u.alias)
                 }) else { continue }
                 let ends = a.loginExpiresAt?.date
                 let dead = a.status == "relogin_required" || (ends.map { $0 <= now } ?? false)
@@ -187,22 +191,36 @@ public enum Fmt {
     /// "40 s", "3 min", "2 h", "4 d".
     public static func age(_ seconds: Double) -> String {
         let s = max(0, seconds)
-        if s < 60 { return "\(Int(s)) s" }
-        if s < 3600 { return "\(Int(s / 60)) min" }
-        if s < 86400 { return "\(Int(s / 3600)) h" }
-        return "\(Int(s / 86400)) d"
+        if s < 60 { return "\(int(s)) s" }
+        if s < 3600 { return "\(int(s / 60)) min" }
+        if s < 86400 { return "\(int(s / 3600)) h" }
+        return "\(int(s / 86400)) d"
     }
 
     /// "11 days", "20 h".
     public static func left(_ seconds: Double) -> String {
-        if seconds >= 2 * 86400 { return "\(Int(seconds / 86400)) days" }
-        return "\(max(0, Int(seconds / 3600))) h"
+        if seconds >= 2 * 86400 { return "\(int(seconds / 86400)) days" }
+        return "\(max(0, int(seconds / 3600))) h"
     }
 
-    /// Dollars, the same on every tab: "$842", "$4.3k".
+    /// Dollars, the same on every tab: "$842", "$4.3k", "$1.2M". The unit is picked
+    /// after rounding, so $999.70 reads "$1.0k", never "$1000".
     public static func money(_ v: Double?) -> String {
-        guard let v else { return "–" }
-        return v >= 1000 ? String(format: "$%.1fk", v / 1000) : String(format: "$%.0f", v)
+        guard let v, v.isFinite else { return "–" }
+        if v < 0 { let s = money(-v); return s == "$0" ? s : "-" + s }
+        let whole = String(format: "%.0f", v + 0)   // + 0: -0 reads "$0"
+        if (Double(whole) ?? 0) < 1000 { return "$" + whole }
+        return "$" + scaled(v, [(1e3, "k"), (1e6, "M"), (1e9, "B")])
+    }
+
+    /// `v` (≥ 1000) with one decimal in the smallest unit whose figure stays under 1000
+    /// once rounded; the last unit takes everything above.
+    static func scaled(_ v: Double, _ units: [(Double, String)]) -> String {
+        for (i, (size, unit)) in units.enumerated() {
+            let f = String(format: "%.1f", v / size)
+            if (Double(f) ?? 0) < 1000 || i == units.count - 1 { return f + unit }
+        }
+        return ""
     }
 
     /// "1 Mac", "3 Macs".
@@ -222,5 +240,14 @@ public enum Fmt {
         names.count > 2 ? "\(names.count) accounts" : names.joined(separator: "+")
     }
 
-    public static func pct(_ v: Double?) -> String { v.map { "\(Int($0.rounded()))%" } ?? "?" }
+    /// A Double as a whole number for display, truncated like Int(_:) but never
+    /// trapping: NaN reads 0 and values past Int's range clamp to it.
+    static func int(_ v: Double) -> Int {
+        if v.isNaN { return 0 }
+        if v >= Double(Int.max) { return Int.max }   // 2^63: Int(2^63) itself traps
+        if v <= Double(Int.min) { return Int.min }
+        return Int(v)
+    }
+
+    public static func pct(_ v: Double?) -> String { v.map { "\(int($0.rounded()))%" } ?? "?" }
 }

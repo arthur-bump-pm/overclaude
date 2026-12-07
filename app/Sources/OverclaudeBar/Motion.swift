@@ -160,7 +160,7 @@ private struct Shimmer: ViewModifier {
         content
             .overlay(
                 GeometryReader { g in
-                    LinearGradient(colors: [.clear, .white.opacity(0.7), .clear], startPoint: .leading, endPoint: .trailing)
+                    LinearGradient(colors: [.clear, DS.shimmer, .clear], startPoint: .leading, endPoint: .trailing)
                         .frame(width: g.size.width * 0.45)
                         .offset(x: phase * g.size.width * 1.5)
                 }
@@ -185,7 +185,7 @@ struct Segmented<T: Hashable>: View {
     var look: Look = .dark
     var height: CGFloat = 24
     var fontSize: CGFloat = 11.5
-    var track: Color = .white
+    var track: Color = DS.card
     var onChange: ((T) -> Void)? = nil
     @Namespace private var ns
     /// The choice under the pointer: a soft pill glides to it.
@@ -213,7 +213,7 @@ struct Segmented<T: Hashable>: View {
                         .background {
                             if on {
                                 Capsule()
-                                    .fill(look == .dark ? DS.button : Color.white)
+                                    .fill(look == .dark ? DS.button : DS.raised)
                                     .shadow(color: .black.opacity(look == .light ? 0.09 : 0), radius: 2, y: 1)
                                     .matchedGeometryEffect(id: "pill", in: ns)
                             }

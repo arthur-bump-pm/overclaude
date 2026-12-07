@@ -23,6 +23,12 @@ struct PanelView: View {
                         undoBanner(u).padding(.horizontal, 10).padding(.top, 8)
                             .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
                             .zIndex(1)
+                    } else if let r = model.pendingMove, r.origin == .panel {
+                        // From the request, not the suggestion: a refresh can change that
+                        // while the confirm is open.
+                        confirmCard(r).padding(.horizontal, 10).padding(.top, 8)
+                            .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
+                            .zIndex(1)
                     } else if let sug = model.suggestion {
                         suggestionCard(sug).padding(.horizontal, 10).padding(.top, 8)
                             .transition(.opacity.combined(with: .move(edge: .top)))
@@ -36,6 +42,7 @@ struct PanelView: View {
                 }
                 .animation(Motion.soft, value: model.undo?.mac)
                 .animation(Motion.soft, value: model.suggestion?.to)
+                .animation(Motion.soft, value: model.pendingMove)
                 .animation(Motion.soft, value: model.toast)
                 if let h = maxHeight {
                     ScrollView(.vertical, showsIndicators: false) { accounts(s) }.frame(height: h)
@@ -66,7 +73,7 @@ struct PanelView: View {
         .clipShape(RoundedRectangle(cornerRadius: DS.radiusInner, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: DS.radiusInner, style: .continuous).strokeBorder(DS.line))
         .foregroundStyle(DS.ink)
-        .environment(\.colorScheme, .light)
+        // No forced appearance: the panel follows the system, light or dark (U37).
     }
 
     private func mood(_ u: UsageEntry) -> Mood {
@@ -170,7 +177,7 @@ struct PanelView: View {
         .padding(.leading, 12).padding(.trailing, 7).padding(.vertical, 7)
         // The tint sits under the text and the Renew button: as an overlay it washed
         // them and, being a filled shape, took their clicks.
-        .background(RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous).fill(.white)
+        .background(RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous).fill(DS.card)
             .overlay(RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous).fill(color.opacity(0.07))))
         .overlay(RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous).strokeBorder(color.opacity(0.25)))
     }
@@ -178,7 +185,7 @@ struct PanelView: View {
     /// One short line on how an account is doing, with its colour.
     private func status(_ a: UsageEntry, _ s: FleetStatus) -> (text: String, color: Color) {
         let now = model.now
-        let dead = Rules.deadOn(a.email, in: s, now: now)
+        let dead = Rules.deadOn(a.email, org: a.organizationUuid, in: s, now: now)
         if dead.contains(where: { $0 == s.thisMac?.displayName }) { return ("Needs a login", DS.bad) }
         if let r = Rules.room(a), r <= 1 { return ("Used up until \(Fmt.when(a.sevenDay?.resetsAt?.date, now: now))", DS.bad) }
         if a.sevenDay?.willLastToReset == false, let out = a.sevenDay?.projectedExhaustionAt?.date {
@@ -205,24 +212,81 @@ struct PanelView: View {
             }
             Spacer(minLength: 4)
             Button {
-                // The same confirm card as the Accounts page, never a move straight from here.
-                model.askSuggested(s)
-                openDashboard()
+                // Confirmed right here (U36), with the Accounts page's check and switch.
+                animate(Motion.soft) { model.askSuggestedInPanel(s) }
             } label: {
                 Group {
                     if model.moving != nil { Spinner(size: 12, tint: .white) }
-                    else { Text("Move…").font(DS.font(12, .heavy)) }
+                    else { Text(s.moveTarget == "local" ? "Switch…" : "Move…").font(DS.font(12, .heavy)) }
                 }
-                .frame(width: 58, height: 26)
+                .frame(width: 64, height: 26)
                 .background(Capsule().fill(DS.button))
                 .foregroundStyle(.white)
             }
             .buttonStyle(.press)
             .disabled(model.moving != nil || model.pendingMove != nil)
-            .help("Opens the confirm card on the Accounts page")
+            .help("Asks once here, then switches")
         }
         .padding(9)
-        .background(RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous).fill(DS.tint(model.character(s.to))))
+        .background(RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous).fill(DS.wash(model.character(s.to))))
+    }
+
+    /// The suggestion card opened into its one confirm: the question, what it moves,
+    /// the check's word when it isn't a plain yes, and Cancel / Switch. The check, the
+    /// refusals and the switch are the Accounts page's own (MoveCheck, askMove, confirmMove).
+    private func confirmCard(_ r: MoveRequest) -> some View {
+        let p = MoveCheck.prompt(r)
+        let week = model.status?.usage(alias: r.to).flatMap { MoveCheck.weekWarning($0, now: model.now) }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 9) {
+                Face(character: model.character(r.to), mood: .happy, size: 26)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(p.question).font(DS.font(12.5, .bold)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    if !r.refused { Text(p.moves).font(DS.font(10.5, .medium)).foregroundStyle(DS.muted) }
+                }
+                Spacer(minLength: 0)
+            }
+            // A plain yes on this Mac needs no line; another Mac's yes is from its last
+            // reading, which the line says.
+            if r.tone != .ok || !r.isThisMac {
+                HStack(alignment: .top, spacing: 6) {
+                    if r.tone == .checking { Spinner(size: 10).padding(.top, 1) }
+                    else { Image(systemName: r.tone.icon).font(.system(size: 10.5)).foregroundStyle(r.tone.color).padding(.top, 1) }
+                    Text(r.tone == .checking ? (r.isThisMac ? "Checking this Mac…" : "Checking…") : (r.detail ?? ""))
+                        .font(DS.font(10.5, .semibold))
+                        .foregroundStyle(r.tone == .checking ? DS.muted : r.tone == .refused ? DS.bad : DS.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if let week {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10.5)).foregroundStyle(DS.warn).padding(.top, 1)
+                    Text(week).font(DS.font(10.5, .semibold)).foregroundStyle(DS.warn).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            HStack(spacing: 6) {
+                Spacer(minLength: 0)
+                SmallButton("Cancel") { animate(Motion.soft) { model.cancelMove(origin: .panel) } }
+                    .disabled(r.running).opacity(r.running ? 0.5 : 1)
+                if !r.refused {
+                    Button { model.confirmMove() } label: {
+                        HStack(spacing: 5) {
+                            if r.running { Spinner(size: 10, tint: .white) }
+                            Text(r.running ? "Switching…" : r.verb).font(DS.font(12, .heavy))
+                        }
+                        .padding(.horizontal, 14).frame(height: 26)
+                        .background(Capsule().fill(DS.button))
+                        .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.press)
+                    .disabled(!r.canConfirm)
+                    .opacity(r.verdict == nil ? 0.5 : 1)
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+        .padding(9)
+        .background(RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous).fill(DS.wash(model.character(r.to))))
     }
 
     private func undoBanner(_ u: UndoRecord) -> some View {
@@ -231,7 +295,7 @@ struct PanelView: View {
             Image(systemName: "checkmark.circle.fill").foregroundStyle(DS.good)
             VStack(alignment: .leading, spacing: 1) {
                 Text("\(u.mac) moved to \(u.to)").font(DS.font(12.5, .bold)).lineLimit(1)
-                Text("From each session's next message").font(DS.font(10.5, .medium)).foregroundStyle(DS.muted)
+                Text("Sessions pick it up on their next message").font(DS.font(10.5, .medium)).foregroundStyle(DS.muted)
             }
             Spacer(minLength: 4)
             Button {
@@ -240,7 +304,7 @@ struct PanelView: View {
                 Text("Undo \(Int(left) / 60):\(String(format: "%02d", Int(left) % 60))")
                     .font(DS.font(11.5, .heavy)).monospacedDigit()
                     .padding(.horizontal, 10).frame(height: 26)
-                    .background(Capsule().fill(.white)).overlay(Capsule().strokeBorder(DS.line))
+                    .background(Capsule().fill(DS.card)).overlay(Capsule().strokeBorder(DS.line))
                     .contentTransition(.numericText(countsDown: true))
             }.buttonStyle(.press).disabled(model.moving != nil)
         }
@@ -362,7 +426,7 @@ struct PanelView: View {
             if let r = Rules.room(u), r <= 1 { return ("Back \(Fmt.when(u.resetsAt, now: now))", DS.muted) }
             return (u.resetsAt.map { "Resets \(Fmt.when($0, now: now))" } ?? "Reset unknown", DS.muted)
         }
-        if !Rules.deadOn(u.email, in: s, now: now).isEmpty { return ("Needs a login", DS.bad) }
+        if !Rules.deadOn(u.email, org: u.organizationUuid, in: s, now: now).isEmpty { return ("Needs a login", DS.bad) }
         if let r = Rules.room(u), r <= 1 { return ("Back \(Fmt.when(u.sevenDay?.resetsAt?.date, now: now))", DS.muted) }
         if u.sevenDay?.willLastToReset == false, let o = u.sevenDay?.projectedExhaustionAt?.date, !macs.isEmpty {
             return ("Out \(Fmt.when(o, now: now))", DS.bad)
@@ -378,14 +442,14 @@ struct PanelView: View {
         var ok = true
         var detail = ""
         if let s {
-            let dead = s.accounts.flatMap { u in Rules.deadOn(u.email, in: s, now: now).map { "\(u.alias) on \($0)" } }
+            let dead = s.accounts.flatMap { u in Rules.deadOn(u.email, org: u.organizationUuid, in: s, now: now).map { "\(u.alias) on \($0)" } }
             let online = s.allMacs.filter { $0.online == true }.count
             let wrong = Rules.wrongLogins(s)
             ok = dead.isEmpty && wrong.isEmpty
             line = !dead.isEmpty ? "Needs a login: \(dead.joined(separator: ", "))"
                 : !wrong.isEmpty ? "\(wrong[0].mac) isn't really on \(wrong[0].alias)"
                 : "\(online)/\(s.allMacs.count) Macs answering"
-            let next = s.accounts.compactMap { u in Rules.loginEnds(u.email, in: s).map { (u.alias, $0.date) } }
+            let next = s.accounts.compactMap { u in Rules.loginEnds(u.email, org: u.organizationUuid, in: s).map { (u.alias, $0.date) } }
                 .filter { $0.1 > now }.min { $0.1 < $1.1 }
             detail = wrong.map { "\($0.mac) says \($0.alias), but its live login reads another account: a switch there didn't reach its keychain. Switch it on that Mac, or Move it again once that Mac is updated.\n" }.joined()
                 + (next.map { "Next login end: \($0.0) \(Fmt.day($0.1))\n" } ?? "") + "Data: " + s.allMacs.map { m in

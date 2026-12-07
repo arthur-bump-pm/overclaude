@@ -64,8 +64,25 @@ T=0
 for t in "$T1" "$T2" "$T3"; do
     [ "$pct" -ge "$t" ] && T=$t
 done
-if [ "$T" -gt "$fired" ]; then
-    printf '%s\n' "[context-watch] Context is at ${pct}%. After fully completing the user's current request, tell them context is filling up and OFFER /handoff to continue in a fresh session. Do NOT invoke the handoff skill yourself unless the user explicitly accepts in their own message — an offer you made is not acceptance. If they decline or ignore the offer, drop the subject; this notice will re-appear at the next threshold."
+# One notice per turn (swap-guard's _notice_drop, inlined: no extra process): if a
+# more urgent notice (limit, memory) was just injected, this one waits — `fired` stays
+# put, so it comes on the next prompt. Only records from the last few seconds count:
+# this hook runs beside the budget hook, which starts the turn's record file, and
+# usually finishes first, so older lines are the previous turn's.
+notice="$CTX_DIR/$session_id.notice"
+held=0
+if [ "$T" -gt "$fired" ] && [ -f "$notice" ]; then
+    now="$(date +%s)"
+    while read -r t w x; do
+        case "$t" in ''|*[!0-9]*) continue ;; esac
+        if [ "$w" = turn ]; then held=0; continue; fi
+        [ "${x:--}" = "-" ] && [ $(( now - t )) -le 5 ] || continue
+        case "$w" in limit|memory) held=1 ;; esac
+    done < "$notice"
+fi
+if [ "$T" -gt "$fired" ] && [ "$held" -eq 0 ]; then
+    printf '%s\n' "overclaude (context): Context is at ${pct}% of the auto-compact window. After fully completing the user's current request, tell them and OFFER /handoff to continue in a fresh session. Start it only if they accept in their own message; an offer you made is not acceptance. If they decline, drop it until the next threshold."
+    { mkdir -p "$CTX_DIR" && printf '%s context -\n' "$(date +%s)" >> "$notice"; } 2>/dev/null
     fired=$T
     changed=1
 fi

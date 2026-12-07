@@ -207,7 +207,7 @@ assert not (home/'.local/bin/overclaude-codex-continue').exists()
 assert json.loads((journal/'journal.json').read_text())['state']=='rolled_back'
 
 # A finished journal from an older kit that managed one file fewer does not block the
-# next install; an unfinished one still does (it must cover every file to roll back).
+# next install; an unfinished one still does, until it is recovered (test_reg_install_recover.sh).
 home = newhome('older-kit'); assert invoke(home,['apply','--version','test']) == 0
 rootdir=home/'.claude-swap-backup/install-transactions'; journal=next(p for p in rootdir.iterdir() if p.is_dir())
 manifest=json.loads((journal/'journal.json').read_text()); manifest['entries']=manifest['entries'][1:]; (journal/'journal.json').write_text(json.dumps(manifest))
@@ -227,6 +227,12 @@ assert invoke(home,['recover','--transaction','../../outside']) != 0
 with open(rootdir/'.lock','r+') as lock:
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     assert invoke(home,['list']) != 0
+# Empty or whitespace-only settings.json reads as {} and installs (D1: the
+# keep-the-formatting check used to json.loads it and abort the install).
+for n, blank in enumerate([b'', b'\n', b'  \n\t\n']):
+    home = newhome('blank-settings-' + str(n)); (home/'.claude/settings.json').write_bytes(blank)
+    assert invoke(home,['apply','--version','test']) == 0, blank
+    assert json.loads((home/'.claude/settings.json').read_bytes()).get('hooks'), blank
 print('test_install_transaction.sh: recovery, conflicts, symlinks, locking, and validation passed')
 PY
 rc=$?

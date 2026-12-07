@@ -319,7 +319,7 @@ struct HistoryView: View {
         // where the week readings (kept since overclaude 1.11) start later; the part
         // before the first reading is shaded and says so.
         let end = model.now
-        return QuotaChart(accts: ins.weeklyAccounts, start: end.addingTimeInterval(-Double(ins.days) * 86400), end: end,
+        return QuotaChart(accts: ins.weeklyAccounts, start: QuotaStats.start(days: ins.days, before: end), end: end,
                           days: ins.days, height: width < 600 ? 180 : 240, color: color,
                           label: { a in
                               let account = a.chartAccount ?? a.alias

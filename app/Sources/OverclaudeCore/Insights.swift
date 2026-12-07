@@ -207,12 +207,22 @@ public struct Insights: Decodable, Sendable {
         var prev: Point?
         for p in series {
             if let q = prev, let a = q.w, let b = p.w, a - b >= 10 {
+                // Same day boundary as `weekRolled`; a date moved back a day or more counts too.
                 let early = q.r != nil && p.r != nil && abs((q.r ?? 0) - (p.r ?? 0)) < 86_400
                 out.append(Drop(at: p.date, from: a, to: b, early: early))
             }
             if p.w != nil { prev = p }
         }
         return out
+    }
+
+    /// Whether the week rolled over between two readings, by their reset dates: the date
+    /// moved on by a day or more (nil when either reading has none). The quota stats use
+    /// it; `drops` uses the same one-day boundary, but also marks a fall whose date moved
+    /// back a day or more (an old reading after a new one) as weekly, as before.
+    public static func weekRolled(from q: Point, to p: Point) -> Bool? {
+        guard let qr = q.r, let pr = p.r else { return nil }
+        return pr - qr >= 86_400
     }
 
     public static func decode(_ data: Data) throws -> Insights {
@@ -225,8 +235,11 @@ public struct Insights: Decodable, Sendable {
         var g = Array(repeating: Array(repeating: 0.0, count: 24), count: 7)
         for h in hours ?? [] where mac == nil || h.mac == mac {
             for c in h.cells ?? [] {
-                let day = ((c.k / 24) + 3) % 7       // Thursday → 3
-                g[day][c.k % 24] += c.usd ?? 0
+                // Floor division, so an hour before 1 Jan 1970 (k < 0) lands on Wednesday 23:00.
+                var (d, hour) = c.k.quotientAndRemainder(dividingBy: 24)
+                if hour < 0 { d -= 1; hour += 24 }
+                let day = (d % 7 + 7 + 3) % 7        // Thursday → 3
+                g[day][hour] += c.usd ?? 0
             }
         }
         return g

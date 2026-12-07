@@ -50,9 +50,10 @@ struct DashboardView: View {
         .ignoresSafeArea(.container, edges: .top)
         .overlay {
             // The one confirm before a move, over the page.
-            if let r = model.pendingMove {
+            // A confirm opened in the menu bar panel stays there.
+            if let r = model.pendingMove, r.origin == .dashboard {
                 ZStack {
-                    Color.black.opacity(0.18).ignoresSafeArea().onTapGesture { if !r.running { animate(Motion.soft) { model.pendingMove = nil } } }
+                    Color.black.opacity(0.18).ignoresSafeArea().onTapGesture { animate(Motion.soft) { model.cancelMove() } }
                     MoveConfirmCard(model: model, req: r)
                         .padding(.top, fixedWidth == nil ? 0 : 140)
                         .frame(maxHeight: fixedWidth == nil ? .infinity : nil, alignment: .center)
@@ -74,7 +75,6 @@ struct DashboardView: View {
         .animation(Motion.soft, value: model.renewing)
         // After the overlay, so the confirm and renew cards get the page's ink and look too.
         .foregroundStyle(DS.ink)
-        .environment(\.colorScheme, .light)
     }
 
     @ViewBuilder private func content(_ w: CGFloat) -> some View {
@@ -212,7 +212,7 @@ struct DashboardView: View {
                 }
                 Text(a.map { "\(c.displayName) · \($0.alias) · \(Fmt.pct($0.sevenDay?.pct))" } ?? c.displayName)
                     .font(DS.font(12, .heavy)).padding(.horizontal, 11).frame(height: 26)
-                    .background(Capsule().fill(.white)).padding(12)
+                    .background(Capsule().fill(DS.card)).padding(12)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
             .frame(width: w >= 1000 ? 300 : 220, height: w >= 1000 ? 250 : 190)
@@ -227,7 +227,7 @@ struct DashboardView: View {
 
     private func headline(_ a: UsageEntry, _ s: FleetStatus) -> String {
         let now = model.now
-        if Rules.deadOn(a.email, in: s, now: now).contains(where: { $0 == s.thisMac?.displayName }) { return "Needs a login" }
+        if Rules.deadOn(a.email, org: a.organizationUuid, in: s, now: now).contains(where: { $0 == s.thisMac?.displayName }) { return "Needs a login" }
         if let r = Rules.room(a), r <= 1 { return "Used up until \(Fmt.when(a.sevenDay?.resetsAt?.date, now: now))" }
         if a.sevenDay?.willLastToReset == false, let o = a.sevenDay?.projectedExhaustionAt?.date {
             return "Runs out \(Fmt.when(o, now: now))"
@@ -250,7 +250,7 @@ struct DashboardView: View {
             t += " It resets \(Fmt.when(r, now: now))."
         }
         if let f = a.fable?.pct { t += " Fable is at \(Int(f.rounded()))%." }
-        let elsewhere = Rules.deadOn(a.email, in: s, now: now).filter { $0 != s.thisMac?.displayName }
+        let elsewhere = Rules.deadOn(a.email, org: a.organizationUuid, in: s, now: now).filter { $0 != s.thisMac?.displayName }
         if !elsewhere.isEmpty { t += " Needs a login on \(elsewhere.joined(separator: ", "))." }
         return t
     }
@@ -292,7 +292,7 @@ struct DashboardView: View {
                     PointMark(x: .value("t", model.now), y: .value("now", used))
                         .foregroundStyle(DS.ink).symbolSize(70)
                         .annotation(position: .top, alignment: .trailing) {
-                            Text("Now \(Int(used.rounded()))%").font(DS.font(11, .heavy)).foregroundStyle(.white)
+                            Text("Now \(Int(used.rounded()))%").font(DS.font(11, .heavy)).foregroundStyle(DS.card)
                                 .padding(.horizontal, 8).padding(.vertical, 3).background(Capsule().fill(DS.ink))
                         }
                 }
@@ -391,7 +391,7 @@ struct DashboardView: View {
                     laneLabel(capped ? "used up now" : "limit \(Fmt.when(out, now: now))", at: x(out), width: w, y: 6, color: DS.bad)
                 }
                 if let reset {
-                    Circle().fill(.white).overlay(Circle().strokeBorder(DS.main(c), lineWidth: 2.5))
+                    Circle().fill(DS.card).overlay(Circle().strokeBorder(DS.main(c), lineWidth: 2.5))
                         .frame(width: 11, height: 11).position(x: min(w - 5.5, max(5.5, x(reset))), y: mid)
                     laneLabel("reset \(Fmt.when(reset, now: now))", at: x(reset), width: w, y: 32, color: DS.muted)
                 } else {
@@ -520,7 +520,7 @@ struct DashboardView: View {
         let now = model.now
         let entries: [(mac: MacStatus, acct: MacAccount?)] = s.allMacs.map { m in
             (m, (m.accounts ?? []).first { a in
-                (u.email != nil && (a.email ?? "").lowercased() == (u.email ?? "").lowercased()) || a.alias == u.alias })
+                (u.email != nil && a.isAccount(u)) || a.alias == u.alias })
         }
         let suspect = Set(u.suspectOn ?? [])
         let using = entries.filter { $0.mac.online != false && $0.mac.activeAlias == u.alias }
@@ -574,7 +574,10 @@ struct DashboardView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10)).foregroundStyle(DS.bad)
                         Text(e.mac.displayName).font(DS.font(11.5, .bold)).foregroundStyle(DS.bad)
-                        if let n = e.acct?.number {
+                        if e.acct?.active == true {
+                            // The account in use there: swap-guard login refuses it.
+                            Text("in use: /login in Claude Code there").font(DS.font(10.5, .medium)).foregroundStyle(DS.muted)
+                        } else if let n = e.acct?.number {
                             Text("swap-guard login \(n)").font(.system(size: 10.5, design: .monospaced)).foregroundStyle(DS.muted)
                             Spacer(minLength: 4)
                             CopyButton(text: "swap-guard login \(n)")
@@ -664,7 +667,7 @@ struct DashboardView: View {
     }
 
     private func cell(_ u: UsageEntry, _ m: MacStatus) -> some View {
-        let acct = (m.accounts ?? []).first { ($0.email ?? "").lowercased() == (u.email ?? "").lowercased() && u.email != nil }
+        let acct = (m.accounts ?? []).first { u.email != nil && $0.isAccount(u) }
             ?? (m.accounts ?? []).first { $0.alias == u.alias }
         let c = model.character(u.alias)
         let now = model.now
@@ -686,7 +689,7 @@ struct DashboardView: View {
             Text(text).font(DS.font(11, active || dead ? .bold : .medium)).foregroundStyle(color).lineLimit(1)
         }
         .padding(.horizontal, 9).frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: DS.radiusChip, style: .continuous).fill(active ? DS.tint(c) : Color.white))
+        .background(RoundedRectangle(cornerRadius: DS.radiusChip, style: .continuous).fill(active ? DS.wash(c) : DS.card))
         .help(ends.map { "Login ends \(Fmt.day($0))" } ?? "")
     }
 
@@ -717,7 +720,7 @@ struct DashboardView: View {
                 if let a = m.activeAlias {
                     Text(a).font(DS.font(10, .bold)).foregroundStyle(DS.ink(model.character(a)))
                         .padding(.horizontal, 7).frame(height: 18)
-                        .background(Capsule().fill(DS.tint(model.character(a))))
+                        .background(Capsule().fill(DS.wash(model.character(a))))
                 }
                 Spacer(minLength: 4)
                 Text("\(list.filter(\.isBusy).count)/\(list.count) busy").font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
@@ -782,7 +785,7 @@ struct DashboardView: View {
             if let r = u.sevenDay?.resetsAt?.date, r > now, r.timeIntervalSince(now) < 3 * 86400 {
                 items.append((r, "\(u.displayName) resets", "week back to 0%", true))
             }
-            if let e = Rules.loginEnds(u.email, in: s), e.date > now, e.date.timeIntervalSince(now) < 14 * 86400 {
+            if let e = Rules.loginEnds(u.email, org: u.organizationUuid, in: s), e.date > now, e.date.timeIntervalSince(now) < 14 * 86400 {
                 items.append((e.date, "\(u.displayName) login ends", "on \(e.mac)", true))
             }
         }
@@ -858,13 +861,13 @@ struct DashboardView: View {
     }
 
     private func heatColor(_ v: Double?, peak: Double) -> Color {
-        guard let v else { return Color.white }
+        guard let v else { return DS.card }
         let f = v / peak
-        if v <= 0 { return Color(hex: 0xE6E8EC) }
-        if f < 0.4 { return Color(hex: 0xD3EEFC) }
-        if f < 0.7 { return Color(hex: 0x9FD8F8) }
-        if f < 1 { return Color(hex: 0x5CBCF0) }
-        return Color(hex: 0x2F86B8)
+        if v <= 0 { return DS.line }
+        if f < 0.4 { return DS.heat[0] }
+        if f < 0.7 { return DS.heat[1] }
+        if f < 1 { return DS.heat[2] }
+        return DS.heat[3]
     }
 
 }
@@ -991,7 +994,7 @@ struct Sidebar: View {
                 }
                 .foregroundStyle(failed && compact ? DS.warn : DS.ink)
                 .padding(.horizontal, compact ? 0 : 11).frame(width: compact ? 32 : nil, height: 26)
-                .background(Capsule().fill(.white)).overlay(Capsule().strokeBorder(DS.line))
+                .background(Capsule().fill(DS.card)).overlay(Capsule().strokeBorder(DS.line))
             }
             .buttonStyle(.press)
             .help(compact ? tip + " · Refresh ⌘R" : "Refresh ⌘R")

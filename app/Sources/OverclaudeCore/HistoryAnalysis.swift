@@ -114,6 +114,13 @@ public struct QuotaStats: Identifiable, Sendable {
         return usd / usedPct
     }
 
+    /// Where a stretch of the last `days` days starts: the same clock time `days`
+    /// calendar days back, so a stretch across a clock change holds `days` midnights
+    /// (`days` × 86,400 s holds days + 1 across a spring-forward, days − 1 across a fall-back).
+    public static func start(days: Int, before end: Date, calendar: Calendar = .current) -> Date {
+        calendar.date(byAdding: .day, value: -days, to: end) ?? end.addingTimeInterval(-Double(days) * 86_400)
+    }
+
     /// One row per weekly line on the quota chart (5-hour windows left out). A Claude
     /// week resets when its reset date moves on (so a week left at 6% still counts);
     /// Codex and Grok send no reset date, so a fall of 10 points or more stands in.
@@ -145,7 +152,7 @@ public struct QuotaStats: Identifiable, Sendable {
                 if i > 0 {
                     let q = pts[i - 1], qw = q.w ?? 0
                     let reset: Bool
-                    if let qr = q.r, let pr = p.r { reset = pr - qr > 86_400 }
+                    if let moved = Insights.weekRolled(from: q, to: p) { reset = moved }
                     else { reset = qw - w >= 10 }
                     if p.t >= lo && p.t <= hi {
                         if reset {
@@ -163,13 +170,13 @@ public struct QuotaStats: Identifiable, Sendable {
                     let start = max(p.t, lo)
                     if end > start {
                         s.cappedSeconds += end - start
-                        var t = start
                         // The day the stretch starts in is partly outside it: not counted,
-                        // so "N of the last 7 days" never goes past 7.
-                        while t < end {
+                        // so "N of the last 7 days" never goes past 7. Hourly steps reach
+                        // every day the span touches (none is under 23 h) but the last,
+                        // which may start less than an hour before the end.
+                        for t in Array(stride(from: start, to: end, by: 3_600)) + [end - 1] where t >= start {
                             let day = calendar.startOfDay(for: Date(timeIntervalSince1970: t))
                             if day.timeIntervalSince1970 >= lo { cappedDays.insert(day) }
-                            t += 3_600
                         }
                     }
                 }
@@ -207,14 +214,16 @@ public struct HistoryFinding: Identifiable, Sendable, Equatable {
         let full = quota.filter { $0.cappedDays >= 2 || $0.cappedSeconds >= 6 * 3_600 }
             .sorted { $0.cappedSeconds > $1.cappedSeconds }
         if let f = full.first {
-            let h = Int((f.cappedSeconds / 3_600).rounded())
+            let h = Fmt.int((f.cappedSeconds / 3_600).rounded())
             var detail = "It sat full for \(h) h in all."
             if let r = roomiest(like: f), let l = r.latest, l < 80 {
-                detail += " \(r.name) is at \(Int(l.rounded()))% now: move work there sooner."
+                detail += " \(r.name) is at \(Fmt.int(l.rounded()))% now: move work there sooner."
             }
             if full.count > 1 { detail += " \(full.dropFirst().map(\.name).joined(separator: ", ")) ran out too." }
             let of = f.daysCovered > 0 ? min(days, f.daysCovered) : days
-            out.append(.init(id: "full", title: of >= 2 ? "\(f.name) was used up on \(f.cappedDays) of the last \(of) days" : "\(f.name) was used up in the last day",
+            // A stretch of `days` × 24 h can hold days + 1 midnights (a spring-forward):
+            // never "used up on 15 of the last 14 days".
+            out.append(.init(id: "full", title: of >= 2 ? "\(f.name) was used up on \(min(f.cappedDays, of)) of the last \(of) days" : "\(f.name) was used up in the last day",
                              detail: detail, focus: .account(f.account)))
         }
 
@@ -222,10 +231,10 @@ public struct HistoryFinding: Identifiable, Sendable, Equatable {
         if let u = quota.filter({ ($0.lastLeft ?? 0) >= 25 }).max(by: { ($0.lastLeft ?? 0) < ($1.lastLeft ?? 0) }), let left = u.lastLeft {
             var detail = "Its week reset with that much still unused."
             if u.resets.count > 1, let avg = u.averageLeft {
-                detail = "Across \(u.resets.count) resets it left \(Int(avg.rounded()))% on average."
+                detail = "Across \(u.resets.count) resets it left \(Fmt.int(avg.rounded()))% on average."
             }
             detail += " Use it first when its reset is close."
-            out.append(.init(id: "unused", title: "\(u.name) left \(Int(left.rounded()))% unused at its last reset",
+            out.append(.init(id: "unused", title: "\(u.name) left \(Fmt.int(left.rounded()))% unused at its last reset",
                              detail: detail, focus: .account(u.account)))
         }
 
@@ -252,7 +261,7 @@ public struct HistoryFinding: Identifiable, Sendable, Equatable {
                 let byDay = activity.grid.map { $0.reduce(0, +) }
                 let top = byDay.enumerated().sorted { $0.element > $1.element }.prefix(2).filter { $0.element > 0 }.map { names[$0.offset] }
                 out.append(.init(id: "hours", title: "Most work happens \(best)–\(best + span)h",
-                                 detail: "\(Int((share * 100).rounded()))% of session-hours fall in these hours" + (top.isEmpty ? "." : "; busiest on \(top.joined(separator: " and ")).") ,
+                                 detail: "\(Fmt.int((share * 100).rounded()))% of session-hours fall in these hours" + (top.isEmpty ? "." : "; busiest on \(top.joined(separator: " and ")).") ,
                                  focus: .hours(best..<(best + span))))
             }
         }
@@ -263,7 +272,10 @@ public struct HistoryFinding: Identifiable, Sendable, Equatable {
 extension Fmt {
     /// Small amounts with cents ("$0.32", "$4.10"), larger ones as `money` ("$119").
     public static func moneyFine(_ v: Double?) -> String {
-        guard let v else { return "–" }
-        return v < 10 ? String(format: "$%.2f", v) : money(v)
+        guard let v, v.isFinite else { return money(v) }
+        if v < 0 { let s = moneyFine(-v); return s == "$0.00" ? s : "-" + s }
+        // Cents only while the rounded figure is under $10 ($9.996 reads "$10").
+        let cents = String(format: "%.2f", v + 0)   // + 0: -0 reads "$0.00"
+        return (Double(cents) ?? v) < 10 ? "$" + cents : money(v)
     }
 }

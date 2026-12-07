@@ -1,7 +1,7 @@
 ---
 name: handoff
 description: "Context-threshold session handoff: package this session and continue in a fresh one, optionally switching accounts first. Requires explicit user consent, except verified `/handoff codex auto` under the installed 97% weekly-quota policy."
-argument-hint: "[account] [now|force] | <mac> | codex [auto] | status | cancel | history | restore [n] [force]"
+argument-hint: "[account] [force] | <mac> | codex [auto] | status | cancel | history | restore [n] [force]"
 allowed-tools: Read, Write, Bash(overclaude-codex-continue *), Bash(overclaude-checkpoint *), Bash(overclaude status *), Bash(overclaude resume *), Bash(mktemp *), Bash(swap-guard *), Bash(cswap *), Bash(date +%s), Bash(wc -c *), Bash(git status *)
 ---
 
@@ -12,7 +12,7 @@ Consent gate. Exception: `/handoff codex auto` may be invoked by the installed a
 ## Parsing $ARGUMENTS
 
 <!-- SHARED:RESERVED-WORDS BEGIN -->
-Treat `$ARGUMENTS` as a token SET, not positions. Reserved keywords — `add`, `handoff`, `restart`, `now`, `force`, `status`, `cancel`, `history`, `restore`, `auto`, `doctor`, `relogin`, `artifacts`, `codex`, `spend`, `forecast`, `fleet`, `remote`, `mem` — are flags/subcommands wherever they appear; the first non-reserved token is the target account (slot number, email, or alias). An account aliased to a reserved word stays reachable via slot number or email — error messages must say so. Ignore redundant reserved tokens, with a brief note.
+Treat `$ARGUMENTS` as a token SET, not positions. Reserved keywords — `add`, `handoff`, `restart`, `force`, `status`, `cancel`, `history`, `restore`, `auto`, `doctor`, `relogin`, `artifacts`, `codex`, `spend`, `burn`, `forecast`, `fleet`, `remote`, `mem` — are flags/subcommands wherever they appear; the first non-reserved token is the target account (slot number, email, or alias). An account aliased to a reserved word stays reachable via slot number or email — error messages must say so. Ignore redundant reserved tokens, with a brief note.
 <!-- SHARED:RESERVED-WORDS END -->
 
 Rulings:
@@ -20,10 +20,9 @@ Rulings:
 - `restart` present → error: restart is a /swap mode; point to `/swap <target> restart`.
 - `force` with no target → proceed, note "no switch requested — force ignored".
 - Target present → `/handoff <target>` ≡ `/swap <target> handoff`: preflight is required (the switch flips all live sessions). No target → same-account handoff, no preflight needed.
-- `now` present → phase-2 idle-kill variant (Package step 6).
 - `codex` and `auto` present → use only the automatic weekly-quota continuation procedure below (including its fresh route check), not the manual Codex startup procedure.
 - `codex` present without `auto` → hand off to the Codex CLI instead of a Claude session (section below); never combined with a Claude account target.
-- Another Mac: `remote <mac>` always means a Mac. A bare target that is in `swap-guard fleet list` is a Mac too, unless `swap-guard preflight <target>` also knows it as an account (verdict other than `unknown-target`) — then ask "the Mac or the account?" and wait. A Mac handoff switches no account (that Mac runs on its own login) and never combines with `codex`, `now` or an account target.
+- Another Mac: `remote <mac>` always means a Mac. A bare target that is in `swap-guard fleet list` is a Mac too, unless `swap-guard preflight <target>` also knows it as an account (verdict other than `unknown-target`) — then ask "the Mac or the account?" and wait. A Mac handoff switches no account (that Mac runs on its own login) and never combines with `codex` or an account target.
 - Flag mode vocabulary is exactly `{"mode":"handoff"}` — never "fresh" or other synonyms.
 
 ## `/handoff codex` — continue in Codex
@@ -101,16 +100,16 @@ Run `swap-guard history` (add `--all` if the user asks for every directory). Ren
 
 ## `/handoff restore [n] [force]`
 
-Recovers a package that expired (10-min TTL) or was injected into a session the user abandoned. Run `swap-guard restore [n]` (default n=1 = newest for this cwd; append `--force` only if the user gave `force`). Numbers refer to the THIS-directory listing; if the user picked from a `history --all` listing, restore by that entry's `.path` instead. Any pending package being replaced is moved to the archive first (`.replacedArchivedTo`) — mention it. On success it re-arms the package as this cwd's pending handoff with a fresh timestamp — then do Package steps 4–5 (flag + Ctrl+D instruction; VS Code: no flag, reload the window). On `.error`: `pending-exists` → say a live package is pending and offer `/handoff restore <n> force`; `cwd-mismatch` → tell the user to `cd` to `.packageCwd` first; `not-found` → show `/handoff history`; `malformed-header` → that archive's first line is damaged, so the injector would never load it — pick another entry or open the file and copy what is needed by hand.
+Recovers a package that expired (10-min TTL) or was injected into a session the user abandoned. Run `swap-guard restore [n]` (default n=1 = newest for this cwd; append `--force` only if the user gave `force`). Numbers refer to the THIS-directory listing; if the user picked from a `history --all` listing, restore by that entry's `.path` instead. Any pending package being replaced is moved to the archive first (`.replacedArchivedTo`) — mention it. On success it re-arms the package as this cwd's pending handoff with a fresh timestamp — then do Package steps 4–5 (flag + exit instruction; VS Code: no flag, reload the window). On `.error`: `pending-exists` → say a live package is pending and offer `/handoff restore <n> force`; `cwd-mismatch` → tell the user to `cd` to `.packageCwd` first; `not-found` → show `/handoff history`; `malformed-header` → that archive's first line is damaged, so the injector would never load it — pick another entry or open the file and copy what is needed by hand.
 
-## Switching (`/handoff <target> [now] [force]`)
+## Switching (`/handoff <target> [force]`)
 
-Run recipe steps 1–2 first (the verdict gate). Run step 3 (the actual `cswap switch`) only after Package step 3 — the artifact snapshot and any db export must happen while this session is still on the account that owns those artifacts; the switch flips this session's credentials within ~30s.
+Run recipe steps 1–2 first (the verdict gate). Run step 3 (the actual switch, `swap-guard switch`) only after Package step 3 — the artifact snapshot and any db export must happen while this session is still on the account that owns those artifacts; the switch flips this session's credentials within ~30s.
 
 <!-- SHARED:PREFLIGHT-RECIPE BEGIN -->
-1. Run `swap-guard preflight <target>` and read `.verdict` from its JSON output.
+1. Gate, checks only (the handoff skill runs it before packaging; `/swap` goes straight to step 3, which runs the same gate itself): run `swap-guard preflight <target>` and read `.verdict` from its JSON output.
 2. If `unknown-target` → report `.detail` and stop. If `relogin-required` → refuse to switch (this includes a login past its end date); give the recovery recipe: `/swap relogin <N>` (runs `swap-guard login <N>`: saves the live account's token first, signs in inside a throwaway profile, registers slot N), then retry. Never suggest a plain `/login` + `cswap add`: signing in over the live account overwrites its newest token before cswap saved it, which kills the live account next. If `busy` and the `force` token was NOT given → stop and show the `.busy` table (pid, sessionId, cwd, kind, entrypoint, status; missing status means possibly-busy); tell the user to re-run with `force` to override. If `login-ending` → refuse to switch: the target's login ends within hours (`.detail` says when), so sessions moved there would stop then; relay `.detail` — renew first with `/swap relogin <N>`, then retry. `force` never overrides it.
-3. If `ok` (or `busy` overridden by `force`) → run `cswap switch <target> --json`, then report `.reason` and every entry of `.warnings[]` to the user.
+3. Switch: run `swap-guard switch <target> --json`, adding `--force` only when the `force` token was given. It re-runs the gate, switches every session on this Mac, logs the switch and posts the notification (through the same checks as Huddle's Move). `.switched: true` → report every entry of `.warnings[]` to the user. `.reason: "already-active"` → report the no-op. Any other `.reason` is a refusal with the same names as `.verdict` (apply step 2; the busy table is in `.busy`) or `switch-failed` (relay `.detail`). The raw `cswap` command is only the panic recipe's last resort.
 <!-- SHARED:PREFLIGHT-RECIPE END -->
 
 ## Package
@@ -139,10 +138,9 @@ Run recipe steps 1–2 first (the verdict gate). Run step 3 (the actual `cswap s
 
 Fill every section from this conversation — concise and decision-dense; a summary, not a transcript. SIZE BUDGET: keep the whole package under ~8,000 bytes (≈8,000 English characters; Korean/CJK is ~3 bytes per character, so ≈2,700). Claude Code caps injected hook output at 10,000 characters; handoff-inject prints an over-budget package section by section in template order until the budget runs out, then points the next session at the full file — so the later sections (Gotchas, Artifacts, Session chain) are the ones that get deferred. Check with `wc -c <P>` after writing and tighten if over. Files touched: absolute paths. Artifacts (omit the section if the manifest is empty; list at most ~5 still-in-play artifacts individually and point to the manifest for the rest — the manifest, not the package, is the complete record): first line `Manifest: <manifest path> — owner: <.account>`, then one line per artifact `- <title> — <url> — owner: <owner> — source: <saved or "lost"> [— share: asked] [— db rows: <export path>]`, then this rule verbatim: "Next session: when work touches an artifact, first try to keep its link — Artifact read on its url: if the result says you are a writer (owner, or shared with edit access), update in place (publish with `url`). Otherwise republish from the saved source as a NEW artifact (re-import exported db rows with ArtifactData), run `swap-guard artifacts link <old-url> <new-url>` so the registry knows the copy, and give the user the new link. `swap-guard artifacts find <words>` finds any artifact published from this machine, with its owner and saved source." Work in flight: anything half-done, with exact resume points. Session chain rules: if this session itself began with "## Handoff from previous session (loaded by handoff-inject)", copy that package's Session chain entries first; append one line for THIS session: `<sessionId> — <transcript path if known, else "unknown"> — <YYYY-MM-DD>`; keep only the last 3 entries.
 
-3b. If a target was given: run recipe step 3 now (`cswap switch <target> --json`, report `.reason` + `.warnings[]`).
+3b. If a target was given: run recipe step 3 now (`swap-guard switch <target> --json`, with `--force` only if `force` was given; report `.warnings[]`, or handle a refusal by step 2 and stop before the flag).
 4. Flag: run `swap-guard flag '{"mode":"handoff"}'` (it fills cwd and created). Skip this step in VS Code (below).
-5. Tell the user: "Press Ctrl+D — the wrapper opens a fresh session with the handoff preloaded." Injection requires the same directory and happens only within 10 minutes; after that the package is archived as expired.
-6. `now` token: phase-2 idle-kill is not built yet (`swap-guard schedule-kill` is a stub); say so and give the Ctrl+D instruction in step 5.
+5. Tell the user: "Type /exit (or press Ctrl+D twice) — the wrapper opens a fresh session with the handoff preloaded and the same flags." Injection requires the same directory and happens only within 10 minutes; after that the package is archived as expired (the next session there says so, and `/handoff restore` brings it back).
 
 ## VS Code degradation
 
@@ -150,7 +148,7 @@ If `.entrypoint == "claude-vscode"`: write the package (steps 1–3) but not the
 
 ## ctx-watch interplay
 
-- The statusline relays context % after each turn. At thresholds 60/75/85, ctx-watch (UserPromptSubmit) injects a `[context-watch]` note telling you to OFFER /handoff after finishing the user's request, and ctx-notify (Stop) shows the passive banner `context N% — /handoff available`. These are prompts to make an offer — never consent; the GATE above governs.
+- The statusline relays context % after each turn. At thresholds 60/75/85, ctx-watch (UserPromptSubmit) injects an `overclaude (context):` note telling you to OFFER /handoff after finishing the user's request, and ctx-notify (Stop) shows the passive banner `context N% — /handoff available`. These are prompts to make an offer — never consent; the GATE above governs.
 - If the user declines or ignores an offer, drop the subject; the machinery re-fires only at the next threshold, and re-arms when context falls 10+ points below the last fired threshold (e.g. after a compact).
 - ctx-watch skips prompts starting with `/handoff` or `/swap`, so running this skill never perturbs threshold state.
 - Auto-compact at ~92% stays untouched as the last-resort backstop.

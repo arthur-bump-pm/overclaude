@@ -23,6 +23,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
+        if let i = args.firstIndex(of: "--shots"), i + 2 < args.count {
+            // Debug: the panel (and its confirm-in-place) in light and dark, from a fixture,
+            // to PNGs in a folder. Nothing live runs: a preview model, no reads, no writes.
+            Self.renderShots(fixture: args[i + 1], dir: args[i + 2])
+            NSApp.terminate(nil)
+            return
+        }
         if let i = args.firstIndex(of: "--preview"), i + 1 < args.count {
             showPreview(path: args[i + 1])
             return
@@ -86,7 +93,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // --dashboard-confirm: the confirm card for switching this Mac to the first
                 // other account signed in here (its check runs for real; it only reads).
                 if args.contains("--dashboard-confirm"), let s = model.status, let here = s.thisMac,
-                   let u = s.accounts.first(where: { u in u.alias != here.activeAlias && (here.accounts ?? []).contains { $0.email?.lowercased() == u.email?.lowercased() } }) {
+                   let u = s.accounts.first(where: { u in u.alias != here.activeAlias && (here.accounts ?? []).contains { $0.isAccount(u) } }) {
                     model.askMove(here, to: u)
                     for _ in 0..<60 where model.pendingMove?.verdict == nil { try? await Task.sleep(nanoseconds: 500_000_000) }
                 }
@@ -171,8 +178,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
-            w.appearance = NSAppearance(named: .aqua)
-            w.backgroundColor = NSColor(DS.canvas)
+            // Follows the system appearance, like the panel (U37).
+            w.backgroundColor = DS.canvasNS
             w.setContentSize(DashboardView.size)
             w.isReleasedWhenClosed = false
             w.center()
@@ -288,6 +295,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func closePanel() {
         panel.orderOut(nil)
+        // A confirm opened in the panel goes with it (one already switching keeps going).
+        model?.cancelMove(origin: .panel)
         if model?.panelVisible == true { model.panelVisible = false }
         item?.button?.highlight(false)
         if let m = outsideClick { NSEvent.removeMonitor(m); outsideClick = nil }
@@ -309,8 +318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
-            w.appearance = NSAppearance(named: .aqua)
-            w.backgroundColor = .white
+            w.backgroundColor = DS.cardNS
             w.setContentSize(NSSize(width: 420, height: 470))
             w.isReleasedWhenClosed = false
             settingsWindow = w
@@ -375,6 +383,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NSGraphicsContext.restoreGraphicsState()
         try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+    }
+
+    /// `--shots <fleet.json> <dir>`: light.png, dark.png, confirm-light.png, confirm-dark.png
+    /// (the panel's confirm-in-place, with a busy check), plus a refused confirm, the undo
+    /// banner and the dashboard's Now page, each in both appearances.
+    static func renderShots(fixture: String, dir: String) {
+        guard let d = FileManager.default.contents(atPath: fixture), let s = try? FleetStatus.decode(d) else {
+            FileHandle.standardError.write(Data("can't read \(fixture)\n".utf8)); return
+        }
+        let model = AppModel(preview: true)
+        model.holdLoads = true
+        model.load(fixture: s)
+        model.now = Date()
+        func png<V: View>(_ v: V, _ name: String) {
+            for dark in [false, true] {
+                NSAppearance(named: dark ? .darkAqua : .aqua)!.performAsCurrentDrawingAppearance {
+                    let r = ImageRenderer(content: v.environment(\.colorScheme, dark ? .dark : .light).environment(\.motionOff, true))
+                    r.scale = 2
+                    let file = URL(fileURLWithPath: dir).appendingPathComponent("\(name)\(name.isEmpty ? "" : "-")\(dark ? "dark" : "light").png")
+                    if let img = r.nsImage, let t = img.tiffRepresentation, let rep = NSBitmapImageRep(data: t) {
+                        try? rep.representation(using: .png, properties: [:])?.write(to: file)
+                    }
+                }
+            }
+        }
+        // The panel sits on a backdrop like the desktop under it, so its edge shows.
+        func panel() -> some View { PanelView(model: model).padding(16).background(Color(light: 0xDADDE3, dark: 0x0C0D10)) }
+        png(panel(), "")
+        if let here = s.thisMac, let sug = model.suggestion, let u = s.usage(alias: sug.to) {
+            var r = MoveRequest(origin: .panel, mac: here, to: u)
+            r.verdict = "busy"; r.detail = MoveCheck.plain("busy", raw: nil, busy: r.busy)
+            model.pendingMove = r
+            png(panel(), "confirm")
+            var ok = MoveRequest(origin: .panel, mac: here, to: u)
+            ok.verdict = "ok"; ok.detail = MoveCheck.plain("ok", raw: nil, busy: 0)
+            model.pendingMove = ok
+            png(panel(), "confirm-ok")
+            var refused = MoveRequest(origin: .panel, mac: here, to: u)
+            refused.verdict = "relogin-required"; refused.detail = MoveCheck.plain("relogin-required", raw: nil, busy: 0)
+            model.pendingMove = refused
+            png(panel(), "confirm-refused")
+            model.pendingMove = nil
+            model.undo = UndoRecord(mac: here.displayName, moveTarget: "local", from: sug.from, to: sug.to, fromEmail: "", toEmail: "",
+                                    sessions: here.sessions ?? 0, until: Date() + 512)
+            png(panel(), "undo")
+            model.undo = nil
+        }
+        model.page = .now
+        png(DashboardView(model: model, scrolls: false, fixedWidth: 1000), "dashboard-now")
     }
 
     func showPreview(path: String) {

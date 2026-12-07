@@ -12,17 +12,27 @@
 
 input=$(cat)
 
-model_name=$(echo "$input" | jq -r '.model.display_name // "Claude"')
-effort_level=$(echo "$input" | jq -r '.effort.level // empty')
-
-cwd=$(echo "$input" | jq -r '.workspace.current_dir // .cwd // empty')
+# Every field this script reads from stdin, in ONE jq pass (a jq run costs 5-10 ms and
+# the line is drawn again and again). Fields are joined by \x1f, which no value keeps.
+IFS=$'\x1f' read -r model_name effort_level cwd ctx_used ctx_remaining relay_session_id relay_model \
+  in_win in_tok five_hour seven_day no_five_hour in_week_reset in_tp <<SLEOF
+$(printf '%s' "$input" | jq -r '[
+    (.model.display_name // "Claude"), (.effort.level // ""), (.workspace.current_dir // .cwd // ""),
+    (.context_window.used_percentage // ""), (.context_window.remaining_percentage // ""),
+    (.session_id // ""), (.model.id // ""), (.context_window.context_window_size // ""),
+    (.context_window.current_usage // null
+      | if type == "object" then ((.input_tokens // 0) + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0)) else "" end),
+    (.rate_limits.five_hour.used_percentage // ""), (.rate_limits.seven_day.used_percentage // ""),
+    (if (.rate_limits | type == "object") and (.rate_limits.five_hour == null) then "1" else "" end),
+    (.rate_limits.seven_day.resets_at // null | if type == "number" then floor | tostring else "" end),
+    (.transcript_path // "")
+  ] | map(tostring | gsub("[\u001f\n\r]"; "")) | join("\u001f")' 2>/dev/null)
+SLEOF
 
 # --- Context window usage ---
 # Prefer the pre-calculated used_percentage; fall back to 100 - remaining_percentage;
 # leave empty (renders as "n/a") if neither is available (e.g. before first API response).
-ctx_used=$(echo "$input" | jq -r '.context_window.used_percentage // empty')
 if [ -z "$ctx_used" ] || [ "$ctx_used" = "null" ]; then
-  ctx_remaining=$(echo "$input" | jq -r '.context_window.remaining_percentage // empty')
   if [ -n "$ctx_remaining" ] && [ "$ctx_remaining" != "null" ]; then
     ctx_used=$(awk -v r="$ctx_remaining" 'BEGIN { printf "%.4f", 100 - r }')
   fi
@@ -32,10 +42,9 @@ fi
 # Publish this session's context usage to ~/.claude-swap-backup/ctx/<session_id>.json
 # so the ctx-watch/ctx-notify hooks can see it (hooks get no context_window data).
 # Zero stdout/stderr, atomic write, never affects rendering. NEVER calls cswap.
-relay_session_id=$(echo "$input" | jq -r '.session_id // empty' 2>/dev/null) || relay_session_id=""
 # The session's model id rides along: hooks get no model field, and the routing
 # guard needs to know what an un-annotated subagent would inherit.
-relay_model=$(echo "$input" | jq -r '.model.id // empty' 2>/dev/null | tr -cd 'A-Za-z0-9._-') || relay_model=""
+relay_model=$(printf '%s' "$relay_model" | tr -cd 'A-Za-z0-9._-')
 relay_pct=""
 case "$ctx_used" in
   '' | null) relay_pct="null" ;;                                  # before the first response
@@ -66,10 +75,9 @@ if [ -n "$relay_pct" ] && [ "$relay_pct" != null ]; then
     [1-9]*[mM] | [1-9][mM]) n="${relay_acw%?}"; case "$n" in *[!0-9]*) relay_acw="" ;; *) relay_acw=$(( n * 1000000 )) ;; esac ;;
   esac
   case "$relay_acw" in '' | *[!0-9]*) relay_acw="" ;; esac
-  win=$(echo "$input" | jq -r '.context_window.context_window_size // empty' 2>/dev/null)
+  win="$in_win"
   # The current context size: what's in the window now (input + cache creation + cache reads).
-  tok=$(echo "$input" | jq -r '.context_window.current_usage // empty
-    | if type == "object" then ((.input_tokens // 0) + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0)) else empty end' 2>/dev/null)
+  tok="$in_tok"
   case "$win" in '' | *[!0-9]*) relay_acw="" ;; esac
   case "$tok" in '' | *[!0-9]* | 0) relay_acw="" ;; esac
   if [ -n "$relay_acw" ] && [ "$relay_acw" -gt 0 ] && [ "$relay_acw" -lt "$win" ]; then
@@ -108,12 +116,9 @@ fi
 # per-account-correct the moment a swap lands, and the debounced async
 # refresher below requests a poll when a subscription observation nears expiry.
 # stdin values remain the fallback when the cache is missing/corrupt.
-five_hour=$(echo "$input" | jq -r '.rate_limits.five_hour.used_percentage // empty')
-seven_day=$(echo "$input" | jq -r '.rate_limits.seven_day.used_percentage // empty')
 fable_pct=""
-no_five_hour=""
-# stdin carries rate_limits but no five_hour window at all -> same meaning.
-echo "$input" | jq -e '(.rate_limits | type == "object") and (.rate_limits.five_hour == null)' >/dev/null 2>&1 && no_five_hour=1
+no_fable=""
+# no_five_hour (read above): stdin carries rate_limits but no five_hour window at all -> same meaning.
 usage_age=""
 week_reset_epoch=""
 fable_seq="${SWAP_SEQ_JSON:-$HOME/.claude-swap-backup/sequence.json}"
@@ -142,6 +147,8 @@ if command -v jq >/dev/null 2>&1 && [ -r "$fable_seq" ] && [ -r "$fable_cache" ]
     [ -n "$cache_vals" ] && { [ -z "$c5" ] || [ "$c5" = "null" ]; } && no_five_hour=1
     case "$c7" in ''|null) : ;; *) seven_day="$c7" ;; esac
     case "$cf" in ''|null) : ;; *) fable_pct="$cf" ;; esac
+    # A week reading but no Fable entry: this account has no Fable bucket (U34).
+    { [ -z "$cf" ] || [ "$cf" = "null" ]; } && [ -n "$c7" ] && [ "$c7" != "null" ] && no_fable=1
     cache_mtime=$(stat -f %m "$fable_cache" 2>/dev/null)
     case "$cache_mtime" in ''|*[!0-9]*) : ;; *) usage_age=$(( $(date +%s) - cache_mtime )) ;; esac
   fi
@@ -149,14 +156,21 @@ fi
 
 # Weekly reset fallback: stdin's rate_limits.seven_day.resets_at (epoch seconds).
 if [ -z "$week_reset_epoch" ]; then
-  week_reset_epoch=$(echo "$input" | jq -r '.rate_limits.seven_day.resets_at // empty | if type == "number" then floor | tostring else empty end' 2>/dev/null) || week_reset_epoch=""
+  week_reset_epoch="$in_week_reset"
 fi
 
 # Shared per-account refresh gate; it starts cswap asynchronously and respects
 # cswap's poll plans and backoff. The route decision itself remains read-only.
+# swap-guard does nothing within 20 s of the last request (its .usage-refresh.at stamp),
+# so that stamp is checked here first: no swap-guard start (~30 ms) on most renders.
 if [ -z "${SWAP_NO_REFRESH:-}" ]; then
   refresh_sg="${SWAP_GUARD_CMD:-$HOME/.local/bin/swap-guard}"
-  [ -x "$refresh_sg" ] && "$refresh_sg" usage-refresh </dev/null >/dev/null 2>&1
+  refresh_at=$(cat "$HOME/.claude-swap-backup/cache/.usage-refresh.at" 2>/dev/null)
+  case "$refresh_at" in '' | *[!0-9]*) refresh_at=0 ;; esac
+  refresh_now=$(date +%s)
+  if [ "$refresh_at" -le 0 ] || [ $(( refresh_now - refresh_at )) -ge 20 ] || [ "$refresh_at" -gt "$refresh_now" ]; then
+    [ -x "$refresh_sg" ] && "$refresh_sg" usage-refresh </dev/null >/dev/null 2>&1
+  fi
 fi
 
 # ANSI styles
@@ -289,7 +303,9 @@ week_reset_segment() {
 # "↳ personal [1] 5h 10% · week 85% · Fable 100% ↻ Thu Oct 9 17:59 (1d 1h)"
 # Same cswap cache as the meters. An inactive account consumes nothing, so a
 # window whose reset time has passed is genuinely back at 0% — shown as such.
-# Dead token (cswap lastError invalid_grant / auth strikes) -> "⚠ relogin".
+# Dead token (cswap lastError invalid_grant / auth strikes) -> "⚠ needs login".
+# A window the account has no reading for is left out (5h on some plans, Fable on
+# accounts without that bucket); an account with no reading at all says so once.
 # Cached numbers older than 15 min get a dim "(Nm old)".
 # fmt_pct <pct> -> colored integer percentage (same thresholds as the bars)
 fmt_pct() {
@@ -370,26 +386,27 @@ other_accounts_lines() {
     [ -n "$slot" ] || continue
     seg="↳ ${BOLD}${label}${RESET} [${slot}]"
     # window <name> <pct> <reset-epoch>: passed reset -> 0% (inactive = unused)
+    local wins=""
     for part in "5h|$p5|$r5" "week|$p7|$r7" "Fable|$pf|$rf"; do
       local nm="${part%%|*}" rest="${part#*|}" pc re
       pc="${rest%%|*}"; re="${rest#*|}"
       case "$re" in ''|*[!0-9]*) : ;; *) [ "$re" -le "$now" ] && pc=0 ;; esac
-      if { [ -z "$pc" ] || [ "$pc" = "null" ]; } && [ "$nm" = "5h" ]; then
-        continue   # no 5-hour window on this plan (e.g. Ultra): leave it out
-      elif [ -z "$pc" ] || [ "$pc" = "null" ]; then
-        seg="$seg ${DIM}${nm} n/a${RESET}"
+      if [ -z "$pc" ] || [ "$pc" = "null" ]; then
+        # No 5-hour window on this plan (e.g. Ultra), no Fable bucket: leave it out.
+        [ "$nm" = "week" ] || continue
+        wins="${wins:+$wins ·} ${DIM}${nm} n/a${RESET}"
       else
-        seg="$seg ${nm} $(fmt_pct "$pc")"
+        wins="${wins:+$wins ·} ${nm} $(fmt_pct "$pc")"
       fi
-      [ "$nm" = "Fable" ] || seg="$seg ·"
     done
+    seg="$seg$wins"
     case "$r7" in
       ''|*[!0-9]*) : ;;
       *) if [ "$r7" -gt "$now" ]; then
            seg="$seg ↻ $(date -r "$r7" '+%a %b %-d %H:%M') ${DIM}($(fmt_left $(( r7 - now ))))${RESET}"
          fi ;;
     esac
-    if [ -n "$dead" ]; then seg="$seg ${RED}⚠ relogin${RESET}"
+    if [ -n "$dead" ]; then seg="$seg ${RED}⚠ needs login${RESET}"
     else lw=$(login_warn "$slot"); [ -n "$lw" ] && seg="$seg $lw"; fi
     # "⏳ use first": at least 30% of its week left, resetting within a day and before
     # the active account's week — use it now or that room is lost (swap-guard forecast).
@@ -517,7 +534,7 @@ mem_seg=$(mem_segment 2>/dev/null) || mem_seg=""
 agents_segment() {
   local tp dir n=0 f
   [ -z "${SWAP_HIDE_AGENTS:-}" ] || return 0
-  tp=$(printf '%s' "$input" | jq -r '.transcript_path // empty' 2>/dev/null) || return 0
+  tp="$in_tp"
   dir="${tp%.jsonl}/subagents"
   [ -n "$tp" ] && [ -d "$dir" ] || return 0
   # Workflow agents are never marked finished, so for them "running" = written to in
@@ -564,7 +581,8 @@ fi
 line2="$(render_bar "ctx" "$ctx_used")"
 if [ -z "$five_hour" ] && [ -n "$no_five_hour" ]; then :
 else line2="$line2 | $(render_bar "5h" "$five_hour")"; fi
-line2="$line2 | $(render_bar "week" "$seven_day") | $(render_bar "Fable" "$fable_pct")"
+line2="$line2 | $(render_bar "week" "$seven_day")"
+[ -z "$fable_pct" ] && [ -n "$no_fable" ] || line2="$line2 | $(render_bar "Fable" "$fable_pct")"
 # Honest-staleness marker: if the usage cache is >10 min old despite the
 # refresher (cswap gone, network down), say so instead of showing stale
 # numbers as if they were live.
@@ -612,7 +630,7 @@ forecast_segment() {
   out=$(jq -r '.week.runsOutAt // empty' "$cache" 2>/dev/null)
   case "$out" in ''|*[!0-9]*) return 0 ;; esac
   [ "$out" -gt $(( now - 900 )) ] && [ $(( out - now )) -lt 86400 ] || return 0
-  printf '⚠ accounts out ~%s' "$(date -r "$out" '+%a %H:%M')"
+  printf '⚠ all accounts run out ~%s' "$(date -r "$out" '+%a %H:%M')"
 }
 fc_seg=$(forecast_segment 2>/dev/null) || fc_seg=""
 [ -n "$fc_seg" ] && line2="$line2 | ${RED}${fc_seg}${RESET}"
@@ -739,7 +757,7 @@ fleet_line() {
     | "↳ fleet \($on | length)/\($m | length) macs · \([$on[].sessions // 0] | add // 0) sessions"
       + ([$on[] | select(.busy > 0)] | if length > 0 then " (\([.[].busy] | add) busy)" else "" end)
       + ([$m[] | select(.online | not) | .name] | if length > 0 then " · \($dim)offline: \(join(", "))\($reset)" else "" end)
-      + ([$on[] | select((.dead // []) | length > 0) | .name] | if length > 0 then " \($red)⚠ relogin on \(join(", "))\($reset)" else "" end)
+      + ([$on[] | select((.dead // []) | length > 0) | .name] | if length > 0 then " \($red)⚠ needs login on \(join(", "))\($reset)" else "" end)
       + (($now - (.checkedAt // $now)) as $age | if $age > 1800 then " \($dim)(\($age / 60 | floor)m old)\($reset)" else "" end)' "$cache" 2>/dev/null
 }
 flt=$(fleet_line 2>/dev/null) || flt=""

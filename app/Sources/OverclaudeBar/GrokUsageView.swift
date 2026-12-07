@@ -269,8 +269,7 @@ enum GrokUsageWindow {
             w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
-            w.appearance = NSAppearance(named: .aqua)
-            w.backgroundColor = .white
+            w.backgroundColor = DS.cardNS
             w.setContentSize(NSSize(width: 760, height: 640))
             w.contentMinSize = NSSize(width: 560, height: 480)
             w.isReleasedWhenClosed = false
@@ -374,7 +373,6 @@ struct GrokUsageView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(DS.card)
         .foregroundStyle(DS.ink)
-        .environment(\.colorScheme, .light)
         .tint(DS.button)
         .toggleStyle(.switch)
         .controlSize(.small)

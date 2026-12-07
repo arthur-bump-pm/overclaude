@@ -95,10 +95,10 @@ sl="$(echo '{"model":{"display_name":"M"}}' | bash "$SL" | strip_ansi)"
 assert_absent "$sl" "use first" "nor when it resets after the active account"
 printf '{"asOf":%s,"week":{"runsOutAt":%s}}' "$NOW" "$(( NOW + 10800 ))" > "$B/cache/forecast.json"
 sl="$(echo '{"model":{"display_name":"M"}}' | bash "$SL" | strip_ansi)"
-assert_contains "$(printf '%s\n' "$sl" | sed -n 2p)" "⚠ accounts out ~" "line 2 warns when every account runs out within a day"
+assert_contains "$(printf '%s\n' "$sl" | sed -n 2p)" "⚠ all accounts run out ~" "line 2 warns when every account runs out within a day"
 printf '{"asOf":%s,"week":{"runsOutAt":%s}}' "$NOW" "$(( NOW + 200000 ))" > "$B/cache/forecast.json"
 sl="$(echo '{"model":{"display_name":"M"}}' | bash "$SL" | strip_ansi)"
-assert_absent "$sl" "accounts out" "not when it's days away"
+assert_absent "$sl" "run out" "not when it's days away"
 
 rm -rf "$HOME"
 finish

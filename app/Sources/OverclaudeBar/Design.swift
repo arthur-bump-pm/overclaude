@@ -7,28 +7,79 @@ extension Color {
         self.init(.sRGB, red: Double((hex >> 16) & 0xFF) / 255, green: Double((hex >> 8) & 0xFF) / 255,
                   blue: Double(hex & 0xFF) / 255, opacity: alpha)
     }
+
+    /// One colour for light appearance, another for dark (it follows the view's
+    /// appearance, so the panel and the dashboard follow the system).
+    init(light: UInt32, dark: UInt32) { self.init(nsColor: .pair(light, dark)) }
+}
+
+extension NSColor {
+    convenience init(hex: UInt32, alpha: CGFloat = 1) {
+        self.init(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255,
+                  blue: CGFloat(hex & 0xFF) / 255, alpha: alpha)
+    }
+
+    static func isDark(_ a: NSAppearance) -> Bool { a.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua }
+
+    /// A colour that resolves per appearance.
+    static func pair(_ light: UInt32, _ dark: UInt32) -> NSColor {
+        NSColor(name: nil) { a in isDark(a) ? NSColor(hex: dark) : NSColor(hex: light) }
+    }
+    static func pair(_ light: NSColor, _ dark: NSColor) -> NSColor {
+        NSColor(name: nil) { a in isDark(a) ? dark : light }
+    }
 }
 
 /// The Buddy look: white card, navy ink, soft grey rows, one warm accent per state.
+/// Every token has a dark twin, so the panel and the dashboard follow the system
+/// appearance (U37). Keep them `static let`: views compare some of them (`== DS.good`).
 enum DS {
-    static let ink = Color(hex: 0x1D2330)
-    static let muted = Color(hex: 0x646B78)
-    static let faint = Color(hex: 0x7F8693)   // 3.7:1 on white, still quieter than muted
-    static let row = Color(hex: 0xF2F3F5)
-    static let line = Color(hex: 0xE6E8EC)
-    static let card = Color.white
-    static let button = Color(hex: 0x222A38)
-    static let good = Color(hex: 0x0B8A5E)
-    static let warn = Color(hex: 0xC66A0A)
-    static let bad = Color(hex: 0xE23A52)
+    static let ink = Color(light: 0x1D2330, dark: 0xE8EBF0)
+    static let muted = Color(light: 0x646B78, dark: 0xA3AAB6)
+    static let faint = Color(light: 0x7F8693, dark: 0x868D99)   // ~3.7:1 on the card either way, still quieter than muted
+    static let row = Color(light: 0xF2F3F5, dark: 0x2D323B)
+    static let line = Color(light: 0xE6E8EC, dark: 0x383E48)
+    static let card = Color(nsColor: cardNS)
+    static let cardNS = NSColor.pair(0xFFFFFF, 0x24282F)
+    /// A pill that sits up off a grey track (the picked segment): white in light, a
+    /// lighter grey than the track in dark.
+    static let raised = Color(light: 0xFFFFFF, dark: 0x40464F)
+    /// The main button. Dark mode keeps white text on it, so it lightens to a slate.
+    static let button = Color(light: 0x222A38, dark: 0x505B6F)
+    static let good = Color(light: 0x0B8A5E, dark: 0x3CC48E)
+    static let warn = Color(light: 0xC66A0A, dark: 0xF29A45)
+    static let bad = Color(light: 0xE23A52, dark: 0xFF6B7F)
+    /// The light sweep over a loading skeleton.
+    static let shimmer = Color(nsColor: .pair(NSColor.white.withAlphaComponent(0.7), NSColor.white.withAlphaComponent(0.07)))
 
     static func font(_ size: CGFloat, _ weight: Font.Weight = .semibold) -> Font {
         .system(size: size, weight: weight, design: .rounded)
     }
 
-    static func main(_ c: OverclaudeCore.Character) -> Color { Color(hex: c.colorHex.main) }
-    static func ink(_ c: OverclaudeCore.Character) -> Color { Color(hex: c.colorHex.ink) }
+    /// The character's own colour (meters, dots, chart lines). The same in both
+    /// appearances, except a near-black body (Puck's navy), which would vanish on a dark
+    /// card: dark mode lifts it to a light slate.
+    static func main(_ c: OverclaudeCore.Character) -> Color { Color(nsColor: .pair(NSColor(hex: c.colorHex.main), darkMain(c))) }
+    private static func darkMain(_ c: OverclaudeCore.Character) -> NSColor {
+        let m = NSColor(hex: c.colorHex.main)
+        let lum = 0.2126 * m.redComponent + 0.7152 * m.greenComponent + 0.0722 * m.blueComponent
+        return lum < 0.25 ? (m.blended(withFraction: 0.62, of: .white) ?? m) : m
+    }
+    /// Text in the character's colour: its dark ink in light mode, its main colour
+    /// lifted toward white in dark mode (the dark ink vanishes on a dark card).
+    static func ink(_ c: OverclaudeCore.Character) -> Color {
+        let main = darkMain(c)
+        return Color(nsColor: .pair(NSColor(hex: c.colorHex.ink), main.blended(withFraction: 0.25, of: .white) ?? main))
+    }
+    /// The character's pastel: only behind its own art (faces, the big crew picture),
+    /// which is drawn for it. Not a surface for text: use `wash` for that.
     static func tint(_ c: OverclaudeCore.Character) -> Color { Color(hex: c.colorHex.tint) }
+    /// A surface in the character's colour under DS.ink text: the pastel in light mode,
+    /// a dim wash of its colour over the card in dark mode.
+    static func wash(_ c: OverclaudeCore.Character) -> Color {
+        let dark = NSColor(hex: 0x24282F).blended(withFraction: 0.24, of: darkMain(c)) ?? NSColor(hex: 0x24282F)
+        return Color(nsColor: .pair(NSColor(hex: c.colorHex.tint), dark))
+    }
 }
 
 /// The character art (SVG, drawn by macOS).
@@ -261,7 +312,7 @@ struct MacTag: View {
             }
         }
         .padding(.horizontal, 8).padding(.vertical, 3.5)
-        .background(Capsule().fill(selected ? DS.ink.opacity(0.12) : Color.white))
+        .background(Capsule().fill(selected ? DS.ink.opacity(0.12) : DS.card))
         .overlay(Capsule().strokeBorder(stale ? DS.bad.opacity(0.6) : DS.line, lineWidth: 1))
         .foregroundStyle(stale ? DS.bad : DS.ink)
         .opacity(mac.online == false ? 0.55 : 1)

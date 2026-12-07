@@ -113,11 +113,31 @@ public enum CodexDisplayName {
     }
 }
 
+/// Two cswap slots can share an email (a personal plan and a Team org; cswap keys a
+/// slot on email + organization), so an account is its email and organization. When
+/// either side was read without its organization (an older kit), the email decides.
+public enum AccountKey {
+    public static func same(_ e1: String?, _ o1: String?, _ e2: String?, _ o2: String?) -> Bool {
+        guard let e1, let e2, e1.lowercased() == e2.lowercased() else { return false }
+        guard let o1, let o2 else { return true }
+        return o1 == o2
+    }
+
+    /// An alert key part: the email, and the organization when there is one (a
+    /// personal slot, or one read without it, keeps the key it always had).
+    public static func key(_ email: String, _ org: String?) -> String {
+        let o = org ?? ""
+        return email.lowercased() + (o.isEmpty ? "" : "|" + o)
+    }
+}
+
 /// One account (limits are per account), or Codex (`kind == "codex"`).
 public struct UsageEntry: Decodable, Sendable, Identifiable {
     public var id: String { alias }
     public let alias: String
     @Lenient public var email: String?
+    /// cswap's organization for the slot ("" for a personal plan; nil when not read).
+    @Lenient public var organizationUuid: String?
     @Lenient public var kind: String?
     @Lenient public var sevenDay: UsageWindow?
     @Lenient public var fable: UsageWindow?
@@ -173,10 +193,10 @@ public struct UsageEntry: Decodable, Sendable, Identifiable {
     /// Claude shows its Fable limit; Codex/Grok show their other window ("5h 12%"),
     /// or the binding window's name when there is only one ("Week").
     public var sideLabel: String {
-        guard usesWindows else { return fable?.pct.map { "Fable \(Int($0.rounded()))%" } ?? "" }
+        guard usesWindows else { return fable?.pct.map { "Fable \(Fmt.int($0.rounded()))%" } ?? "" }
         let bind = codexWindow
         if let other = (windows ?? []).first(where: { $0.label != bind?.label }), let p = other.pct {
-            return "\((other.label ?? "Limit").capitalized) \(Int(p.rounded()))%"
+            return "\((other.label ?? "Limit").capitalized) \(Fmt.int(p.rounded()))%"
         }
         return bind?.label?.capitalized ?? ""
     }
@@ -199,6 +219,7 @@ public struct UsageEntry: Decodable, Sendable, Identifiable {
 
 public struct MacAccount: Decodable, Sendable {
     @Lenient public var email: String?
+    @Lenient public var organizationUuid: String?
     @Lenient public var alias: String?
     @Lenient public var number: Int?
     @Lenient public var active: Bool?
@@ -208,6 +229,9 @@ public struct MacAccount: Decodable, Sendable {
     @Lenient public var source: String?
 
     public var name: String { alias ?? email.map { String($0.split(separator: "@").first ?? "") } ?? "?" }
+
+    /// This slot is that account (email and organization; see AccountKey).
+    public func isAccount(_ u: UsageEntry) -> Bool { AccountKey.same(email, organizationUuid, u.email, u.organizationUuid) }
 }
 
 public struct SessionInfo: Decodable, Sendable, Identifiable {
@@ -302,8 +326,15 @@ public struct FleetStatus: Decodable, Sendable {
     public var thisMac: MacStatus? { allMacs.first { $0.isThisMac } }
 
     public func usage(alias: String) -> UsageEntry? { (usage ?? []).first { $0.alias == alias } }
-    public func usage(email: String) -> UsageEntry? {
-        accounts.first { ($0.email ?? "").lowercased() == email.lowercased() }
+    /// The account with that email (and organization, when given: two slots can share
+    /// an email).
+    public func usage(email: String, org: String? = nil) -> UsageEntry? {
+        accounts.first { AccountKey.same($0.email, $0.organizationUuid, email, org) }
+    }
+
+    /// The account a Mac's slot holds.
+    public func usage(of a: MacAccount) -> UsageEntry? {
+        a.email.flatMap { usage(email: $0, org: a.organizationUuid) }
     }
 
     /// Macs currently on an account (by alias), from each Mac's own active account.

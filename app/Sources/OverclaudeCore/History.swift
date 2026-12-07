@@ -68,7 +68,7 @@ public struct History: Sendable {
         var perReading: [String: (Date, Int)] = [:]
         for r in rows where r.ev == nil {
             guard let t = r.ts?.date, t >= since, let b = r.busy else { continue }
-            perReading["\(Int(t.timeIntervalSince1970 / 60))|\(r.mac ?? "")"] = (t, b)
+            perReading["\(Fmt.int(t.timeIntervalSince1970 / 60))|\(r.mac ?? "")"] = (t, b)
         }
         var sum = Array(repeating: Array(repeating: 0.0, count: 24), count: 7)
         var n = Array(repeating: Array(repeating: 0, count: 24), count: 7)

@@ -58,27 +58,7 @@ struct SwapControls: Equatable {
     var error: String?
 }
 
-/// A move waiting for its one confirm: which Mac, from which account to which, what it
-/// moves, and what the check before it said.
-struct MoveRequest: Identifiable, Equatable {
-    let id = UUID()
-    let mac: String
-    let moveTarget: String
-    let isThisMac: Bool
-    let from: String?
-    let fromEmail: String?
-    let to: String
-    let toTitle: String
-    let sessions: Int
-    let busy: Int
-    /// The check's verdict (ok, busy, relogin-required, login-ending, unknown); nil while it runs.
-    var verdict: String?
-    var detail: String?
-    var running = false
-
-    /// Refused outright: switching there would strand the sessions.
-    var refused: Bool { verdict == "relogin-required" || verdict == "login-ending" || verdict == "unknown-target" || verdict == "not-signed-in" }
-}
+// MoveRequest and the check before a move (MoveCheck) live in OverclaudeCore.
 
 extension AppModel {
     /// Shows a dashboard page and starts what it reads.
@@ -187,6 +167,18 @@ extension AppModel {
         runControl("burnGuard", { $0.burnGuard = on }) { await SwapGuard.json(["burn-guard", on ? "on" : "off"])?["burnGuard"] as? Bool == on }
     }
 
+    /// The swap-guard command that shows one control's state (B10: every key is named;
+    /// an unknown one gets the doctor, never another control's command).
+    static func statusCommand(for key: String) -> String {
+        switch key {
+        case "auto", "threshold": return "auto status"
+        case "instant": return "auto instant status"
+        case "burnGuard": return "burn-guard status"
+        case "checkpoint": return "checkpoint status"
+        default: return "doctor"
+        }
+    }
+
     /// One click, no confirm: runs the change, then reads every switch again.
     private func runControl(_ key: String, _ apply: @escaping (inout SwapControls) -> Void, _ body: @escaping () async -> Bool) {
         guard controlBusy == nil else { return }
@@ -195,7 +187,7 @@ extension AppModel {
             let ok = await body()
             if !ok {
                 toastIsError = true
-                toast = "That setting didn't change. In Terminal, swap-guard \(key == "auto" || key == "threshold" ? "auto status" : key == "instant" ? "auto instant status" : key == "burnGuard" ? "burn-guard status" : "checkpoint status") shows its state."
+                toast = "That setting didn't change. In Terminal, swap-guard \(Self.statusCommand(for: key)) shows its state."
             }
             if SwapGuard.dryRun {
                 // Actions are off: show the switch as it would be, nothing ran.
@@ -210,7 +202,7 @@ extension AppModel {
 
     // MARK: moves with a confirm
 
-    /// The suggested move (panel, Now) through the same confirm card as the Accounts page.
+    /// The suggested move from the Now page, through the confirm card on the Accounts page.
     func askSuggested(_ sug: Suggestion) {
         guard let s = status, pendingMove == nil, moving == nil,
               let m = s.allMacs.first(where: { $0.moveTarget == sug.moveTarget }),
@@ -220,83 +212,66 @@ extension AppModel {
         askMove(m, to: u)
     }
 
+    /// The suggested move from the menu bar panel: the same check and the same switch,
+    /// confirmed in the panel itself (U36), never a move straight from one click.
+    func askSuggestedInPanel(_ sug: Suggestion) {
+        guard let s = status, pendingMove == nil, moving == nil,
+              let m = s.allMacs.first(where: { $0.moveTarget == sug.moveTarget }),
+              let u = s.usage(alias: sug.to) else { return }
+        askMove(m, to: u, origin: .panel)
+    }
+
     /// Opens the renew card for one Mac's login, on the Accounts page.
     func askRenew(_ i: LoginIssue) {
+        // A confirm still waiting in the panel gives way (a refused one says to renew).
+        cancelMove(origin: .panel)
         guard pendingMove == nil else { return }
         show(.accounts)
         renewing = i
     }
 
-    /// Opens the confirm card for moving `mac` to `u`, and checks the move first.
-    func askMove(_ mac: MacStatus, to u: UsageEntry) {
+    /// Opens a confirm for moving `mac` to `u` (the Accounts page's card, or the panel's
+    /// confirm-in-place), and checks the move first.
+    func askMove(_ mac: MacStatus, to u: UsageEntry, origin: MoveRequest.Origin = .dashboard) {
         // Never replace a move that is already running.
         guard pendingMove?.running != true, moving == nil else { return }
-        let list = mac.sessionList ?? []
-        let from = mac.activeAlias
-        let req = MoveRequest(mac: mac.displayName, moveTarget: mac.moveTarget, isThisMac: mac.isThisMac, from: from,
-                              fromEmail: mac.activeAccount?.email,
-                              to: u.alias, toTitle: u.title, sessions: mac.sessions ?? list.count,
-                              busy: mac.busy ?? list.filter(\.isBusy).count)
+        let req = MoveRequest(origin: origin, mac: mac, to: u)
         pendingMove = req
+        onChange?()
         Task {
             let result: (String, String)
             if mac.isThisMac {
                 if let p = await SwapGuard.preflight(u.email ?? u.alias) {
-                    result = (p.verdict ?? "unknown", Self.plainPreflight(p.verdict, raw: p.detail, busy: p.busy?.count ?? 0))
+                    result = (p.verdict ?? "unknown", MoveCheck.plain(p.verdict, raw: p.detail, busy: p.busy?.count ?? 0))
                 } else {
-                    result = ("unknown", "Couldn't check this Mac first. The switch checks again before it runs.")
+                    result = ("unknown", MoveCheck.couldNotCheck)
                 }
             } else {
-                result = Self.remotePreflight(mac, u, now: Date())
+                result = MoveCheck.remote(mac, u, now: Date())
             }
             guard pendingMove?.id == req.id else { return }
             pendingMove?.verdict = result.0
             pendingMove?.detail = result.1
+            onChange?()
         }
     }
 
-    /// The check's verdict in plain words.
-    static func plainPreflight(_ verdict: String?, raw: String?, busy: Int) -> String {
-        switch verdict ?? "" {
-        case "ok": return "Ready: the account's login is good and nothing else here is working right now."
-        case "busy": return "The account's login is good, but \(busy) session\(busy == 1 ? " is" : "s are") working right now. They switch too, within about 30 seconds."
-        case "relogin-required": return "This account needs a new login here first. Re-login, then switch."
-        case "login-ending": return "This account's login here ends within hours. Sessions moved to it would stop then: re-login first."
-        case "unknown-target": return "This account isn't signed in on this Mac."
-        default: return raw ?? "Couldn't check this Mac first. The switch checks again before it runs."
-        }
-    }
-
-    /// Another Mac can't be asked before the move; its last reading stands in (the Mac
-    /// itself checks again, the same way, before it switches).
-    static func remotePreflight(_ m: MacStatus, _ u: UsageEntry, now: Date) -> (String, String) {
-        let acct = (m.accounts ?? []).first { a in
-            (u.email != nil && (a.email ?? "").lowercased() == (u.email ?? "").lowercased()) || a.alias == u.alias
-        }
-        guard let a = acct else { return ("not-signed-in", "\(u.displayName) isn't signed in on \(m.displayName).") }
-        if m.online == false { return ("unknown", "\(m.displayName) isn't answering, so the move may not reach it.") }
-        let ends = a.loginExpiresAt?.date
-        if a.status == "relogin_required" || (ends.map { $0 <= now } ?? false) {
-            return ("relogin-required", "\(u.displayName) needs a new login on \(m.displayName) first.")
-        }
-        if let e = ends, e.timeIntervalSince(now) < 6 * 3600 {
-            return ("login-ending", "\(u.displayName)'s login on \(m.displayName) ends \(Fmt.when(e, now: now)). Sessions moved to it would stop then: re-login first.")
-        }
-        let busy = m.busy ?? 0
-        if busy > 0 {
-            return ("busy", "From its last reading: \(busy) session\(busy == 1 ? " is" : "s are") working there. They switch too. \(m.displayName) checks again before it switches.")
-        }
-        return ("ok", "From its last reading: the login there is good and nothing is working. \(m.displayName) checks again before it switches.")
+    /// Drops a confirm that hasn't started (Cancel, or the panel closing).
+    func cancelMove(origin: MoveRequest.Origin? = nil) {
+        guard let r = pendingMove, !r.running, origin == nil || r.origin == origin else { return }
+        pendingMove = nil
+        onChange?()
     }
 
     func confirmMove() {
-        guard var r = pendingMove, !r.refused, r.verdict != nil, !r.running else { return }
+        guard var r = pendingMove, r.canConfirm else { return }
         r.running = true
         pendingMove = r
         Task {
             // --expect: only if it is still on the account the card named.
             await move(macTarget: r.moveTarget, mac: r.mac, to: r.to, expect: r.fromEmail)
             pendingMove = nil
+            onChange?()
         }
     }
 }
@@ -443,11 +418,11 @@ struct AccountsView: View {
 
     private func status(_ u: UsageEntry, _ s: FleetStatus) -> (String, Color) {
         let now = model.now
-        if !Rules.deadOn(u.email, in: s, now: now).isEmpty { return ("Needs a login", DS.bad) }
+        if !Rules.deadOn(u.email, org: u.organizationUuid, in: s, now: now).isEmpty { return ("Needs a login", DS.bad) }
         if !(u.suspectOn ?? []).isEmpty { return ("Switch didn't take", DS.bad) }
         let used = u.usesWindows ? u.codexWindow?.pct : u.sevenDay?.pct
         if (used ?? 0) >= 99 { return ("Used up", DS.bad) }
-        if let e = Rules.loginEnds(u.email, in: s), e.date.timeIntervalSince(now) < Rules.loginSoon {
+        if let e = Rules.loginEnds(u.email, org: u.organizationUuid, in: s), e.date.timeIntervalSince(now) < Rules.loginSoon {
             return ("\(e.mac) login ends \(Fmt.when(e.date, now: now))", DS.warn)
         }
         if !u.usesWindows, u.sevenDay?.willLastToReset == false, let o = u.sevenDay?.projectedExhaustionAt?.date {
@@ -480,7 +455,7 @@ struct AccountsView: View {
         let now = model.now
         let c = model.character(u.alias)
         let acct = (m.accounts ?? []).first { a in
-            (u.email != nil && (a.email ?? "").lowercased() == (u.email ?? "").lowercased()) || a.alias == u.alias
+            (u.email != nil && a.isAccount(u)) || a.alias == u.alias
         }
         let active = m.online != false && m.activeAlias == u.alias
         let ends = acct?.loginExpiresAt?.date
@@ -671,13 +646,11 @@ struct MoveConfirmCard: View {
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous).fill(DS.row))
-            if let u = model.status?.usage(alias: req.to), let p = u.sevenDay?.pct, p >= 90 {
+            if let u = model.status?.usage(alias: req.to), let w = MoveCheck.weekWarning(u, now: model.now) {
                 // The check looks at the login, not the week: say it when the week is nearly gone.
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 12)).foregroundStyle(DS.warn)
-                    Text(p >= 99 ? "\(u.displayName) has used its week (\(Fmt.pct(p))) until \(Fmt.when(u.sevenDay?.resetsAt?.date, now: model.now)): sessions moved there stop at the limit."
-                                 : "\(u.displayName) has used \(Fmt.pct(p)) of its week.")
-                        .font(DS.font(11.5, .semibold)).foregroundStyle(DS.warn).fixedSize(horizontal: false, vertical: true)
+                    Text(w).font(DS.font(11.5, .semibold)).foregroundStyle(DS.warn).fixedSize(horizontal: false, vertical: true)
                 }
             }
             HStack(alignment: .top, spacing: 8) {
@@ -685,19 +658,18 @@ struct MoveConfirmCard: View {
                     Spinner(size: 11)
                     Text(req.isThisMac ? "Checking this Mac…" : "Checking…").font(DS.font(11.5, .semibold)).foregroundStyle(DS.muted)
                 } else {
-                    Image(systemName: req.refused ? "xmark.octagon.fill" : req.verdict == "ok" ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .font(.system(size: 12)).foregroundStyle(req.refused ? DS.bad : req.verdict == "ok" ? DS.good : DS.warn)
+                    Image(systemName: req.tone.icon).font(.system(size: 12)).foregroundStyle(req.tone.color)
                     Text(req.detail ?? "").font(DS.font(11.5, .semibold)).fixedSize(horizontal: false, vertical: true)
                 }
             }
             HStack(spacing: 8) {
                 Spacer()
-                SmallButton("Cancel") { animate(Motion.soft) { model.pendingMove = nil } }
+                SmallButton("Cancel") { animate(Motion.soft) { model.cancelMove() } }
                     .keyboardShortcut(.cancelAction)
                     .disabled(req.running)
                     .opacity(req.running ? 0.5 : 1)
                 if !req.refused {
-                    PrimaryButton(req.running ? "Switching…" : (req.isThisMac ? "Switch" : "Move"), busy: req.running) { model.confirmMove() }
+                    PrimaryButton(req.running ? "Switching…" : req.verb, busy: req.running) { model.confirmMove() }
                         .disabled(req.verdict == nil || req.running)
                         .opacity(req.verdict == nil ? 0.5 : 1)
                         .keyboardShortcut(.defaultAction)
@@ -715,6 +687,25 @@ struct MoveConfirmCard: View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Text(k.uppercased()).smallCaps().frame(width: 52, alignment: .leading)
             Text(v).font(DS.font(12.5, .bold)).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+extension MoveCheck.Tone {
+    /// The icon and colour of the check's line, the same in every confirm.
+    var icon: String {
+        switch self {
+        case .checking, .warn: return "exclamationmark.triangle.fill"
+        case .ok: return "checkmark.circle.fill"
+        case .refused: return "xmark.octagon.fill"
+        }
+    }
+    var color: Color {
+        switch self {
+        case .checking: return DS.muted
+        case .ok: return DS.good
+        case .warn: return DS.warn
+        case .refused: return DS.bad
         }
     }
 }
@@ -744,8 +735,8 @@ struct RenewCard: View {
             }
             if i.active || cmd == nil {
                 // In use there: swap-guard login refuses it (it would end the token in use).
-                step(1, "In Claude Code on \(i.mac), sign in again as \(who):", copy: "/login")
-                step(2, "Then in Terminal on \(i.mac), save the new login for swapping:", copy: "cswap add")
+                step(1, "In Claude Code on \(i.mac), run /login and sign in as \(who):", copy: "/login")
+                step(2, "overclaude saves it within about 2 minutes (you'll get a notification). Only if it says it couldn't, run this in Terminal on \(i.mac):", copy: "cswap add")
                 if i.active {
                     Text("swap-guard login refuses the account a Mac is on, so it is renewed from inside Claude Code. Or switch \(i.mac) to another account first, then re-login this one.")
                         .font(DS.font(10.5, .medium)).foregroundStyle(DS.muted).fixedSize(horizontal: false, vertical: true)

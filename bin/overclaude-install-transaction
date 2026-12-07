@@ -219,8 +219,21 @@ def load_journal(root, ident, allowed, home):
         value = json.loads(raw)
     except (ValueError, UnicodeError, RecursionError):
         raise TransactionError('invalid transaction journal') from None
-    if not isinstance(value, dict) or value.get('id') != ident or value.get('version') != 1 or value.get('home') != str(home) or value.get('state') not in ('prepared', 'applying', 'committed', 'rolled_back', 'conflict', 'recovered-with-edits') or not isinstance(value.get('entries'), list):
+    if not isinstance(value, dict) or value.get('id') != ident or value.get('version') != 1 or not isinstance(value.get('home'), str) or not os.path.isabs(value['home']) or value.get('state') not in ('prepared', 'applying', 'committed', 'rolled_back', 'conflict', 'recovered-with-edits') or not isinstance(value.get('entries'), list):
         raise TransactionError('invalid transaction journal')
+    # A journal written before the home folder's real path changed (moved, or now
+    # reached through a link) names files under the old path: read them under the
+    # current one. Nothing is written from a target alone: a rollback writes a file
+    # only when the live file at home/rel resolves to that very target.
+    recorded = value['home']
+    def rebase(snap):
+        if recorded != str(home) and isinstance(snap, dict) and isinstance(snap.get('target'), str):
+            if snap['target'] == recorded or snap['target'].startswith(recorded.rstrip('/') + '/'):
+                snap['target'] = str(home) + snap['target'][len(recorded.rstrip('/')):]
+    for item in value['entries']:
+        if isinstance(item, dict):
+            rebase(item.get('before')); rebase(item.get('after'))
+    value['home'] = str(home)
     seen = set()
     for item in value['entries']:
         if not isinstance(item, dict) or item.get('rel') not in allowed or item['rel'] in seen or item.get('status') not in ('planned', 'intent', 'applied', 'rolled_back', 'skipped', 'conflict', 'retained'):
@@ -245,11 +258,11 @@ def load_journal(root, ident, allowed, home):
         removable = item['rel'] in RETIRED or not item['before']['exists']
         if (not item['after']['exists'] and not removable) or item['before']['target'] != item['after']['target'] or item['before']['link'] != item['after']['link']:
             raise TransactionError('invalid transaction target')
-    # A finished journal written by an older kit lists only the files that kit managed;
-    # it is never rolled back, so a file added to the kit since then may be missing from
-    # it. A journal that could still be rolled back must cover every managed file.
-    finished = value['state'] in ('committed', 'rolled_back', 'recovered-with-edits')
-    if not seen or (seen != allowed and not finished):
+    # A journal written by an older kit lists only the files that kit managed, so a
+    # file added to the kit since then may be missing from it. That kit touched none
+    # of the missing ones, so a rollback of the files it lists is complete; every
+    # file it lists must still be one this kit knows (or has retired).
+    if not seen:
         raise TransactionError('transaction entries are incomplete')
     if value['state'] == 'committed' and any(item['status'] not in ('applied', 'skipped') for item in value['entries']):
         raise TransactionError('invalid committed transaction')
@@ -379,13 +392,32 @@ def plan(payload, home, version, verifier):
         elif rel == SHARED[2]:
             desired = merge_settings(old, fragment)
             # Preserve formatting on semantically identical JSON.
-            if old and json.loads(old) == json.loads(desired):
+            if old and old.strip() and json.loads(old) == json.loads(desired):
                 desired = old
         else:
             desired = old or b''
-            if b'# --- claude-swap integration (begin) ---' not in desired:
+            begin = b'# --- claude-swap integration (begin) ---'
+            end = b'# --- claude-swap integration (end) ---'
+            if begin not in desired:
                 desired += (b'\n' if desired and not desired.endswith(b'\n') else b'') + (b'\n' if desired else b'') + snippet
                 print('  [!] Open a new shell or source ~/.zshrc')
+            elif desired.count(begin) == 1 and desired.count(end) == 1 and desired.index(begin) < desired.index(end):
+                # The marked block is the kit's own (uninstall removes it): bring it up to
+                # date. The old block stays in the transaction journal for rollback; a
+                # file with broken markers is left alone (verify reports it).
+                i = desired.index(begin); j = desired.index(end) + len(end)
+                if j < len(desired) and desired[j:j + 1] == b'\n':
+                    j += 1
+                block = snippet if snippet.endswith(b'\n') else snippet + b'\n'
+                if desired[i:j] != block:
+                    # The file is replaced by a rename in its own folder (through a link
+                    # too): a folder we can't write to keeps the old block rather than
+                    # failing the whole install (verify still reports the difference).
+                    if not os.access(os.path.dirname(before['target']) or '.', os.W_OK):
+                        print('  [!] ~/.zshrc is in a folder overclaude can\'t write to: kept its older overclaude block (update it by hand, or re-run overclaude install once it is writable)')
+                    else:
+                        desired = desired[:i] + block + desired[j:]
+                        print('  [~] updating the overclaude block in ~/.zshrc (the old one is kept in the install journal); open a new shell or source ~/.zshrc')
         if len(desired) > LIMIT:
             raise TransactionError('desired file exceeds size limit')
         target_mode = mode if mode is not None else (before['mode'] if before['exists'] else 0o644)

@@ -77,7 +77,7 @@ def verify(payload, home, version):
         else:
             block = zshrc[zshrc.index(begin):zshrc.index(end) + len(end)]
             if block != snippet.strip():
-                notes.append("existing shell integration differs from the bundled snippet; installer preserves it")
+                notes.append("existing shell integration differs from the bundled snippet; overclaude install updates it")
     except (OSError, UnicodeError, ValueError):
         errors.append("shell integration is missing or unreadable")
     try:

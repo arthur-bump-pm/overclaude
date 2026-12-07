@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # handoff-inject.sh — Claude Code SessionStart hook (matcher: startup).
 # Injects a pending handoff package for this cwd into the new session's
-# context, then archives it. Contract: always exit 0, silent on every
-# error path, defensive jq parsing, tolerate missing state root.
+# context, then archives it; an expired one is archived with a one-line note.
+# Contract: always exit 0, silent on every error path, defensive jq parsing,
+# tolerate missing state root.
 exec 2>/dev/null
 
 STATE_ROOT="$HOME/.claude-swap-backup"
@@ -52,8 +53,11 @@ fhash="${fhash%.md}"
 ts="$(date -u +%Y%m%d-%H%M%S)"
 
 if [ "$age" -ge "$PENDING_TTL" ]; then
-    # Expired -> archive with -expired suffix, no output.
-    mkdir -p "$ARCHIVE_DIR" && mv -f "$P" "$ARCHIVE_DIR/$ts-$fhash-expired.md"
+    # Expired -> archive with -expired suffix, and say so in one line (it can be restored).
+    if mkdir -p "$ARCHIVE_DIR" && mv -f "$P" "$ARCHIVE_DIR/$ts-$fhash-expired.md"; then
+        mins=$(( (age - PENDING_TTL) / 60 )); [ "$mins" -ge 1 ] || mins=1
+        printf '%s\n' "overclaude (handoff): a handoff for this folder expired $mins min ago. Say 'restore my handoff' (/handoff restore) to load it."
+    fi
     exit 0
 fi
 
@@ -93,6 +97,6 @@ else
         /^## / { flush() }
         { buf = buf $0 "\n" }
         END { flush() }'
-    printf '\n%s\n' "[handoff-inject] This package is ${size} bytes, over the hook output budget, so only the sections above were injected. Read the FULL package before continuing: $A"
+    printf '\n%s\n' "overclaude (handoff): this package is ${size} bytes, over the hook output budget, so only the sections above were injected. Read the FULL package before continuing: $A"
 fi
 exit 0

@@ -1,11 +1,11 @@
 ---
 name: swap
-description: "Claude account management: switch accounts (hot-swap all sessions), account/usage dashboard, revive a dead account token safely (relogin), add an account, auto/instant swap settings, artifact search, spend report, run-out forecast (which account to use first), this Mac's memory (what is using it, cleaning up orphaned processes), kit health check, continue in the Codex CLI, your other Macs (fleet status, switch them off a capped account, start a session there). Use ONLY when the user explicitly asks for one of these in their own words (e.g. 'swap me to work', 'my work account says relogin', 'check my setup')."
-argument-hint: "[account] [handoff|restart|now|force] | codex | add | relogin <account> | forecast | auto [on|off|status|instant on|off|prewarm on|off] [threshold N] [model X] | artifacts [words] [account X] | spend [days N] | mem [clean|watch|autoclean|nudge|gate on|off] | fleet [swap] | remote <mac> [goal] | doctor [fix]"
+description: "Claude account management: switch accounts (hot-swap all sessions), account/usage dashboard, revive a dead account token safely (relogin), add an account, auto/instant swap settings, artifact search, spend report, where the usage goes and how to waste less (burn, burn fix, the burn guard), run-out forecast (which account to use first), this Mac's memory (what is using it, cleaning up orphaned processes), kit health check, continue in the Codex CLI, your other Macs (fleet status, switch them off a capped account, start a session there). Use ONLY when the user explicitly asks for one of these in their own words (e.g. 'swap me to work', 'my work account says relogin', 'check my setup')."
+argument-hint: "[account] [handoff|restart|force] | codex | add | relogin <account> | forecast | auto [on|off|status|instant|retry|loop|checkpoint|prewarm|burn on|off] [threshold N] [model X] | artifacts [words|carry] [account X] | spend [days N] | burn [fix] | mem [clean|watch|autoclean|nudge|gate on|off] | fleet [swap] | remote <mac> [goal] | doctor [fix]"
 allowed-tools: Bash(cswap *), Bash(swap-guard *), Bash(overclaude doctor), Bash(overclaude doctor *), Bash(bash *doctor.sh*)
 ---
 
-Consent gate. If this skill was invoked by you (the model) rather than typed by the user, first confirm the user explicitly asked, in their own words in this conversation, for this account action (switch, relogin, add, auto/instant settings, artifacts search, spend report, memory check/cleanup, continue in Codex, fleet, remote session, doctor). Don't invoke it on your own initiative — not after a usage-limit error (the instant-swap hook handles that) and not to "help" mid-task; without that request, stop and ask. Fix a dead account token with `swap-guard login <N>` (the relogin section), never a plain `/login`, which kills the live account's token.
+Consent gate. If this skill was invoked by you (the model) rather than typed by the user, first confirm the user explicitly asked, in their own words in this conversation, for this account action (switch, relogin, add, auto/instant settings, artifacts search, spend report, burn report or fixes, memory check/cleanup, continue in Codex, fleet, remote session, doctor). Don't invoke it on your own initiative — not after a usage-limit error (the instant-swap hook handles that) and not to "help" mid-task; without that request, stop and ask. Fix a dead account token with `swap-guard login <N>` (the relogin section), never a plain `/login`, which kills the live account's token.
 
 # /swap — Claude account switcher
 
@@ -17,7 +17,7 @@ Consent gate. If this skill was invoked by you (the model) rather than typed by 
 ## Parsing $ARGUMENTS
 
 <!-- SHARED:RESERVED-WORDS BEGIN -->
-Treat `$ARGUMENTS` as a token SET, not positions. Reserved keywords — `add`, `handoff`, `restart`, `now`, `force`, `status`, `cancel`, `history`, `restore`, `auto`, `doctor`, `relogin`, `artifacts`, `codex`, `spend`, `forecast`, `fleet`, `remote`, `mem` — are flags/subcommands wherever they appear; the first non-reserved token is the target account (slot number, email, or alias). An account aliased to a reserved word stays reachable via slot number or email — error messages must say so. Ignore redundant reserved tokens, with a brief note.
+Treat `$ARGUMENTS` as a token SET, not positions. Reserved keywords — `add`, `handoff`, `restart`, `force`, `status`, `cancel`, `history`, `restore`, `auto`, `doctor`, `relogin`, `artifacts`, `codex`, `spend`, `burn`, `forecast`, `fleet`, `remote`, `mem` — are flags/subcommands wherever they appear; the first non-reserved token is the target account (slot number, email, or alias). An account aliased to a reserved word stays reachable via slot number or email — error messages must say so. Ignore redundant reserved tokens, with a brief note.
 <!-- SHARED:RESERVED-WORDS END -->
 
 Example: `/swap work handoff` ≡ `/swap handoff work`.
@@ -27,10 +27,10 @@ Example: `/swap work handoff` ≡ `/swap handoff work`.
 | Command | Effect | Guards |
 |---|---|---|
 | `/swap` | dashboard (accounts, usage, token health, live-session table); never switches | — |
-| `/swap <target>` | hot-swap, session continues (default, ~90% of uses) | preflight |
+| `/swap <target>` | hot-swap, session continues (default, ~90% of uses): `swap-guard switch` | preflight (inside the switch) |
 | `/swap <target> force` | hot-swap bypassing busy guard | health gate only |
-| `/swap <target> handoff [now] [force]` | delegate to `/handoff <target>`: preflight → package (+ artifact snapshot) → switch → flag + exit instructions | preflight |
-| `/swap <target> restart [now] [force]` | preflight → switch → flag `{mode:"restart", sessionId}` → exit → wrapper `--resume <id>` | preflight |
+| `/swap <target> handoff [force]` | delegate to `/handoff <target>`: preflight → package (+ artifact snapshot) → switch → flag + exit instructions | preflight |
+| `/swap <target> restart [force]` | `swap-guard switch` → flag `{mode:"restart", sessionId}` → exit → wrapper `--resume <id>` | preflight |
 | `/swap add` | register a new account without touching the live login (`swap-guard login --new`) | — |
 | `/swap relogin <target>` | revive a dead token without killing the live account's (`swap-guard login <target>`) | browser sign-in |
 | `/swap auto [on\|off\|status] [threshold N] [model X]` | busy-aware auto-switching LaunchAgent (opt-in) | defers proactive switches while sessions are busy |
@@ -39,11 +39,13 @@ Example: `/swap work handoff` ≡ `/swap handoff work`.
 | `/swap auto checkpoint [on\|off]` | tell a running session once to wrap up and save progress when the account nears its limit (default on) | once per agent per window |
 | `/swap auto loop [on\|off]` | tell Claude to rethink when the same tool call fails the same way 3 times in a row (opt-in) | silent otherwise |
 | `/swap auto instant [on\|off]` | instant swap the moment a usage cap stops a session (default on) | dead/disabled/API-key accounts never targeted |
+| `/swap auto burn [on\|off]` | the burn guard: tell a session when its context passes 250k tokens or its usage passes $100 (and each doubling) (default on) | it offers /handoff or /compact, never does either |
 | `/swap codex` | continue this work in the Codex CLI (delegates to `/handoff codex`) | Codex CLI + overcodex installed, Codex account has room |
 | `/swap forecast` | when your accounts run out at this pace, and which account to use first so its week doesn't reset unused | — |
 | `/swap mem [clean]` | this Mac's memory: in use, swap, the biggest apps, each session with its child processes, orphaned helpers, what to close; `clean` stops orphaned helpers | never closes an app or a live session |
 | `/swap mem watch\|autoclean\|nudge\|gate [on\|off]` | the memory watcher (every minute) and what it does when memory gets tight: clean up orphans, tell every session to hold back, refuse new subagents at critical (all on by default) | — |
 | `/swap spend [days N]` | what your usage would cost at API prices, by model / account / day, vs your plans | — |
+| `/swap burn [fix]` | where the usage goes on every Mac (project, branch, kind of work, model, costliest sessions) and what wastes it; `fix` lists the fixes (park unused skills, a smaller auto-compact window), each with undo | a fix is applied only when the user picks it |
 | `/swap fleet [swap\|auto on\|off]` | your other Macs: sessions, accounts, dead logins; `swap` moves Macs on a capped account to the one with the most room; `auto off` stops the instant swap here from moving them | Macs added with `overclaude fleet add` |
 | `/swap remote <mac> [goal]` | start a Claude session on another Mac that you drive from claude.ai/code or the app; `remote list\|logs\|stop <mac>` | a /login login on that Mac |
 | `/swap artifacts carry` | after an account change, copy this session's artifacts to the account you are on now (new links) | only this session's artifacts |
@@ -52,9 +54,9 @@ Example: `/swap work handoff` ≡ `/swap handoff work`.
 | `/handoff ...` | same-account handoff, `status`, `cancel`, `history`, `restore` — owned by the handoff skill, never duplicated here | — |
 
 Edge rulings:
-- `/swap <target> now` without `handoff`/`restart` → error: `now` only modifies handoff/restart.
 - `/swap handoff` (no target) → error: "did you mean /handoff? For an account aliased 'handoff' use slot number/email."
-- `auto` present → the remaining tokens are auto arguments (`on`/`off`/`status`/`instant`/`retry`/`loop`/`prewarm`/`checkpoint`, `threshold <50-99.9>`, `model <names>`), never a target.
+- `auto` present → the remaining tokens are auto arguments (`on`/`off`/`status`/`instant`/`retry`/`loop`/`prewarm`/`checkpoint`/`burn`, `threshold <50-99.9>`, `model <names>`), never a target.
+- `burn` present (without `auto`) → `/swap burn [fix]`; the only other meaningful token is `fix`; it never has a target and never switches.
 - `doctor` present → the only other meaningful token is `fix`; nothing after `doctor` is ever a target.
 - `artifacts` present → the remaining tokens are search words (and `account <X>`), never a target; `artifacts carry` is the carry command, not a search.
 - `relogin` takes the target account as its argument; it never switches.
@@ -64,50 +66,48 @@ Edge rulings:
 - `mem` takes an optional `clean`, or `watch`/`autoclean`/`nudge`/`gate` with `on`/`off` (alone → status); it never has a target and never switches.
 - `spend` takes an optional `days N` (default 7); it has no target.
 - `codex` present (e.g. `/swap codex`, `/swap codex handoff`) → invoke the handoff skill as `/handoff codex` (continue in the Codex CLI); `codex` is never a Claude account target. This takes precedence over the `/swap handoff` (no target) ruling. An account aliased `codex` stays reachable by slot number or email.
-- Target is already the active account → cswap returns reason `already-active`; report the no-op, do nothing else.
+- Target is already the active account → `swap-guard switch` returns reason `already-active`; report the no-op, do nothing else.
 - Flag mode vocabulary matches the command names exactly: `{"mode":"handoff"}` and `{"mode":"restart","sessionId":...}` — never "fresh"/"resume" or other synonyms.
 
 ## Preflight recipe (byte-identical copy lives in the handoff skill)
 
 <!-- SHARED:PREFLIGHT-RECIPE BEGIN -->
-1. Run `swap-guard preflight <target>` and read `.verdict` from its JSON output.
+1. Gate, checks only (the handoff skill runs it before packaging; `/swap` goes straight to step 3, which runs the same gate itself): run `swap-guard preflight <target>` and read `.verdict` from its JSON output.
 2. If `unknown-target` → report `.detail` and stop. If `relogin-required` → refuse to switch (this includes a login past its end date); give the recovery recipe: `/swap relogin <N>` (runs `swap-guard login <N>`: saves the live account's token first, signs in inside a throwaway profile, registers slot N), then retry. Never suggest a plain `/login` + `cswap add`: signing in over the live account overwrites its newest token before cswap saved it, which kills the live account next. If `busy` and the `force` token was NOT given → stop and show the `.busy` table (pid, sessionId, cwd, kind, entrypoint, status; missing status means possibly-busy); tell the user to re-run with `force` to override. If `login-ending` → refuse to switch: the target's login ends within hours (`.detail` says when), so sessions moved there would stop then; relay `.detail` — renew first with `/swap relogin <N>`, then retry. `force` never overrides it.
-3. If `ok` (or `busy` overridden by `force`) → run `cswap switch <target> --json`, then report `.reason` and every entry of `.warnings[]` to the user.
+3. Switch: run `swap-guard switch <target> --json`, adding `--force` only when the `force` token was given. It re-runs the gate, switches every session on this Mac, logs the switch and posts the notification (through the same checks as Huddle's Move). `.switched: true` → report every entry of `.warnings[]` to the user. `.reason: "already-active"` → report the no-op. Any other `.reason` is a refusal with the same names as `.verdict` (apply step 2; the busy table is in `.busy`) or `switch-failed` (relay `.detail`). The raw `cswap` command is only the panic recipe's last resort.
 <!-- SHARED:PREFLIGHT-RECIPE END -->
 
 ## `/swap` — dashboard
 
-Render from the auto-collected context above, then stop. Never switch from the dashboard. Also run `swap-guard logins --text` and show each account's login end date; flag any inside 3 days with its renew command (an inactive account: `/swap relogin <N>`; the active one: `/login` signing in again with that SAME account, then `cswap add` — the preflight rule against a plain `/login` is about signing in over the live login with a DIFFERENT account, which this is not).
+Render from the auto-collected context above, then stop. Never switch from the dashboard. Also run `swap-guard logins --text` and show each account's login end date; flag any inside 3 days with its renew command (an inactive account: `/swap relogin <N>`; the active one: "In Claude Code, run /login and sign in as <email>. overclaude saves it within about 2 minutes (you'll get a notification). Only if it says it couldn't: `cswap add`." — the preflight rule against a plain `/login` is about signing in over the live login with a DIFFERENT account, which this is not).
 - Accounts table: slot number, alias, email, active marker, usageStatus/token health.
 - Live-session table: pid, sessionId (first 8 chars), cwd, kind, entrypoint, status (missing status → show "unknown (possibly busy)").
 
 ## `/swap <target>` — hot-swap (default)
 
-Run the preflight recipe. On a successful switch, confirm with exactly this shape, filled from the switch JSON and the sessions table:
+Run recipe step 3 (`swap-guard switch`; it runs the gate itself, so skip steps 1–2 and apply step 2 to a refusal). On a successful switch, confirm in this shape, filled from the switch JSON (`.toLabel`, `.to`) and the sessions table:
 
-> Switched <from> → <to> (slot <N>, <email>). reason: <reason>; warnings: <warnings[] or "none">.
-> Blast radius: this flips all <count> live Claude Code sessions on this machine (every session in the table above) within ~30 s. Statusline updates within ~10 s; rate-limit bars lag until the new account serves a response.
+> Switched to **<toLabel>** (<to>). All <count> Claude Code sessions on this Mac use it within ~30 s.
 
-The blast-radius line is required in every hot-swap confirmation.
+Add one more line only when the switch JSON has warnings: `Heads-up: <each entry of warnings[]>`. The session count (every live session, this one included) is required: the switch moves all of them.
 
-## `/swap <target> handoff [now] [force]`
+## `/swap <target> handoff [force]`
 
-1. Invoke the handoff skill with the target, passing `now`/`force` through (`/handoff <target> [now] [force]`). It runs preflight steps 1–2, packages (including the artifact snapshot, which must happen while still on the owning account), THEN switches.
+1. Invoke the handoff skill with the target, passing `force` through (`/handoff <target> [force]`). It runs preflight steps 1–2, packages (including the artifact snapshot, which must happen while still on the owning account), THEN switches.
 2. Do not run the preflight, switch, package, flag, or exit instructions yourself — that logic lives only in the handoff skill.
 
-## `/swap <target> restart [now] [force]`
+## `/swap <target> restart [force]`
 
-1. Run the preflight recipe.
+1. Run recipe step 3 (`swap-guard switch`, as in the hot-swap; a refusal stops here).
 2. After a successful switch, get your own sessionId: `swap-guard whoami` → `.sessionId`.
 3. Run `swap-guard flag '{"mode":"restart","sessionId":"<sessionId>"}'` with the actual id substituted.
-4. Tell the user: exit with Ctrl+D — the shell wrapper relaunches `claude --resume <sessionId>` on the new account with full context (flag honored only in the same directory, within 300 s).
-5. `now` token: phase-2 idle-kill is not built yet (`swap-guard schedule-kill` is a stub); say so and give the Ctrl+D instruction.
+4. Tell the user: type /exit (or press Ctrl+D twice) — the shell wrapper relaunches `claude --resume <sessionId>` on the new account with full context and the same flags (honored only in the same directory, within 10 minutes).
 
 ## `/swap auto [on|off|status] [threshold N] [model X]`
 
 Opt-in background auto-switching: a LaunchAgent runs `swap-guard auto tick` every 3 min. Each tick asks `cswap auto` for a dry-run decision; a PROACTIVE switch (nearing the threshold) is deferred while any live session is busy, an AT-LIMIT switch proceeds (the account is stalled anyway), dead-token targets are skipped, and cswap's cooldown applies. (cswap's "failover" for unreadable usage needs 3 consecutive failures inside one long-running process, so the per-tick agent does not fail over.) Install validates the arguments and runs a probe tick that never switches; a bad value is refused up front. A macOS notification announces each switch.
-- `on` → confirm the blast radius first ("switches flip ALL live sessions"), then run `swap-guard auto install` with `--threshold N` (if omitted, swap-guard passes 97) and `--model X` if given (suggest `--model Fable` when the scoped bucket is the usual wall). Report the JSON.
-- `off` → `swap-guard auto uninstall`.
+- `on` → confirm the blast radius first ("switches flip ALL live sessions"), then run `swap-guard auto install` (`swap-guard auto on` is the same) with `--threshold N` (if omitted, swap-guard passes 97) and `--model X` if given (suggest `--model Fable` when the scoped bucket is the usual wall). Report the JSON.
+- `off` → `swap-guard auto uninstall` (same as `swap-guard auto off`).
 - `status` (default) → `swap-guard auto status`; render loaded yes/no and the recent ticks (ts, action, reason) as a table.
 Note: a session paused at a usage limit does not resume by itself after a background switch — the user sends any message and it goes through on the new account.
 
@@ -142,13 +142,13 @@ Why this exists: refresh tokens rotate and are single-use. A plain `/login` whil
 
 1. Tell the user a browser window will open and they must sign in as `<target>`'s email (from the accounts context). It opens in that account's Chrome profile when one is known (saved with `swap-guard browser set <account> <profile>`, or the profile signed in to the same Google address; the command's stderr names it); `swap-guard browser list` shows the choices. The user still clicks Approve themselves — never automate it.
 2. Run `swap-guard login <target>` with a 10-minute Bash timeout. It saves the live account's token (`cswap add`), signs in inside a throwaway `CLAUDE_CONFIG_DIR` (the live login is never touched), checks the signed-in email, registers the slot, re-anchors cswap on the live account, and deletes the throwaway profile and its keychain item.
-3. Report the JSON. Errors (nothing about the live account changed in any of them): `wrong-account` → the user signed in with a different email; `target-is-live` → the dead account IS the live one: `/login` inside Claude Code, then `cswap add`; `cswap-add-cancelled` → cswap wanted a y/N confirmation (usually an organization change) that only a terminal can answer — relay `.detail`, which names the exact command to run in a terminal (there the prompt reaches the user); `cswap-list-failed` → relay the detail; `ambiguous-target` → ask for the slot number; `unknown-target` → show the accounts table; `capture-failed` → the LIVE account's own token could not be saved, so nothing else was attempted — run `cswap list` to see why (often the live account itself needs `/login` + `cswap add`); `login-failed` → the browser sign-in did not complete, retry; `cswap-add-failed` → relay `.detail`; `cswap-not-found` / `claude-not-found` → run `overclaude doctor`. On success with `reanchored: false`, relay `.detail` (cswap may show the wrong active account until `cswap add` runs). If the command cannot open a browser from here, tell the user to run `swap-guard login <target>` in any terminal.
+3. Report the JSON. Errors (nothing about the live account changed in any of them): `wrong-account` → the user signed in with a different email; `target-is-live` → the dead account IS the live one: "In Claude Code, run /login and sign in as <email>. overclaude saves it within about 2 minutes (you'll get a notification). Only if it says it couldn't: `cswap add`."; `cswap-add-cancelled` → cswap wanted a y/N confirmation (usually an organization change) that only a terminal can answer — relay `.detail`, which names the exact command to run in a terminal (there the prompt reaches the user); `cswap-list-failed` → relay the detail; `ambiguous-target` → ask for the slot number; `unknown-target` → show the accounts table; `capture-failed` → the LIVE account's own token could not be saved, so nothing else was attempted — run `cswap list` to see why (often the live account itself needs `/login` + `cswap add`); `login-failed` → the browser sign-in did not complete, retry; `cswap-add-failed` → relay `.detail`; `cswap-not-found` / `claude-not-found` → run `overclaude doctor`. On success with `reanchored: false`, relay `.detail` (cswap may show the wrong active account until `cswap add` runs). If the command cannot open a browser from here, tell the user to run `swap-guard login <target>` in any terminal.
 
 ## `/swap add` — register a new account
 
-1. Tell the user a browser window will open for the NEW account's sign-in. No `/logout` is needed and live sessions are unaffected.
+1. In the same message, tell the user a browser window will open for the NEW account's sign-in (no `/logout` needed, live sessions are unaffected) and ask what to call it ("What should I call it? e.g. work, personal"). Don't wait for the name before step 2.
 2. Run `swap-guard login --new` with a 10-minute Bash timeout (same throwaway-profile flow as relogin; registers the next free slot and returns it as `.slot`). Errors as in relogin step 3.
-3. `cswap alias <.slot> <name>` — optional; do not use a reserved word (any word in the reserved-keywords list above, e.g. `codex`, `spend`, `fleet`).
+3. Run `cswap alias <.slot> <name>` with the name they gave (ask again only if they gave none). Never a reserved word (any word in the reserved-keywords list above, e.g. `codex`, `spend`, `fleet`): suggest another.
 
 ## `/swap forecast`
 
@@ -163,6 +163,12 @@ Run `swap-guard forecast --text` and relay it: when the weekly (and Fable) limit
 ## `/swap spend [days N]`
 
 Run `swap-guard spend --days N` (default 7; the first run reads up to a week of session logs and can take ~30 s, later runs reuse a per-file cache). Render: total `usd` vs `planUsd` with `ratio` ("$1,774 of API-priced usage over 7 days — 19.2× what your plans cost for those days"), then `byModel` (model, $, share %), `byAccount` (label, $, plan $, ratio), `byDay`, and `topSessions` (first 8 chars of sessionId, $, fableShare %). Say once that it is an estimate at API list prices as of `pricesAsOf` (subscriptions are not billed per token), and list `unpricedModels` if any. Plan prices come from each account's tier; the user can override them in `~/.claude-swap-backup/plans.json` as `{"<slot>": <usd-per-month>}`.
+
+## `/swap burn [fix]`
+
+- `/swap burn` → run `swap-guard burn --text` (add `--days N` when the user gives a span; up to 90) and relay it: where the usage goes on every Mac (project, branch, kind of work, model, the costliest sessions), what wastes it, and what 1% of a week is per model.
+- `/swap burn fix` → run `swap-guard burn fix list` and show each fix with its id and its before/after number. Apply one only when the user picks it: `swap-guard burn fix apply <id>`; each can be undone with `swap-guard burn fix undo <id>`.
+- `/swap auto burn on|off` → `swap-guard burn-guard on|off`; `auto burn` alone → `swap-guard burn-guard status`. The burn guard tells a session when its context passes 250k tokens (again past 1.6×) or its usage passes $100 (and each doubling); it suggests /compact or offers /handoff, never does either.
 
 ## `/swap fleet [swap]`
 
@@ -193,7 +199,7 @@ If `swap-guard whoami` reports `.entrypoint == "claude-vscode"`:
 
 ## Panic recipes
 
-- Active account hard-limited (this session cannot complete even the /swap turn): tell the user to run `swap <target>` (shell alias for `cswap switch`) in ANY terminal; all live sessions adopt the new credential within ~30 s.
+- Active account hard-limited (this session cannot complete even the /swap turn): tell the user to run `swap <target>` (shell alias for `swap-guard switch`: the same checks, log and notification; add `--force` if it reports busy sessions) in ANY terminal; all live sessions adopt the new credential within ~30 s. Raw last resort, only if that command itself fails: `cswap switch <target>` (no checks, no log).
 - Target token dead (preflight `relogin-required`): `/swap relogin <N>` (or `swap-guard login <N>` in a terminal), then retry the swap. Never a plain `/login`.
 
 ## Claude-first weekly fallback

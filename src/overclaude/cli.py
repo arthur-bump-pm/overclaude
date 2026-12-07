@@ -79,12 +79,25 @@ def _update(check_only):
     return rc
 
 
+WHAT_YOU_CAN_DO = """overclaude — more than one Claude account, one continuous conversation.
+
+What you can do:
+  overclaude dash      every account's week, when it runs out, the Macs and sessions on it
+  overclaude doctor    check the setup; every problem comes with its fix (--fix applies the safe ones)
+  overclaude update    get the newest version and reinstall the kit
+  overclaude fleet     your other Macs: status, move one to another account (move), the take agent (agent)
+  overclaude install   install or refresh the kit (safe to run again)
+
+Inside Claude Code: /swap (switch accounts and more) and /handoff (continue in a fresh session).
+All commands: overclaude --help"""
+
+
 def main():
     ap = argparse.ArgumentParser(
         prog="overclaude",
         description="Claude Code, overclocked — /swap, /handoff, statusline.",
     )
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("install", help="install/refresh the kit into ~/.claude (idempotent, backs everything up)")
     sub.add_parser("verify", help="check installed kit files and hooks offline")
     p_recover = sub.add_parser("recover", help="inspect or recover an interrupted managed-file transaction", allow_abbrev=False)
@@ -109,13 +122,17 @@ def main():
     p_up = sub.add_parser("update", help="upgrade overclaude from PyPI and reinstall the kit")
     p_up.add_argument("--check", action="store_true", help="only report installed vs latest")
     sub.add_parser("dash", help="everything at a glance: each account's week and Fable used, when it runs out, the Macs on it, sessions")
-    p_fl = sub.add_parser("fleet", help="your other Macs over Tailscale SSH: add <host> | rm <host> | list | status | swap [--from <email>] [--dry-run] | auto on|off")
+    p_fl = sub.add_parser("fleet", help="your other Macs over Tailscale SSH: add <host> | rm <host> | list | status | swap [--from <email>] [--dry-run] | move <mac|local> --to <account> | agent on|off|status | auto on|off")
     p_fl.add_argument("args", nargs=argparse.REMAINDER)
     p_rm = sub.add_parser("remote", help="a Claude session on another Mac, driven from claude.ai/code: start <mac> [goal] | list <mac> | logs|stop|attach <mac> <name>")
     p_rm.add_argument("args", nargs=argparse.REMAINDER)
     sub.add_parser("path", help="print the bundled payload directory")
     sub.add_parser("version", help="print the overclaude version")
     args = ap.parse_args()
+
+    if args.cmd is None:
+        print(WHAT_YOU_CAN_DO)
+        return
 
     if args.cmd == "install":
         sys.exit(_run_script("install.sh"))

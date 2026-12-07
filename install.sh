@@ -35,7 +35,6 @@ die()          { echo "install: ERROR: $1" >&2; exit 1; }
 
 echo "== overclaude installer =="
 echo "   kit:   $SCRIPT_DIR"
-echo "   epoch: $EPOCH"
 echo
 
 # ---------------------------------------------------------------------------
@@ -171,7 +170,7 @@ for vcmd in cswap swap-guard; do
     echo "  [ok] $vcmd resolves"
   else
     note_warn "$vcmd does NOT resolve — the kit will not work until this is fixed."
-    note_warn "  If pipx just installed it, open a new shell (exec zsh) and re-check."
+    note_warn "  If pipx just installed it, open a new shell (or: source ~/.zshrc) and re-check."
   fi
 done
 echo
@@ -256,4 +255,21 @@ if [ "${#WARNED[@]}" -gt 0 ]; then
 fi
 echo
 echo "Runtime state lives under ~/.claude-swap-backup/ (managed by cswap and the scripts)."
-echo "Done."
+echo
+# What to do next: register the first account, or load the new hooks.
+N_ACCTS=$(jq -r '(.accounts // {}) | length' "$HOME/.claude-swap-backup/sequence.json" 2>/dev/null)
+case "$N_ACCTS" in ''|*[!0-9]*) N_ACCTS=0;; esac
+if [ "$N_ACCTS" -eq 0 ]; then
+  echo "Next:"
+  echo "  1) cswap add            registers the Claude account you are logged in as"
+  echo "  2) cswap alias 1 work   gives it a short name"
+  echo "  3) open a NEW Claude Code session (it loads the hooks)"
+  echo "  Add a second account later with /swap add."
+else
+  echo "Next: restart open Claude Code sessions so they load the new hooks."
+fi
+if [ "${#WARNED[@]}" -gt 0 ]; then
+  echo "Installed with ${#WARNED[@]} warning(s) — run: overclaude doctor"
+else
+  echo "Done."
+fi

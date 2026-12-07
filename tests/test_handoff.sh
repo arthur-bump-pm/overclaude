@@ -42,10 +42,10 @@ arm "$HOME/ko.md"
 chars=$(inject | LC_ALL=en_US.UTF-8 wc -m | tr -d ' ')
 assert_le "$chars" 10000 "multibyte output under 10k characters"
 
-# Expired package: archived as -expired, nothing printed.
-arm "$HOME/small.md" 700
+# Expired package: archived as -expired; one line says so (Top-15 #6), never the package.
+arm "$HOME/small.md" 780
 out=$(inject)
-assert_eq "$out" "" "expired package prints nothing"
+assert_eq "$out" "overclaude (handoff): a handoff for this folder expired 3 min ago. Say 'restore my handoff' (/handoff restore) to load it." "expired package: one line, how to restore it"
 
 # --- history / restore ---
 h=$("$SG" history --cwd "$CWD")

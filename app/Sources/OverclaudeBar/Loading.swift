@@ -259,7 +259,7 @@ struct PrimaryButton: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 6) {
-                if busy { Spinner(size: 10).colorInvert() }
+                if busy { Spinner(size: 10, tint: .white) }
                 Text(title).font(DS.font(12, .bold)).lineLimit(1)
             }
             .foregroundStyle(.white)

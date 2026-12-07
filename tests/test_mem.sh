@@ -90,7 +90,8 @@ assert_eq "$(hook s2)" "" "a stale sample: silent"
 assert_eq "$(hook s3)" "" "nudge off: silent"
 "$SG" mem nudge on >/dev/null
 assert_contains "$(hook s3)" "critically low" "nudge on again"
-# With the account near its limit too, both notes come in one message.
+# With the account near its limit too: one notice per turn, the limit note first; the
+# memory note waits for the next turn (its throttle unspent), then comes.
 write_seq 1
 NOW="$(date +%s)"
 cat > "$B/cache/usage.json" <<EOF
@@ -99,7 +100,13 @@ cat > "$B/cache/usage.json" <<EOF
 EOF
 ctx="$(hook s4 | jq -r .hookSpecificOutput.additionalContext)"
 assert_contains "$ctx" "account work is at week 97%" "checkpoint note still works"
-assert_contains "$ctx" "critically low on memory" "…and the memory note rides along"
+assert_absent "$ctx" "critically low on memory" "…and the memory note does not ride along"
+assert_eq "$(hook s4)" "" "the same turn: the memory note is still held back"
+b="$(printf '{"session_id":"s4","prompt":"go on"}' | "$SG" budget --hook)"   # the next prompt…
+assert_contains "$b" "overclaude (limit):" "…brings the budget's own limit note (week 97%), so memory waits again"
+assert_eq "$(hook s4)" "" "…and it does"
+printf '{"session_id":"s4","prompt":"and on"}' | "$SG" budget --hook >/dev/null   # a quiet prompt
+assert_contains "$(hook s4 | jq -r .hookSpecificOutput.additionalContext)" "critically low on memory" "the next turn: the memory note comes"
 "$SG" checkpoint off >/dev/null
 assert_contains "$(hook s5)" "critically low on memory" "checkpoint off does not silence memory"
 "$SG" checkpoint on >/dev/null

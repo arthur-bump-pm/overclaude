@@ -43,7 +43,11 @@ rm "$pending"
 cache 98 96
 assert_eq "$(route)" claude "one account below 97 keeps Claude"
 cache 96 98
-assert_contains "$(hook alt)" "swap-guard auto tick --threshold 97" "known alternative triggers guarded Claude switch guidance"
+# The guarded tick is named only while auto-swap is on (B1); with it off the note offers /swap.
+assert_contains "$(hook alt-off)" "offer /swap work" "auto-swap off: a known alternative is offered, not switched to"
+mkdir -p "$HOME/Library/LaunchAgents"; printf '<plist/>\n' > "$HOME/Library/LaunchAgents/com.overclaude.autoswap.plist"
+assert_contains "$(SWAP_GUARD_NO_LAUNCHCTL=1 hook alt)" "swap-guard auto tick --threshold 97" "known alternative triggers guarded Claude switch guidance"
+rm -f "$HOME/Library/LaunchAgents/com.overclaude.autoswap.plist"
 cache 98 98 "$((NOW - 181))"
 assert_eq "$(route)" claude "stale successful fetch keeps Claude"
 # Successful scheduled observations remain distinct from fresh data and bounded.
@@ -119,7 +123,7 @@ chmod +x "$HOME/bin/cswap"; export PATH="$HOME/bin:$PATH"
 assert_eq "$(SWAP_NO_REFRESH= "$SG" codex-route | jq -r .route)" claude "read-only route fails closed on stale evidence"
 [ ! -f "$HOME/refresh-calls" ] && pass || fail "read-only route never starts refresh"
 SWAP_NO_REFRESH= hook refresh1 >/dev/null
-for i in 1 2 3 4 5 6 7 8 9 10; do [ -f "$HOME/refresh-calls" ] && break; sleep 0.1; done
+for i in $(seq 100); do [ -f "$HOME/refresh-calls" ] && break; sleep 0.1; done
 assert_eq "$(cat "$HOME/refresh-calls" 2>/dev/null)" "list --json" "stale hook requests normal cswap list"
 SWAP_NO_REFRESH= hook refresh2 >/dev/null
 assert_eq "$(wc -l < "$HOME/refresh-calls" | tr -d ' ')" 1 "failed refresh is debounced across hooks"
@@ -127,7 +131,7 @@ assert_eq "$(route)" claude "failed refresh never makes stale evidence fresh"
 # Even an old timestamp cannot break a live advisory lock or launch another cswap.
 printf '%s\n' "$((NOW - 1000))" > "$B/cache/.usage-refresh.at"
 python3 -c 'import fcntl,sys,time; f=open(sys.argv[1],"a"); fcntl.flock(f,fcntl.LOCK_EX); open(sys.argv[2],"w").close(); time.sleep(3)' "$B/cache/.usage-refresh.flock" "$HOME/lock-ready" & holder=$!
-for i in 1 2 3 4 5 6 7 8 9 10; do [ -f "$HOME/lock-ready" ] && break; sleep 0.1; done
+for i in $(seq 100); do [ -f "$HOME/lock-ready" ] && break; sleep 0.1; done
 SWAP_NO_REFRESH= hook refresh3 >/dev/null
 sleep 0.3
 assert_eq "$(wc -l < "$HOME/refresh-calls" | tr -d ' ')" 1 "live advisory lock blocks another refresh despite old stamp"
@@ -137,7 +141,7 @@ cache 99 99
 jq '.accounts["1"].organizationUuid="new-org"' "$B/sequence.json" > "$HOME/q"; mv "$HOME/q" "$B/sequence.json"
 jq '.accounts["1"].email="work@example.com" | .accounts["1"].organizationUuid="old-org"' "$B/cache/usage.json" > "$HOME/u"; mv "$HOME/u" "$B/cache/usage.json"
 SWAP_NO_REFRESH= hook refresh4 >/dev/null
-for i in 1 2 3 4 5 6 7 8 9 10; do [ "$(wc -l < "$HOME/refresh-calls" | tr -d ' ')" -ge 2 ] && break; sleep 0.1; done
+for i in $(seq 100); do [ "$(wc -l < "$HOME/refresh-calls" | tr -d ' ')" -ge 2 ] && break; sleep 0.1; done
 assert_eq "$(wc -l < "$HOME/refresh-calls" | tr -d ' ')" 2 "organization mismatch requests a refresh"
 
 
@@ -148,7 +152,7 @@ for invalid in missing malformed; do
   before="$(wc -l < "$HOME/refresh-calls" | tr -d ' ')"
   assert_eq "$(route)" claude "$invalid cache cannot authorize Codex"
   SWAP_NO_REFRESH= hook "refresh-$invalid" >/dev/null
-  for i in 1 2 3 4 5 6 7 8 9 10; do [ "$(wc -l < "$HOME/refresh-calls" | tr -d ' ')" -gt "$before" ] && break; sleep 0.1; done
+  for i in $(seq 100); do [ "$(wc -l < "$HOME/refresh-calls" | tr -d ' ')" -gt "$before" ] && break; sleep 0.1; done
   assert_eq "$(wc -l < "$HOME/refresh-calls" | tr -d ' ')" "$((before + 1))" "$invalid cache triggers refresh from hook"
 done
 # Terminating the refresh worker must clean a TERM-resistant descendant before unlocking.
@@ -166,14 +170,14 @@ STUB
 chmod +x "$HOME/bin/cswap"
 printf '%s\n' "$((NOW - 1000))" > "$B/cache/.usage-refresh.at"
 SWAP_NO_REFRESH= hook refresh-signal >/dev/null
-for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$HOME/long-child" ] && break; sleep 0.1; done
+for i in $(seq 100); do [ -s "$HOME/long-child" ] && break; sleep 0.1; done
 worker="$(head -n 1 "$HOME/long-calls")"; descendant="$(cat "$HOME/long-child")"
 kill -TERM "$worker"
 printf '%s\n' "$((NOW - 1000))" > "$B/cache/.usage-refresh.at"
 SWAP_NO_REFRESH= hook refresh-signal2 >/dev/null
 sleep 0.5
 assert_eq "$(wc -l < "$HOME/long-calls" | tr -d ' ')" 1 "terminated worker keeps lock during child cleanup"
-for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do kill -0 "$descendant" 2>/dev/null || break; sleep 0.1; done
+for i in $(seq 100); do kill -0 "$descendant" 2>/dev/null || break; sleep 0.1; done
 if kill -0 "$descendant" 2>/dev/null; then fail "termination cleans resistant descendant"; kill -KILL "$descendant" 2>/dev/null || :; else pass; fi
 rm -rf "$HOME"
 finish

@@ -21,6 +21,15 @@ WARNS=0
 ok()   { echo "  [ok]   $1"; }
 warn() { WARNS=$((WARNS + 1)); echo "  [warn] $1"; [ -n "${2:-}" ] && echo "         fix: $2"; }
 fail() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; [ -n "${2:-}" ] && echo "         fix: $2"; }
+# How to renew the account in use: swap-guard login refuses it, so it is renewed inside
+# Claude Code; the memory watcher saves that /login into cswap by itself.
+active_fix() {
+  if [ -f "$STATE_ROOT/memwatch.off" ]; then
+    echo "in Claude Code run /login and sign in as the same account, then run: cswap add"
+  else
+    echo "in Claude Code run /login and sign in as the same account. overclaude saves it within about 2 minutes (you'll get a notification); only if it says it couldn't: cswap add"
+  fi
+}
 # --fix bookkeeping: which safe repairs the findings call for.
 NEED_INSTALL=0; NEED_RELOAD=0; DEAD_SLOTS=""
 case_fix() { case "${1:-}" in "overclaude install"*) NEED_INSTALL=1;; esac; }
@@ -105,17 +114,33 @@ if [ ! -f "$SETTINGS" ]; then
 elif ! jq -e . "$SETTINGS" >/dev/null 2>&1; then
   _fail "$SETTINGS is not valid JSON — Claude Code ignores it" "fix the syntax (backups: $SETTINGS.bak-*)"
 else
-  for pair in "SessionStart:handoff-inject.sh" "UserPromptSubmit:ctx-watch.sh" "Stop:ctx-notify.sh" \
-              "UserPromptSubmit:swap-guard budget --hook" "StopFailure:swap-guard ratelimit" "StopFailure:swap-guard server-retry" "PostToolUseFailure:swap-guard loop-guard" \
-              "PostToolUse:swap-guard artifact-log" "PostToolUse:swap-guard checkpoint" \
-              "PreToolUse:swap-guard mem --gate"; do
+  # Every hook the kit's fragment registers (so a new one is checked too), as
+  # "<event>:<command without its bash/path prefix>"; the old list if it can't be read.
+  FRAG="$SCRIPT_DIR/settings/settings-fragment.json"
+  pairs=$(jq -r '.hooks | to_entries[] | .key as $ev | .value[]?.hooks[]?.command // empty
+    | sub("^bash +"; "") | sub("^~/\\.claude/hooks/"; "") | sub("^~/\\.local/bin/"; "") | "\($ev):\(.)"' "$FRAG" 2>/dev/null)
+  [ -n "$pairs" ] || pairs="SessionStart:handoff-inject.sh
+UserPromptSubmit:ctx-watch.sh
+Stop:ctx-notify.sh
+UserPromptSubmit:swap-guard budget --hook
+StopFailure:swap-guard ratelimit
+StopFailure:swap-guard server-retry --hook
+PostToolUseFailure:swap-guard loop-guard --hook
+PostToolUse:swap-guard artifact-log
+PostToolUse:swap-guard checkpoint --hook
+PostToolUse:swap-guard burn-guard --hook
+PreToolUse:swap-guard mem --gate"
+  while IFS= read -r pair; do
+    [ -n "$pair" ] || continue
     ev="${pair%%:*}"; hk="${pair#*:}"
     if jq -e --arg ev "$ev" --arg hk "$hk" '[.hooks[$ev][]?.hooks[]?.command // ""] | any(contains($hk))' "$SETTINGS" >/dev/null 2>&1; then
       ok "$ev hook → $hk"
     else
       _fail "$ev hook for $hk is not registered" "overclaude install"
     fi
-  done
+  done <<EOF
+$pairs
+EOF
   if jq -e '[.hooks[]?[]?.hooks[]?.command // ""] | any(contains("swap-guard route-guard"))' "$SETTINGS" >/dev/null 2>&1; then
     _warn "a retired routing-guard hook is still registered (older version)" "overclaude install"
   fi
@@ -127,7 +152,7 @@ else
   esac
 fi
 
-if [ -f "$CLAUDE_DIR/CLAUDE.md" ] && grep -qxF '@ULTRACODE.md' "$CLAUDE_DIR/CLAUDE.md"; then
+if [ -f "$CLAUDE_DIR/CLAUDE.md" ] && LC_ALL=C grep -qE $'^[ \t\r\v\f]*@ULTRACODE\\.md[ \t\r\v\f]*$' "$CLAUDE_DIR/CLAUDE.md"; then
   _warn "CLAUDE.md still imports @ULTRACODE.md, which overclaude no longer ships" "overclaude install"
 fi
 
@@ -150,13 +175,18 @@ if [ -n "$CSWAP_BIN" ] && command -v jq >/dev/null 2>&1; then
     fi
     # \x1f, not tab: read collapses consecutive tabs, so an account without an alias
     # would shift every field left and hide its status.
-    printf '%s' "$list" | jq -r '.accounts[] | [(.number|tostring), (.alias // ""), (.email // ""), (.usageStatus // "")] | join("\u001f")' |
-    while IFS=$'\x1f' read -r num alias email us; do
+    printf '%s' "$list" | jq -r '.accounts[] | [(.number|tostring), (.alias // ""), (.email // ""), (.usageStatus // ""), ((.active // false) | tostring)] | join("\u001f")' |
+    while IFS=$'\x1f' read -r num alias email us act; do
       label="${alias:-${email%%@*}}"
       case "$(printf '%s' "$us" | tr '[:upper:]' '[:lower:]')" in
         *relogin*|*quarantin*|*invalid*|*revoked*|no_credentials)
-          echo "  [warn] account $num ($label): token dead ($us)"
-          echo "         fix: swap-guard login $num   (a plain /login would kill the live account's token)" ;;
+          if [ "$act" = true ]; then
+            echo "  [warn] account $num ($label, the account in use): token dead ($us)"
+            echo "         fix: $(active_fix)"
+          else
+            echo "  [warn] account $num ($label): token dead ($us)"
+            echo "         fix: swap-guard login $num   (a plain /login would kill the live account's token)"
+          fi ;;
         *) echo "  [ok]   account $num ($label): ${us:-ok}" ;;
       esac
     done
@@ -164,7 +194,8 @@ if [ -n "$CSWAP_BIN" ] && command -v jq >/dev/null 2>&1; then
     dead=$(printf '%s' "$list" | jq '[.accounts[] | (.usageStatus // "" | ascii_downcase) | select(test("relogin|quarantin|invalid|revoked|no_credentials"))] | length')
     WARNS=$((WARNS + dead))
     # token_expired is transient (cswap retries the refresh itself) — never a re-login.
-    DEAD_SLOTS=$(printf '%s' "$list" | jq -r '[.accounts[] | select((.usageStatus // "" | ascii_downcase) | test("relogin|quarantin|invalid|revoked|no_credentials")) | .number | tostring] | join(" ")')
+    # The active account is left out: swap-guard login refuses it (it is renewed inside Claude Code).
+    DEAD_SLOTS=$(printf '%s' "$list" | jq -r '[.accounts[] | select((.active // false) | not) | select((.usageStatus // "" | ascii_downcase) | test("relogin|quarantin|invalid|revoked|no_credentials")) | .number | tostring] | join(" ")')
     if command -v claude >/dev/null 2>&1; then
       live_email=$(claude auth status 2>/dev/null | jq -r '.email // empty' 2>/dev/null)
       act_email=$(jq -r '(.activeAccountNumber|tostring) as $n | .accounts[$n].email // empty' "$STATE_ROOT/sequence.json" 2>/dev/null)
@@ -172,7 +203,7 @@ if [ -n "$CSWAP_BIN" ] && command -v jq >/dev/null 2>&1; then
         if [ "$live_email" = "$act_email" ]; then
           ok "logged-in account matches cswap's active slot ($live_email)"
         else
-          _warn "Claude Code is logged in as $live_email but cswap's active slot is $act_email" "cswap switch <slot>   (or /swap <alias>) to re-sync"
+          _warn "Claude Code is logged in as $live_email but cswap's active slot is $act_email" "swap-guard switch <slot>   (or /swap <alias>) to re-sync"
         fi
       fi
     fi
@@ -191,7 +222,7 @@ if printf '%s' "$lj" | jq -e '.accounts | length > 0' >/dev/null 2>&1; then
     case "$num" in ''|*[!0-9]*) continue ;; esac
     case "$ends$left" in *[!0-9-]*) st=unknown ;; esac
     case "$ends" in ''|*[!0-9]*) st=unknown ;; esac
-    if [ "$act" = true ]; then fix="/login in Claude Code with the same account, then: cswap add"; else fix="swap-guard login $num"; fi
+    if [ "$act" = true ]; then fix="$(active_fix)"; else fix="swap-guard login $num"; fi
     when=$(date -r "${ends:-0}" '+%a %b %-d %H:%M' 2>/dev/null)
     case "$st" in
       ended) warn "account $num ($label): login ended $when" "$fix" ;;
@@ -289,7 +320,9 @@ if [ -f "$MW_PLIST" ]; then
     _warn "memory watcher plist exists but the agent is not loaded" "swap-guard mem watch on"
   fi
 elif [ -f "$STATE_ROOT/memwatch.off" ]; then
-  ok "memory watcher is off (optional: swap-guard mem watch on)"
+  echo "  [info] memory watcher is off (your choice). This also stops: saving a /login into cswap by itself,"
+  echo "         this Mac's report for your other Macs between auto-swap ticks, and the background burn refresh."
+  echo "         turn it back on: swap-guard mem watch on"
 else
   _warn "memory watcher not installed" "swap-guard mem watch on"
 fi
@@ -419,5 +452,5 @@ if [ "$FAILS" -gt 0 ]; then
   echo "doctor: $FAILS failure(s), $WARNS warning(s)."
   exit 1
 fi
-echo "doctor: healthy${WARNS:+ — $WARNS warning(s)}."
+if [ "$WARNS" -gt 0 ]; then echo "doctor: healthy — $WARNS warning(s)."; else echo "doctor: healthy."; fi
 exit 0

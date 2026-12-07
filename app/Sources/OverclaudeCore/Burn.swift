@@ -211,9 +211,12 @@ public struct Burn: Decodable, Sendable {
     public static func weekShare(_ usd: Double?, perPct: Double?) -> String? {
         guard let usd, usd > 0, let perPct, perPct > 0 else { return nil }
         let p = usd / perPct
+        guard p.isFinite else { return nil }
         if p >= 99.5 { return String(format: "≈ %.1f weeks of one account", p / 100) }
         if p < 0.1 { return "< 0.1% of a week" }
-        return p < 10 ? String(format: "≈ %.1f%% of a week", p) : "≈ \(Int(p.rounded()))% of a week"
+        // One decimal under 10% as shown (9.97 rounds to 10, so it reads "10%", not "10.0%").
+        let tenth = String(format: "%.1f", p)
+        return (Double(tenth) ?? p) < 10 ? "≈ \(tenth)% of a week" : "≈ \(Fmt.int(p.rounded()))% of a week"
     }
 
     public static func decode(_ data: Data) throws -> Burn {
@@ -245,7 +248,7 @@ public struct Burn: Decodable, Sendable {
         let total = totalUsd ?? 0
         var out: [Finding] = []
         for w in waste ?? [] {
-            let n = Int(w.count ?? 0), ns = Burn.count(Int(w.count ?? 0)), aux = w.aux ?? 0, usd = w.usd ?? 0, name = w.name ?? ""
+            let n = Fmt.int(w.count ?? 0), ns = Burn.count(n), aux = w.aux ?? 0, usd = w.usd ?? 0, name = w.name ?? ""
             switch w.id {
             case "big-context" where n > 0:
                 // aux: what re-reading the part above 200k cost (the kit prices it per call).
@@ -256,7 +259,7 @@ public struct Burn: Decodable, Sendable {
                                  advice: "After 5 minutes idle the cache expires, so the whole context was written again (\(ns)×)."))
             case "fable" where n > 0 && total > 0:
                 out.append(.init(id: w.id, usd: usd, shareOnly: true, title: "Keep Fable for the hard parts",
-                                 advice: "Fable is \(Int((usd / total * 100).rounded()))% of the API value, in \(ns) calls. Fable 5.2 is priced 2× Opus 5.5 per token (Fable 5.1: 2.5×), and a dollar of it uses more of the week."))
+                                 advice: "Fable is \(Fmt.int((usd / total * 100).rounded()))% of the API value, in \(ns) calls. Fable 5.2 is priced 2× Opus 5.5 per token (Fable 5.1: 2.5×), and a dollar of it uses more of the week."))
             case "no-edit-sessions" where n > 0:
                 out.append(.init(id: w.id, usd: usd, title: "Give each session one clear deliverable",
                                  advice: "\(ns) sessions over $3 changed no files: research that went long, or work that stalled."))
@@ -274,10 +277,10 @@ public struct Burn: Decodable, Sendable {
                                  advice: "\(ns) compactions, each reading the whole context once and caching the summary again (estimated)."))
             case "compactions" where aux > 0:
                 out.append(.init(id: w.id, usd: nil, title: "Hand off to a fresh session instead of compacting again",
-                                 advice: "\(Burn.count(Int(aux))) sessions compacted 3 or more times."))
+                                 advice: "\(Burn.count(Fmt.int(aux))) sessions compacted 3 or more times."))
             case "repeat-reads" where n > 0:
                 out.append(.init(id: w.id, usd: nil, title: "Read a file once per session",
-                                 advice: "\(ns) files were read 3+ times in one session (\(Burn.count(Int(aux))) extra reads)."))
+                                 advice: "\(ns) files were read 3+ times in one session (\(Burn.count(Fmt.int(aux))) extra reads)."))
             case "images" where n >= 10:
                 out.append(.init(id: w.id + name, usd: nil, title: "Fewer screenshots in long sessions",
                                  advice: "\(ns) images read into context (\(Burn.tool(name))). Each stays in context for every later call."))
@@ -286,7 +289,7 @@ public struct Burn: Decodable, Sendable {
                                  advice: "\(Burn.tool(name)): \(ns) outputs over 20k characters, kept in context."))
             case "tool-errors":
                 out.append(.init(id: w.id + name, usd: nil, title: "Fix or drop \(Burn.tool(name))",
-                                 advice: "It failed \(ns) of \(Burn.count(Int(aux))) times; failed calls still cost a turn."))
+                                 advice: "It failed \(ns) of \(Burn.count(Fmt.int(aux))) times; failed calls still cost a turn."))
             default: break
             }
         }
@@ -297,17 +300,22 @@ public struct Burn: Decodable, Sendable {
 
     public static func money(_ v: Double) -> String {
         // The app's one money format; cents only under $10.
-        v < 10 ? String(format: "$%.2f", v) : Fmt.money(v)
+        Fmt.moneyFine(v)
     }
     /// 114759 → "114,759"
     public static func count(_ n: Int) -> String {
         let f = NumberFormatter(); f.numberStyle = .decimal; f.locale = Locale(identifier: "en_US")
         return f.string(from: NSNumber(value: n)) ?? "\(n)"
     }
+    /// 950 → "950", 42,000 → "42k", 383,800,000 → "383.8M". The unit is picked after
+    /// rounding, so 999,600 reads "1.0M", never "1000k".
     public static func tokens(_ v: Double) -> String {
-        v >= 999_950_000 ? String(format: "%.1fB", v / 1_000_000_000)
-            : v >= 1_000_000 ? String(format: "%.1fM", v / 1_000_000)
-            : v >= 1000 ? "\(Int((v / 1000).rounded()))k" : "\(Int(v))"
+        guard v.isFinite else { return "?" }
+        if v < 0 { let s = tokens(-v); return s == "0" ? s : "-" + s }
+        if v < 1000 { return "\(Int(v))" }
+        let k = (v / 1000).rounded()
+        if k < 1000 { return "\(Int(k))k" }
+        return Fmt.scaled(v, [(1e6, "M"), (1e9, "B")])
     }
     /// mcp__claude-in-chrome → claude-in-chrome
     public static func tool(_ s: String) -> String { s.hasPrefix("mcp__") ? String(s.dropFirst(5)) : s }

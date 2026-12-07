@@ -47,11 +47,13 @@ struct SettingsView: View {
                 DashCard(title: "General", sub: "How often the app reads your Macs, and how it shows") { general }
             }
             DashCard(title: "Characters", sub: "One per account, in the menu bar, the panel and here") { characters }
-            Footnote(text: "Switching settings (auto-swap, instant swap, the wrap-up warning and the burn guard) are on the Accounts page, beside the accounts they move.")
+            HStack(spacing: 10) {
+                Footnote(text: "Switching settings (auto-swap, instant swap, the wrap-up warning and the burn guard) are on the Accounts page, beside the accounts they move.")
+                SmallButton("Open Accounts") { model.show(.accounts) }
+            }
         }
         .padding(Space.page(width))
         .foregroundStyle(DS.ink)
-        .environment(\.colorScheme, .light)
     }
 
     private var windowBody: some View {
@@ -70,7 +72,6 @@ struct SettingsView: View {
         .frame(width: 420, height: 470)
         .background(DS.card)
         .foregroundStyle(DS.ink)
-        .environment(\.colorScheme, .light)
         .controlSize(.small)
     }
 
@@ -80,7 +81,7 @@ struct SettingsView: View {
                 Button { tab = t } label: {
                     Text(t.rawValue).font(DS.font(12, .bold))
                         .padding(.horizontal, 14).frame(height: 26)
-                        .background(Capsule().fill(tab == t ? Color.white : .clear)
+                        .background(Capsule().fill(tab == t ? DS.raised : .clear)
                             .shadow(color: .black.opacity(tab == t ? 0.08 : 0), radius: 2, y: 1))
                         .foregroundStyle(tab == t ? DS.ink : DS.muted)
                         .contentShape(Capsule())
@@ -304,7 +305,7 @@ struct SmallButton: View {
     var body: some View {
         Button(action: action) {
             Text(title).font(DS.font(11.5, .bold)).padding(.horizontal, 11).frame(height: 24)
-                .background(Capsule().fill(.white)).overlay(Capsule().strokeBorder(DS.line))
+                .background(Capsule().fill(DS.card)).overlay(Capsule().strokeBorder(DS.line))
         }.buttonStyle(.press)
     }
 }
@@ -319,7 +320,7 @@ struct TimeField: View {
         if picture {
             Text(String(format: "%02d:%02d", minutes / 60, minutes % 60)).font(DS.font(12, .bold)).monospacedDigit()
                 .padding(.horizontal, 8).frame(height: 22)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(.white))
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(DS.card))
                 .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(DS.line))
         } else {
             picker
