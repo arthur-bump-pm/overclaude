@@ -166,13 +166,16 @@ public enum AlertEngine {
             let names = on.map(\.displayName)
             // Offer to move the Mac that is not this one (or the last), to its best target.
             let mover = on.first { !$0.isThisMac } ?? on.last!
+            // A Move only when it saves room (the suggestion's rule, so no offer can send a
+            // Mac back); otherwise the shared account is used up and instant swap moves on.
             let target = moveTarget(mover.bestTarget, for: mover, in: s)
+                .flatMap { t in s.usage(alias: t).map { Rules.savesRoom(from: u, to: $0, now: now) } == true ? t : nil }
             let action: AlertAction = target.map { .move(macTarget: mover.moveTarget, mac: mover.displayName, to: $0, expect: u.email) } ?? .none
             let movePart = target.map { " Move \(mover.displayName) → \($0)?" } ?? ""
             emit(Alert(key: "two:\(u.alias):\(reset.map { String(Fmt.int($0.timeIntervalSince1970)) } ?? "?")",
                        rule: .twoMacs,
                        title: "\(u.alias) is on \(names.joined(separator: " and "))",
-                       body: "At this pace it runs out \(Fmt.when(u.sevenDay?.projectedExhaustionAt?.date, now: now, calendar: calendar)), before its \(Fmt.when(reset, now: now, calendar: calendar)) reset.\(movePart)",
+                       body: "At this pace it runs out \(Fmt.roughly(u.sevenDay?.projectedExhaustionAt?.date, now: now, calendar: calendar)), before its \(Fmt.when(reset, now: now, calendar: calendar)) reset.\(movePart)",
                        action: action, at: now),
                  throughQuiet: false)
         }
@@ -261,9 +264,13 @@ public enum AlertEngine {
         let day = dayKey(now, calendar: calendar)
         state.lastSummaryDay = day
 
+        // Use first: of the accounts that last with real room, the one that resets soonest
+        // (its room is the first to go unused).
         let best = s.accounts
-            .filter { $0.sevenDay?.willLastToReset != false && Rules.deadOn($0.email, org: $0.organizationUuid, in: s, now: now).isEmpty }
-            .max { (Rules.room($0) ?? -1) < (Rules.room($1) ?? -1) }
+            .filter { $0.sevenDay?.willLastToReset != false && (Rules.room($0) ?? 0) >= 10
+                && ($0.sevenDay?.resetsAt?.date ?? .distantFuture) > now
+                && Rules.deadOn($0.email, org: $0.organizationUuid, in: s, now: now).isEmpty }
+            .min { ($0.sevenDay?.resetsAt?.date ?? .distantFuture) < ($1.sevenDay?.resetsAt?.date ?? .distantFuture) }
         let title = best.map { "Use \($0.alias) first, only \(Fmt.pct(Rules.room($0).map { 100 - $0 })) used" } ?? "Good morning"
         var lines: [String] = []
         if overnightSwaps.isEmpty { lines.append("Overnight: no swaps.") }

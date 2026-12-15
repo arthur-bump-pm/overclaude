@@ -124,8 +124,9 @@ final class CoreTests: XCTestCase {
         XCTAssertFalse(issues[1].active)
         XCTAssertTrue(issues[1].isThisMac)
         XCTAssertEqual(Rules.loginEnds("extra@example.com", in: s)?.mac, "laptop")
-        // No target known for this Mac: no better account to name.
-        XCTAssertEqual(Rules.advice(s.withoutBestTargets(), now: now)?.kind, .stuck)
+        // No target known for this Mac: nothing to move to, so it uses this one to the
+        // end (it still has room; instant swap moves on when it runs out).
+        XCTAssertEqual(Rules.advice(s.withoutBestTargets(), now: now)?.kind, .stay)
         XCTAssertEqual(Rules.advice(s.withoutBestTargets(), now: now)?.alias, "personal")
         // An account with room that lasts: stay.
         let calm = try! FleetStatus.decode(Data(#"{"usage":[{"alias":"a","email":"a@example.com","sevenDay":{"pct":20,"resetsAt":"2026-12-09T00:00:00Z","willLastToReset":true},"room":80}],"macs":[{"name":"this Mac","self":true,"online":true,"activeAlias":"a","accounts":[{"email":"a@example.com","alias":"a","active":true,"status":"ok","loginExpiresAt":"2026-12-17T00:00:00Z"}]}]}"#.utf8))

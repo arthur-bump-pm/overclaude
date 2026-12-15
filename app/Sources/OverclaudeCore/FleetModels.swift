@@ -66,9 +66,12 @@ public struct UsageWindow: Decodable, Sendable, Equatable {
     @Lenient public var willLastToReset: Bool?
     @Lenient public var aheadOfPace: Bool?
     @Lenient public var expectedPct: Double?
+    /// Hours of use left at the pace an account burns while in use (fleet outlook).
+    @Lenient public var hoursLeft: Double?
 
-    public init(pct: Double?, resetsAt: Date? = nil, projectedExhaustionAt: Date? = nil, willLastToReset: Bool? = nil) {
+    public init(pct: Double?, resetsAt: Date? = nil, projectedExhaustionAt: Date? = nil, willLastToReset: Bool? = nil, hoursLeft: Double? = nil) {
         self.pct = pct
+        self.hoursLeft = hoursLeft
         self.resetsAt = resetsAt.map(FlexDate.init)
         self.projectedExhaustionAt = projectedExhaustionAt.map(FlexDate.init)
         self.willLastToReset = willLastToReset
@@ -76,7 +79,31 @@ public struct UsageWindow: Decodable, Sendable, Equatable {
 
     public static func == (a: UsageWindow, b: UsageWindow) -> Bool {
         a.pct == b.pct && a.resetsAt == b.resetsAt && a.willLastToReset == b.willLastToReset
+            && a.projectedExhaustionAt == b.projectedExhaustionAt && a.hoursLeft == b.hoursLeft
     }
+}
+
+/// How `fleet status` worked out when accounts run out: "fleet" (the whole fleet's
+/// pace over the last 3 days, with instant swap's moves) or "linear" (cswap's own
+/// straight line, until there is enough history).
+public struct Outlook: Decodable, Sendable {
+    @Lenient public var method: String?
+    /// % of one account-week the whole fleet uses an hour.
+    @Lenient public var fleetPerHour: Double?
+    /// % an hour while an account is in use.
+    @Lenient public var inUsePerHour: Double?
+    @Lenient public var historyHours: Double?
+    /// When a Mac would have no account with room left (nil: not in the next 7 days).
+    @Lenient public var lastsUntil: FlexDate?
+
+    public init(method: String? = "fleet", fleetPerHour: Double? = nil, inUsePerHour: Double? = nil, lastsUntil: Date? = nil) {
+        self.method = method
+        self.fleetPerHour = fleetPerHour
+        self.inUsePerHour = inUsePerHour
+        self.lastsUntil = lastsUntil.map(FlexDate.init)
+    }
+
+    public var isFleet: Bool { method == "fleet" }
 }
 
 public struct CodexWindow: Decodable, Sendable {
@@ -318,6 +345,7 @@ public struct FleetStatus: Decodable, Sendable {
     @Lenient public var schema: Int?
     @Lenient public var usage: [UsageEntry]?
     @Lenient public var macs: [MacStatus]?
+    @Lenient public var outlook: Outlook?
 
     public var allMacs: [MacStatus] { macs ?? [] }
     public var accounts: [UsageEntry] { (usage ?? []).filter { !$0.usesWindows } }

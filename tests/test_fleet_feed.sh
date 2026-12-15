@@ -136,7 +136,7 @@ assert_eq "$(printf '%s' "$w2" | jq -r '[.accounts[0].source, .accounts[0].seven
 u="$(printf '%s' "$st" | jq -c '.usage[] | select(.email == "work@example.com")')"
 assert_eq "$(printf '%s' "$u" | jq -r '[.sevenDay.pct, .usageFrom, .room, .best, .fable.pct] | join(",")')" "50,this Mac,50,true,20" "usage per account: the freshest reading wins; room and best"
 assert_eq "$(printf '%s' "$u" | jq -c .activeOn)" '["this Mac","worker1","worker2"]' "and the Macs it is active on"
-assert_eq "$(printf '%s' "$st" | jq -r '.usage[] | select(.email == "personal@example.com") | [.room, (.best // false)] | join(",")')" "10,false" "an account that will not last is never best"
+assert_eq "$(printf '%s' "$st" | jq -r '.usage[] | select(.email == "personal@example.com") | [.room, (.best // false)] | join(",")')" "10,false" "an account that will not last is not best while one that lasts has room"
 assert_eq "$(printf '%s' "$st" | jq -r '.usage[] | select(.kind == "codex") | [.alias, .room] | join(",")')" "codex,70" "Codex limits are listed too"
 assert_eq "$(jq -r .schema "$B/cache/fleet.json")" "2" "the cache gets the new shape"
 
@@ -155,8 +155,8 @@ assert_contains "$sl" "↳ fleet 3/4 macs" "the statusline still reads the cache
 cp "$STUB/cswap" "$STUB/cswap.keep"
 perl -pe "s/\"loginExpiresAt\":\"[^\"]*\"/\"loginExpiresAt\":\"$(iso -7200)\"/" "$STUB/cswap.keep" > "$STUB/cswap"
 st2="$(SWAP_FLEET_DEADLINE=10 "$SG" fleet status)"
-assert_eq "$(printf '%s' "$st2" | jq -r '[.usage[] | select(.best)] | length')" "0" "no best on this Mac when its own login of the roomiest account ends within 6 h"
-assert_eq "$(printf '%s' "$st2" | jq -r '[.macs[] | select(.online) | "\(.name)=\(.bestTarget)"] | join(",")')" "this Mac=null,worker1=work,worker2=work" "each Mac's bestTarget uses its own login dates"
+assert_eq "$(printf '%s' "$st2" | jq -r '[.usage[] | select(.best) | .alias] | join(",")')" "personal" "this Mac's own login of the roomiest account ends within 6 h: not best; with nothing else that lasts, the one with room left is"
+assert_eq "$(printf '%s' "$st2" | jq -r '[.macs[] | select(.online) | "\(.name)=\(.bestTarget)"] | join(",")')" "this Mac=personal,worker1=work,worker2=work" "each Mac's bestTarget uses its own login dates"
 assert_eq "$(printf '%s' "$st" | jq -r '.macs[0].bestTarget')" "work" "with a long login here, work is this Mac's bestTarget"
 mv "$STUB/cswap.keep" "$STUB/cswap"
 # No projection yet (cswap leaves willLastToReset out at low use): still a target.

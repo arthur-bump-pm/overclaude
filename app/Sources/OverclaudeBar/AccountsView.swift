@@ -489,7 +489,7 @@ struct AccountsView: View {
             return ("\(e.mac) login ends \(Fmt.when(e.date, now: now))", DS.warn)
         }
         if !u.usesWindows, u.sevenDay?.willLastToReset == false, let o = u.sevenDay?.projectedExhaustionAt?.date {
-            return ("Runs out \(Fmt.when(o, now: now))", DS.warn)
+            return ("Runs out \(Fmt.roughly(o, now: now))", DS.warn)
         }
         return ("OK", DS.good)
     }

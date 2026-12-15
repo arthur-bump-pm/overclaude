@@ -188,8 +188,11 @@ struct PanelView: View {
         let dead = Rules.deadOn(a.email, org: a.organizationUuid, in: s, now: now)
         if dead.contains(where: { $0 == s.thisMac?.displayName }) { return ("Needs a login", DS.bad) }
         if let r = Rules.room(a), r <= 1 { return ("Used up until \(Fmt.when(a.sevenDay?.resetsAt?.date, now: now))", DS.bad) }
-        if a.sevenDay?.willLastToReset == false, let out = a.sevenDay?.projectedExhaustionAt?.date {
-            return ("Runs out \(Fmt.when(out, now: now)), before its reset", DS.bad)
+        if a.sevenDay?.willLastToReset == false, let out = a.sevenDay?.projectedExhaustionAt?.date,
+           out < (a.sevenDay?.resetsAt?.date ?? .distantFuture) {
+            // With instant swap on, running out is planned for: it moves on then.
+            if s.thisMac?.instantSwap != false { return ("Runs out \(Fmt.roughly(out, now: now)), then instant swap moves on", DS.warn) }
+            return ("Runs out \(Fmt.roughly(out, now: now)), before its reset", DS.bad)
         }
         if let m = dead.first { return ("Needs a login on \(m)", DS.bad) }
         // This Mac's own login only: one ending on another Mac is named in the login line above.
@@ -429,7 +432,7 @@ struct PanelView: View {
         if !Rules.deadOn(u.email, org: u.organizationUuid, in: s, now: now).isEmpty { return ("Needs a login", DS.bad) }
         if let r = Rules.room(u), r <= 1 { return ("Back \(Fmt.when(u.sevenDay?.resetsAt?.date, now: now))", DS.muted) }
         if u.sevenDay?.willLastToReset == false, let o = u.sevenDay?.projectedExhaustionAt?.date, !macs.isEmpty {
-            return ("Out \(Fmt.when(o, now: now))", DS.bad)
+            return ("Out \(Fmt.roughly(o, now: now))", DS.bad)
         }
         return ("Resets \(Fmt.when(u.sevenDay?.resetsAt?.date, now: now))", DS.muted)
     }

@@ -3975,19 +3975,115 @@ EOF
            status: (.status // "unknown"), ctxPct: ($ctx[$sid].pct // null), ctxAt: ($ctx[$sid].ts // null)}]}'
 }
 
+# --- outlook: when each account runs out, from the whole fleet's pace -------------
+# cswap's own projection is one account's week % over the time since its week began,
+# drawn as a straight line: an account nobody is on drifts later every hour, one in
+# use jumps hours per 1%, and none of it knows that instant swap moves you on. Over
+# 19 days of real history it was right 59% of the time, a median 24 h off.
+# This one (a prototype replayed on the same history: 74%, 14 h off) takes the last 72 h:
+#   fleet   % of one account-week used per hour, all accounts together
+#   inUse   % per hour while an account is in use (its hours with any use)
+# then runs the next 7 days in 15-minute steps: each account a Mac is on draws its
+# share of the fleet pace (one share per Mac); when it is used up, that Mac moves on to the account with
+# the most room (instant swap's rule); each account refills at its reset. An account
+# "runs out" when it is used up before its current reset; the fleet runs dry when a
+# Mac has nowhere left to go. hoursLeft = room / inUse. Under 12 h of history (or
+# 5 hours in use) it keeps cswap's numbers (outlook.method "linear").
+OUTLOOK_HOURS=72
+OUTLOOK_JQ='
+def ol_W: 604800;
+def ol_claude: (.kind // "claude") == "claude" and ((.sevenDay.pct // null) | type) == "number";
+def ol_rates($h; $now):
+  ($now - '"$OUTLOOK_HOURS"' * 3600) as $from
+  | [$h | group_by(.acct)[] | sort_by(.t) | . as $rs
+      | range(1; length) as $i | $rs[$i] as $c | $rs[$i - 1] as $p
+      | select($c.t > $from)
+      # A row read after its own reset is a stale (last good) reading: no use. Same
+      # week (its reset, read to the hour, unchanged and not yet passed): the rise
+      # since the last row. A new week starts from 0.
+      | {k: "\($c.acct)|\(($c.t / 3600) | floor)",
+         rise: (if $c.r <= $c.t then 0
+                elif (($c.r - $p.r) | fabs) < 3600 and $p.r > $c.t then ([$c.w - $p.w, 0] | max) else $c.w end)}] as $x
+  | ((([$h[] | .t] | min) // $now) as $t0 | ([$now - ([$t0, $from] | max), 0] | max) / 3600) as $span
+  | ([$x[] | .rise] | add // 0) as $tot
+  | ([$x[] | select(.rise > 0) | .k] | unique | length) as $nh
+  | {span: $span, fleet: (if $span >= 12 then $tot / $span else null end),
+     inUse: (if $nh >= 5 and $tot > 0 then $tot / $nh else null end)};
+def ol_sim($acc; $streams; $rate; $now):
+  reduce range(1; 673) as $i ({acc: $acc, s: $streams, dry: null};
+    ($now + $i * 900) as $t
+    | .acc |= with_entries(if .value.r <= $t then .value.p = 0 | .value.r += ol_W | .value.wk = false else . end)
+    | (($rate / 4) / ([(.s | length), 1] | max)) as $per
+    | reduce range(0; (.s | length)) as $k (.;
+        .s[$k] as $a
+        | .acc[$a].p += $per
+        | if .acc[$a].p < 100 then . else
+            .acc[$a].p = 100
+            | (if .acc[$a].wk and .acc[$a].out == null then .acc[$a].out = $t else . end)
+            # Like instant swap: the most room, even if another Mac is on it too.
+            | ([.acc | to_entries[] | select(.value.p < 99)] | min_by(.value.p) | .key) as $nx
+            | if $nx == null then (if .dry == null then .dry = $t else . end) else .s[$k] = $nx end
+          end));
+def ol_apply($h; $now):
+  . as $u
+  | ol_rates($h; $now) as $rt
+  | [$u[] | select(ol_claude)] as $cl
+  | if ($cl | length) == 0 or $rt.fleet == null then {usage: $u, outlook: {method: "linear", historyHours: ($rt.span | floor)}}
+    else
+      ($cl | map({key: .alias, value: ((.sevenDay.resetsAt | ep) as $r0
+          | (if $r0 == null then {p: .sevenDay.pct, r: ($now + ol_W)}
+             elif $r0 <= $now then {p: 0, r: ($r0 + (((($now - $r0) / ol_W) | floor) + 1) * ol_W)}
+             else {p: .sevenDay.pct, r: $r0} end)
+          | . + {wk: true, out: (if .p >= 99 then $now else null end)})}) | from_entries) as $acc
+      # One draw per Mac on an account (two Macs on one account use it twice as fast).
+      | [$cl[] | .alias as $a | (.activeOn // [])[] | $a] as $on
+      | (if ($on | length) > 0 then $on else [$acc | to_entries | min_by(.value.p) | .key] end) as $streams
+      | ol_sim($acc; $streams; $rt.fleet; $now) as $sim
+      | {usage: ($u | map(if ol_claude then
+            .alias as $a | $sim.acc[$a].out as $o | $acc[$a].p as $p
+            | .sevenDay += {linearExhaustionAt: .sevenDay.projectedExhaustionAt, linearWillLastToReset: .sevenDay.willLastToReset,
+                            projectedExhaustionAt: (if $o == null then null else ($o | floor | todate) end),
+                            willLastToReset: ($o == null),
+                            hoursLeft: (if $rt.inUse == null or $p >= 99 then (if $p >= 99 then 0 else null end)
+                                        else ((([100 - $p, 0] | max) / $rt.inUse * 2 | round) / 2) end)}
+            | .sevenDay |= with_entries(select(.value != null))
+          else . end)),
+         outlook: {method: "fleet", fleetPerHour: (($rt.fleet * 100 | round) / 100),
+                   inUsePerHour: (if $rt.inUse == null then null else (($rt.inUse * 100 | round) / 100) end),
+                   historyHours: ($rt.span | floor), streams: $streams, lastsUntil: $sim.dry}
+                  | with_entries(select(.value != null))}
+    end;'
+
+# _outlook_history — the last 76 h of usage-history as {acct, w, t, r} rows, one per line.
+_outlook_history() {
+  local cut
+  cut="$(date -u -r $(( $(date +%s) - (OUTLOOK_HOURS + 4) * 3600 )) +%Y-%m-%dT%H:%M:%SZ)"
+  # Line by line: one broken line (a crash mid-write) must not hide the rest.
+  tail -n 20000 "$USAGE_HISTORY" 2>/dev/null | jq -cR --arg c "$cut" "$JQ_EPOCH"'
+    fromjson? | select(type == "object" and (.acct | type) == "string" and (.w | type) == "number" and (.ts | type) == "string" and .ts >= $c)
+    | {acct, w, t: (.ts | ep), r: (.resetsAt | ep)} | select(.t != null and .r != null)' 2>/dev/null
+}
+
+# fleet outlook (internal, for tests): {usage:[...]} on stdin -> {usage, outlook}.
+_fleet_outlook() {
+  jq -c --argjson now "$(date +%s)" --slurpfile h <(_outlook_history) "$JQ_EPOCH$OUTLOOK_JQ"'(.usage // []) | ol_apply($h; $now)'
+}
+
 # _fleet_usage — the fleet-status object on stdin gains `usage`: one entry per
 # ACCOUNT (limits are per account, so any Mac's reading will do; the freshest wins),
 # with room (100 - week %) and the Macs it is active on. Each Mac gets `bestTarget`:
 # among the accounts logged in THERE with status ok and over 6 h left on THAT Mac's
 # login (LOGINS_MIN), the one with the most room that lasts to its reset (no
-# projection yet counts as lasting; a capped one never does). `best` in
+# projection yet counts as lasting; a capped one never does), else the most room. `best` in
 # `usage` marks this Mac's bestTarget. Codex limits (this Mac's codex-usage cache)
-# follow as kind "codex".
+# follow as kind "codex". The week's run-out time and willLastToReset come from
+# OUTLOOK_JQ (cswap's own are kept as linearExhaustionAt / linearWillLastToReset).
 _fleet_usage() {
   local codex grok
   grok="$(jq -c 'if type == "array" then . else [] end' "$STATE_ROOT/cache/grok-usage.json" 2>/dev/null)"; [ -n "$grok" ] || grok="[]"
   codex="$(jq -c 'if type == "array" then . else [] end' "$STATE_ROOT/cache/codex-usage.json" 2>/dev/null)"; [ -n "$codex" ] || codex="[]"
-  jq -c --argjson grok "$grok" --argjson codex "$codex" --argjson now "$(date +%s)" --argjson min "$LOGINS_MIN" "$JQ_EPOCH"'
+  jq -c --argjson grok "$grok" --argjson codex "$codex" --argjson now "$(date +%s)" --argjson min "$LOGINS_MIN" \
+    --slurpfile hist <(_outlook_history) "$JQ_EPOCH$OUTLOOK_JQ"'
     def lc: ascii_downcase;
     # An account is its email and organization: cswap keys a slot on both, so a
     # personal plan and a Team org can share an email. (A personal one, or one read
@@ -4033,11 +4129,16 @@ _fleet_usage() {
         | select($r != null and ($a.zResetAt == null or (($r - $a.zResetAt) | fabs) > 120))
         | select(any($u0[]; .zk != $a.zk and .zResetAt != null and ((.zResetAt - $r) | fabs) <= 120)) | $m] | unique)}
         | del(.zResetAt, .zReadings))) as $u
+    # When each account runs out comes from the pace of the whole fleet (OUTLOOK_JQ),
+    # before the targets below read it.
+    | ($u | ol_apply($hist; $now)) as $ol | $ol.usage as $u
     | def target($mac): [($mac.accounts // [])[] | select(.status == "ok" and .email != null) | resolve
           | (.loginExpiresAt | ep) as $le | select($le == null or $le - $now > $min)
           | akey as $k
-          | first($u[] | select(.zk == $k and .sevenDay.willLastToReset != false and .room != null and .room > 1))]
-        | max_by(.room) | .zk // null;
+          | first($u[] | select(.zk == $k and .room != null and .room > 1))]
+        # One that lasts to its reset with real room (10% or more) first (its room would
+        # go unused), else the most room.
+        | max_by([((.sevenDay.willLastToReset != false) and .room >= 10), .room]) | .zk // null;
     [($o.macs // [])[] | if .online == true
         then . + {bestTarget: (target(.) as $t | if $t == null then null else (first($u[] | select(.zk == $t)) | .alias) end)}
         else . end] as $macs
@@ -4054,7 +4155,7 @@ _fleet_usage() {
            asOf: (.asOf // null), source: (.source // null),
            usageAgeSeconds: (if (.asOf | type) == "number" then ([$now - .asOf, 0] | max) else null end),
            room: ([(.windows // [])[] | select(.id == "weekly") | .pct | numbers] | if length == 0 then null else 100 - max end)}]
-    | ($o + {schema: 2, usage: ., macs: $macs})'
+    | ($o + {schema: 2, usage: ., macs: $macs, outlook: $ol.outlook})'
 }
 
 _fleet_hosts() { jq -r '.hosts[]?.name' "$FLEET_JSON" 2>/dev/null; }
@@ -4845,6 +4946,7 @@ cmd_fleet() {
     login-status) _rlogin_status "$@"; exit $?;;
     login-cancel) _rlogin_cancel "$@"; exit $?;;
     login-queue)  _rlogin_queue_run; exit $?;;
+    outlook) _fleet_outlook; exit $?;;
     # Whether an instant swap here also moves the other Macs off the capped account
     # (default on; remembered). SWAP_NO_FLEET_SWAP=1 still turns it off per process.
     auto)

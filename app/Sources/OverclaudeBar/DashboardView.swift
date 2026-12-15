@@ -234,7 +234,7 @@ struct DashboardView: View {
         if Rules.deadOn(a.email, org: a.organizationUuid, in: s, now: now).contains(where: { $0 == s.thisMac?.displayName }) { return "Needs a login" }
         if let r = Rules.room(a), r <= 1 { return "Used up until \(Fmt.when(a.sevenDay?.resetsAt?.date, now: now))" }
         if a.sevenDay?.willLastToReset == false, let o = a.sevenDay?.projectedExhaustionAt?.date {
-            return "Runs out \(Fmt.when(o, now: now))"
+            return "Runs out \(Fmt.roughly(o, now: now))"
         }
         return "Lasts to its reset"
     }
@@ -249,10 +249,11 @@ struct DashboardView: View {
         t += "."
         let reset = a.sevenDay?.resetsAt?.date
         if a.sevenDay?.willLastToReset == false, let o = a.sevenDay?.projectedExhaustionAt?.date, let r = reset, o < r {
-            t += " At this speed it runs out \(Fmt.when(o, now: now)), \(Fmt.left(r.timeIntervalSince(o))) before its \(Fmt.when(r, now: now)) reset."
+            t += " At the pace all your Macs use accounts, it runs out \(Fmt.roughly(o, now: now)), before its \(Fmt.when(r, now: now)) reset."
         } else if let r = reset {
             t += " It resets \(Fmt.when(r, now: now))."
         }
+        if let h = a.sevenDay?.hoursLeft, (a.sevenDay?.pct ?? 0) < 99 { t += " About \(Fmt.useLeft(h)) of use left." }
         if let f = a.fable?.pct { t += " Fable is at \(Int(f.rounded()))%." }
         let elsewhere = Rules.deadOn(a.email, org: a.organizationUuid, in: s, now: now).filter { $0 != s.thisMac?.displayName }
         if !elsewhere.isEmpty { t += " Needs a login on \(elsewhere.joined(separator: ", "))." }
@@ -327,12 +328,19 @@ struct DashboardView: View {
 
     private func lanesSub(_ s: FleetStatus) -> String {
         let now = model.now
+        if let dry = s.outlook?.lastsUntil?.date {
+            let back = s.accounts.compactMap { u -> (String, Date)? in
+                guard let r = u.sevenDay?.resetsAt?.date, r > dry else { return nil }
+                return (u.alias, r)
+            }.min { $0.1 < $1.1 }
+            return "All used up \(Fmt.roughly(dry, now: now))" + (back.map { ", until \($0.0) is back \(Fmt.when($0.1, now: now))" } ?? "")
+        }
         let outs = s.accounts.compactMap { u -> (String, Date)? in
             guard !s.macs(on: u.alias).isEmpty, u.sevenDay?.willLastToReset == false,
                   let o = u.sevenDay?.projectedExhaustionAt?.date, let r = u.sevenDay?.resetsAt?.date, o < r else { return nil }
             return (u.alias, o)
         }.sorted { $0.1 < $1.1 }
-        if let f = outs.first { return "\(f.0) goes first, \(Fmt.when(f.1, now: now))" }
+        if let f = outs.first { return "\(f.0) goes first, \(Fmt.roughly(f.1, now: now))" }
         return "Every account in use lasts to its reset"
     }
 
@@ -352,7 +360,13 @@ struct DashboardView: View {
                 let out: Date? = capped ? now : (!u.usesWindows && u.sevenDay?.willLastToReset == false ? u.sevenDay?.projectedExhaustionAt?.date : nil)
                 HStack(alignment: .center, spacing: 14) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(u.title).font(DS.font(12, .bold)).lineLimit(1)
+                        HStack(spacing: 6) {
+                            Text(u.title).font(DS.font(12, .bold)).lineLimit(1)
+                            Spacer(minLength: 4)
+                            if !capped, let h = u.sevenDay?.hoursLeft, !u.usesWindows {
+                                Text("\(Fmt.useLeft(h)) left").font(DS.font(10, .semibold)).foregroundStyle(DS.muted).lineLimit(1)
+                            }
+                        }
                         Meter(label: nil, used: used, pace: nil, tint: DS.main(c), big: false)
                     }
                     .frame(width: lead)
@@ -370,7 +384,19 @@ struct DashboardView: View {
                 HStack { Text("now"); Spacer(); Text("+3 days"); Spacer(); Text("+7 days") }
             }
             .font(DS.font(10, .semibold)).foregroundStyle(DS.faint)
+            if let o = s.outlook, o.isFleet, let f = o.fleetPerHour {
+                Text(paceNote(f, o.inUsePerHour))
+                    .font(DS.font(10, .semibold)).foregroundStyle(DS.faint).fixedSize(horizontal: false, vertical: true)
+            }
         }
+    }
+
+    /// Where the estimate comes from, in one line under the lanes.
+    private func paceNote(_ fleet: Double, _ inUse: Double?) -> String {
+        let day = Int((fleet * 24).rounded())
+        var t = "From the last 3 days: your Macs use about \(day)% of one account a day"
+        if let u = inUse { t += ", about \(Int(u.rounded()))% an hour while you work on one" }
+        return t + ". When an account runs out, instant swap moves to the one with the most room."
     }
 
     /// The next 7 days as a thin line: day ticks, the reset (below the line) and the
@@ -392,7 +418,7 @@ struct DashboardView: View {
                     Rectangle().fill(DS.bad.opacity(0.45)).frame(width: max(2, x(reset) - x(out)), height: 2)
                         .position(x: (x(out) + x(reset)) / 2, y: mid)
                     Circle().fill(DS.bad).frame(width: 9, height: 9).position(x: max(4.5, x(out)), y: mid)
-                    laneLabel(capped ? "used up now" : "limit \(Fmt.when(out, now: now))", at: x(out), width: w, y: 6, color: DS.bad)
+                    laneLabel(capped ? "used up now" : "limit \(Fmt.roughly(out, now: now))", at: x(out), width: w, y: 6, color: DS.bad)
                 }
                 if let reset {
                     Circle().fill(DS.card).overlay(Circle().strokeBorder(DS.main(c), lineWidth: 2.5))
@@ -423,7 +449,8 @@ struct DashboardView: View {
         let now = model.now
         if capped { return "Used up · back \(Fmt.when(reset, now: now))" }
         if let out, let reset, out < reset {
-            return "Out \(Fmt.when(out, now: now)) · empty \(Fmt.left(reset.timeIntervalSince(out)))"
+            return "Runs out \(Fmt.roughly(out, now: now)) · resets \(Fmt.when(reset, now: now))"
+            + (u.sevenDay?.hoursLeft.map { " · \(Fmt.useLeft($0)) of use left" } ?? "")
         }
         return "\(Fmt.pct(u.usesWindows ? u.codexWindow?.pct : u.sevenDay?.pct)) · " + (reset.map { "resets \(Fmt.when($0, now: now))" } ?? "reset unknown")
     }

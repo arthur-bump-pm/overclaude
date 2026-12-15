@@ -61,9 +61,21 @@ public enum Rules {
         return .happy
     }
 
-    /// One move at most: the online Mac whose account runs out before its reset
-    /// soonest, to that Mac's own best target (accounts logged in there with room
-    /// that last to their reset). A Mac on a capped account counts too.
+    /// One move at most, to a Mac's own best target: off a capped account, or off one
+    /// that runs out before its reset onto one that resets sooner and would end its
+    /// week with room unused (using that first saves room; moving between accounts
+    /// that both run out only moves the problem, and instant swap handles the cap).
+    /// The soonest run-out first.
+    /// Moving from `u` to `t` saves room: `u` runs out before its reset, while `t`
+    /// lasts to its own, has real room (10% or more) and resets sooner (its reset still
+    /// ahead), so its room would otherwise go unused. The one rule for every move
+    /// offer, so none of them can send a Mac back.
+    public static func savesRoom(from u: UsageEntry, to t: UsageEntry, now: Date) -> Bool {
+        guard u.sevenDay?.willLastToReset == false, t.sevenDay?.willLastToReset != false, (room(t) ?? 0) >= 10,
+              let tr = t.sevenDay?.resetsAt?.date, tr > now, let ur = u.sevenDay?.resetsAt?.date else { return false }
+        return tr < ur
+    }
+
     public static func suggestion(_ s: FleetStatus, now: Date) -> Suggestion? {
         var picks: [(Date, Suggestion)] = []
         for m in s.allMacs where m.online == true {
@@ -72,14 +84,14 @@ public enum Rules {
                   let target = s.usage(alias: to), !target.usesWindows else { continue }
             let capped = (room(u) ?? 100) <= 1
             let wontLast = u.sevenDay?.willLastToReset == false
-            guard capped || wontLast else { continue }
+            guard capped || savesRoom(from: u, to: target, now: now) else { continue }
             let out = u.sevenDay?.projectedExhaustionAt?.date ?? now
             let toRoom = s.usage(alias: to).flatMap(room).map { "used only \(Fmt.int((100 - $0).rounded()))%" } ?? "room"
             let why: String
             if capped {
                 why = "\(from) is out until \(Fmt.when(u.sevenDay?.resetsAt?.date, now: now)). \(to) has \(toRoom)."
             } else {
-                why = "\(from) runs out \(Fmt.when(out, now: now)), before its \(Fmt.when(u.sevenDay?.resetsAt?.date, now: now)) reset. \(to) has \(toRoom)."
+                why = "\(from) runs out \(Fmt.roughly(out, now: now)), before its \(Fmt.when(u.sevenDay?.resetsAt?.date, now: now)) reset. \(to) has \(toRoom) and resets sooner, \(Fmt.when(target.sevenDay?.resetsAt?.date, now: now)): use it first."
             }
             picks.append((out, Suggestion(mac: m.displayName, moveTarget: m.moveTarget, from: from, to: to, why: why)))
         }
@@ -99,10 +111,17 @@ public enum Rules {
     public static func advice(_ s: FleetStatus, now: Date) -> Advice? {
         guard let here = s.thisMac, let cur = here.activeAlias.flatMap({ s.usage(alias: $0) }), !cur.usesWindows else { return nil }
         let deadHere = deadOn(cur.email, org: cur.organizationUuid, in: s, now: now).contains(here.displayName)
-        let fine = (room(cur) ?? 100) > 1 && cur.sevenDay?.willLastToReset != false && !deadHere
-        if fine { return Advice(kind: .stay, alias: cur.alias, left: room(cur), resets: cur.sevenDay?.resetsAt?.date) }
         let sug = suggestion(s, now: now).flatMap { $0.moveTarget == here.moveTarget ? $0.to : nil }
-        if let to = sug ?? here.bestTarget, to != cur.alias, let t = s.usage(alias: to), !t.usesWindows, (room(t) ?? 0) > 1 {
+        // Stay unless it is used up, its login is dead here, or the suggestion moves this
+        // Mac (an account that runs out is used to the end: instant swap moves on).
+        // With instant swap off nothing moves on at the cap: move off an account that runs
+        // out, to a best target that lasts.
+        let manual: String? = here.instantSwap == false && cur.sevenDay?.willLastToReset == false
+            ? here.bestTarget.flatMap { b in s.usage(alias: b).flatMap { $0.sevenDay?.willLastToReset != false && (room($0) ?? 0) > 1 ? b : nil } }
+            : nil
+        let fine = (room(cur) ?? 100) > 1 && !deadHere && sug == nil && manual == nil
+        if fine { return Advice(kind: .stay, alias: cur.alias, left: room(cur), resets: cur.sevenDay?.resetsAt?.date) }
+        if let to = sug ?? manual ?? here.bestTarget, to != cur.alias, let t = s.usage(alias: to), !t.usesWindows, (room(t) ?? 0) > 1 {
             return Advice(kind: .move, alias: t.alias, left: room(t), resets: t.sevenDay?.resetsAt?.date)
         }
         return Advice(kind: .stuck, alias: cur.alias, left: room(cur), resets: cur.sevenDay?.resetsAt?.date)
@@ -225,6 +244,32 @@ public enum Fmt {
     }
 
     public static func day(_ date: Date) -> String { df("d MMM").string(from: date) }
+
+    /// An estimate's time, as roughly as it is known: "tonight", "tomorrow morning",
+    /// "Thu evening". Night runs 21:00 to 05:00 and belongs to the day it started.
+    /// (Resets are exact: use `when` for those.)
+    public static func roughly(_ date: Date?, now: Date, calendar: Calendar = .current) -> String {
+        guard let date else { return "?" }
+        if date.timeIntervalSince(now) < 1800 { return "now" }
+        let h = calendar.component(.hour, from: date)
+        let part = h < 5 ? "night" : h < 12 ? "morning" : h < 17 ? "afternoon" : h < 21 ? "evening" : "night"
+        let ref = h < 5 ? date.addingTimeInterval(-6 * 3600) : date
+        // After midnight, the night still running is "tonight": count days from the
+        // evening it started.
+        let now = calendar.component(.hour, from: now) < 5 ? now.addingTimeInterval(-6 * 3600) : now
+        if calendar.isDate(ref, inSameDayAs: now) { return part == "night" ? "tonight" : "this \(part)" }
+        if let t = calendar.date(byAdding: .day, value: 1, to: now), calendar.isDate(ref, inSameDayAs: t) { return "tomorrow \(part)" }
+        if ref.timeIntervalSince(now) < 6 * 86400 { return "\(df("EEE").string(from: ref)) \(part)" }
+        return df("d MMM").string(from: date)
+    }
+
+    /// "9.5 h", "40 min", "2 days" of use left.
+    public static func useLeft(_ hours: Double) -> String {
+        if hours < 1 { return "\(max(0, int((hours * 60 / 10).rounded() * 10))) min" }
+        if hours >= 48 { return "\(int(hours / 24)) days" }
+        let r = (hours * 2).rounded() / 2
+        return r == r.rounded() ? "\(int(r)) h" : String(format: "%.1f h", r)
+    }
 
     /// "40 s", "3 min", "2 h", "4 d".
     public static func age(_ seconds: Double) -> String {

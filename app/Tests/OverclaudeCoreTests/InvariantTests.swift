@@ -359,7 +359,7 @@ final class InvariantTests: XCTestCase {
                 let room = pick(["null", "\(100 - pct)", "\(pct)", "-3", "103"])
                 let will = pick(["true", "false", "null"])
                 let out = maybe("\(t + Double(Int.random(in: -86_400...7 * 86_400, using: &rng)))")
-                usage.append(#"{"alias":"\#(alias)","email":"\#(pick([alias, alias, "a"]))@example.com","sevenDay":{"pct":\#(pct),"resetsAt":\#(t + 86_400 * 3),"projectedExhaustionAt":\#(out),"willLastToReset":\#(will)},"room":\#(room)}"#)
+                usage.append(#"{"alias":"\#(alias)","email":"\#(pick([alias, alias, "a"]))@example.com","sevenDay":{"pct":\#(pct),"resetsAt":\#(t + 86_400 * Double(Int.random(in: 1...5, using: &rng))),"projectedExhaustionAt":\#(out),"willLastToReset":\#(will)},"room":\#(room)}"#)
             }
         }
         var macs: [String] = []
@@ -403,7 +403,8 @@ final class InvariantTests: XCTestCase {
                     XCTAssertGreaterThan(a.left ?? 0, 1)
                 case .stay:
                     XCTAssertGreaterThan(a.left ?? 100, 1)
-                    XCTAssertNotEqual(s.usage(alias: a.alias)?.sevenDay?.willLastToReset, false)
+                    // Stay means no suggestion moves this Mac (one that runs out is used to the end).
+                    XCTAssertNil(Rules.suggestion(s, now: now).flatMap { $0.moveTarget == here.moveTarget ? $0 : nil })
                     XCTAssertFalse(Rules.deadOn(s.usage(alias: a.alias)?.email, in: s, now: now).contains(here.displayName))
                 case .stuck: break
                 }
@@ -446,12 +447,18 @@ final class InvariantTests: XCTestCase {
                     XCTAssertNotNil(m)
                     XCTAssertNotEqual(to, m?.activeAlias, "\(alert.title)")
                     XCTAssertEqual(s.usage(alias: to)?.usesWindows, false, "\(alert.title)")
+                    if alert.rule == .twoMacs {
+                        if let m, let from = m.activeAlias.flatMap({ s.usage(alias: $0) }), let t = s.usage(alias: to) {
+                            XCTAssertTrue(Rules.savesRoom(from: from, to: t, now: now + dt), "only a move that saves room")
+                        }
+                    }
                 }
             }
             seen["issues", default: 0] += issues.count
         }
         for k in ["suggestion", "advice move", "twoMacs move", "swapWaiting move", "issues"] {
-            XCTAssertGreaterThan(seen[k] ?? 0, 5, "\(k): \(seen)")
+            // A two-Macs move needs a target that saves room: rare in random fleets.
+            XCTAssertGreaterThan(seen[k] ?? 0, k == "twoMacs move" ? 0 : 5, "\(k): \(seen)")
         }
     }
 
