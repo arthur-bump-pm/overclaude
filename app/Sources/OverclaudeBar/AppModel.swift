@@ -39,8 +39,15 @@ final class AppModel: ObservableObject {
     /// A move waiting for its one confirm (the card over the Accounts page, or the
     /// panel's confirm-in-place: `origin` says which).
     @Published var pendingMove: MoveRequest?
-    /// A login to renew, with its steps (the card over the Accounts page).
-    @Published var renewing: LoginIssue?
+    /// A login to renew, with its steps (the card over the Accounts page). Closing the
+    /// card, or opening it for another login, stops a sign-in still running from it.
+    @Published var renewing: LoginIssue? {
+        didSet { if let r = remoteLogin, r.issue != renewing { cancelRemoteLogin() } }
+    }
+    /// Another Mac's login being renewed from here ("Sign in from this Mac").
+    @Published var remoteLogin: RemoteLoginState?
+    /// The swap-guard process running it (Cancel stops it).
+    var remoteLoginPID: pid_t?
     @Published var settings: AlertSettings { didSet { save() } }
     @Published var crewChoices: [String: Character] { didSet { save() } }
     @Published var pollMinutes: Double { didSet { save(); schedule() } }

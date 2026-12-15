@@ -62,7 +62,11 @@ struct DashboardView: View {
                 .transition(.opacity)
             } else if let i = model.renewing {
                 ZStack {
-                    Color.black.opacity(0.18).ignoresSafeArea().onTapGesture { animate(Motion.soft) { model.renewing = nil } }
+                    Color.black.opacity(0.18).ignoresSafeArea().onTapGesture {
+                        // Not while a sign-in runs from it: closing would cancel it (Cancel does that).
+                        guard model.remoteLogin?.phase != .running else { return }
+                        animate(Motion.soft) { model.renewing = nil }
+                    }
                     RenewCard(model: model, issue: i)
                         .padding(.top, fixedWidth == nil ? 0 : 140)
                         .frame(maxHeight: fixedWidth == nil ? .infinity : nil, alignment: .center)

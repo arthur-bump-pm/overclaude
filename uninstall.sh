@@ -73,6 +73,13 @@ if [ -f "$TA_PLIST" ] || $LCTL print "gui/$(id -u)/com.overclaude.take" >/dev/nu
   rm -f "$TA_PLIST" && note_did "removed take agent LaunchAgent" || note_warn "could not remove $TA_PLIST"
 fi
 
+LA_PLIST="$HOME/Library/LaunchAgents/com.overclaude.login.plist"
+if [ -f "$LA_PLIST" ] || $LCTL print "gui/$(id -u)/com.overclaude.login" >/dev/null 2>&1; then
+  echo "-- login agent --"
+  $LCTL bootout "gui/$(id -u)/com.overclaude.login" >/dev/null 2>&1
+  rm -f "$LA_PLIST" && note_did "removed login agent LaunchAgent" || note_warn "could not remove $LA_PLIST"
+fi
+
 # ---------------------------------------------------------------------------
 # 1. Remove copied files.
 # ---------------------------------------------------------------------------

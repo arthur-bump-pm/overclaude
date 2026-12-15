@@ -119,11 +119,48 @@ public enum Rules {
         public let dead: Bool
         /// The Mac is on this account right now (swap-guard login refuses it there).
         public let active: Bool
+        /// That Mac's fleet name (nil for this Mac) and overclaude version.
+        public let host: String?
+        public let kit: String?
 
-        public init(mac: String, isThisMac: Bool, alias: String, email: String?, number: Int?, ends: Date?, dead: Bool, active: Bool) {
+        public init(mac: String, isThisMac: Bool, alias: String, email: String?, number: Int?, ends: Date?, dead: Bool, active: Bool,
+                    host: String? = nil, kit: String? = nil) {
             self.mac = mac; self.isThisMac = isThisMac; self.alias = alias; self.email = email
             self.number = number; self.ends = ends; self.dead = dead; self.active = active
+            self.host = host; self.kit = kit
         }
+
+        /// Another Mac's login that can be renewed from here (`swap-guard login <email>
+        /// --host <mac>`: the sign-in opens in this Mac's browser). Not the account that Mac
+        /// is on (its token is in use), and only where overclaude is 1.16 or newer.
+        public var canSignInFromHere: Bool {
+            !isThisMac && !active && email != nil && (host.map { !$0.isEmpty } ?? false)
+                && Rules.kitAtLeast(kit, Rules.remoteLoginKit)
+        }
+
+        /// That Mac needs an overclaude update before it can be renewed from here.
+        public var needsKitForSignIn: Bool {
+            !isThisMac && !active && email != nil && !Rules.kitAtLeast(kit, Rules.remoteLoginKit)
+        }
+    }
+
+    /// The first overclaude with re-login from another Mac.
+    public static let remoteLoginKit = "1.16.0"
+
+    /// Whether an overclaude version ("1.16.0", "1.16") is at least `min` (nil or junk: no).
+    public static func kitAtLeast(_ kit: String?, _ min: String) -> Bool {
+        guard let kit, !kit.isEmpty else { return false }
+        func parts(_ v: String) -> [Int]? {
+            let p = v.split(separator: ".").map { Int($0) }
+            guard !p.isEmpty, !p.contains(where: { $0 == nil }) else { return nil }
+            return p.compactMap { $0 }
+        }
+        guard let a = parts(kit), let b = parts(min) else { return false }
+        for i in 0..<max(a.count, b.count) {
+            let x = i < a.count ? a[i] : 0, y = i < b.count ? b[i] : 0
+            if x != y { return x > y }
+        }
+        return true
     }
 
     /// Every dead or ending Claude login, per Mac: dead first, then the soonest end.
@@ -139,7 +176,8 @@ public enum Rules {
                 let ending = !dead && (ends.map { $0.timeIntervalSince(now) < loginSoon } ?? false)
                 guard dead || ending else { continue }
                 out.append(LoginIssue(mac: m.displayName, isThisMac: m.isThisMac, alias: u.alias, email: u.email, number: a.number,
-                                      ends: ends, dead: dead, active: m.activeAlias == u.alias))
+                                      ends: ends, dead: dead, active: m.activeAlias == u.alias,
+                                      host: m.isThisMac ? nil : m.name, kit: m.kit))
             }
         }
         return out.sorted { a, b in

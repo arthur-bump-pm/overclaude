@@ -4,6 +4,15 @@ import SwiftUI
 
 typealias LoginIssue = Rules.LoginIssue
 
+/// A re-login of another Mac's account, signed in from this Mac (the renew card).
+struct RemoteLoginState: Equatable {
+    enum Phase: Equatable { case running, done, failed(String) }
+    let issue: LoginIssue
+    var phase: Phase
+    /// This run, so a cancelled one finishing late never touches the next.
+    var run = UUID()
+}
+
 // MARK: pages
 
 /// The dashboard's pages, in sidebar order (⌘1–⌘5).
@@ -39,7 +48,7 @@ enum DashboardPage: String, CaseIterable, Identifiable {
         let a = CommandLine.arguments
         if a.contains("--dashboard-burn") { return .burn }
         if a.contains("--dashboard-history") { return .history }
-        if a.contains("--dashboard-accounts") || a.contains("--dashboard-confirm") || a.contains("--dashboard-renew") { return .accounts }
+        if a.contains("--dashboard-accounts") || a.contains("--dashboard-confirm") || a.contains("--dashboard-renew") || a.contains("--dashboard-renew-remote") { return .accounts }
         if a.contains("--dashboard-settings") { return .settings }
         return .now
     }
@@ -263,6 +272,60 @@ extension AppModel {
         onChange?()
     }
 
+    // MARK: re-login from here
+
+    /// Renews another Mac's login with the sign-in in this Mac's browser
+    /// (`swap-guard login <email> --host <mac>`); the card follows it.
+    func startRemoteLogin(_ i: LoginIssue) {
+        guard i.canSignInFromHere, let email = i.email, let host = i.host,
+              remoteLogin?.phase != .running else { return }
+        let state = RemoteLoginState(issue: i, phase: .running)
+        let run = state.run
+        remoteLogin = state
+        remoteLoginPID = nil
+        onChange?()
+        Task {
+            let r = await SwapGuard.remoteLogin(email: email, host: host) { [weak self] pid in
+                Task { @MainActor in
+                    // Cancelled (or replaced) before it started: stop it now.
+                    guard let self, self.remoteLogin?.run == run, self.remoteLogin?.phase == .running else { kill(pid, SIGTERM); return }
+                    self.remoteLoginPID = pid
+                }
+            }
+            // Cancelled, or another run has started since: this one shows nothing and
+            // leaves the other's process id alone.
+            guard remoteLogin?.run == run, remoteLogin?.phase == .running else { return }
+            remoteLoginPID = nil
+            if r.loggedIn != nil, r.error == nil {
+                remoteLogin?.phase = .done
+                onChange?()
+                await refresh()
+            } else {
+                remoteLogin?.phase = .failed(Self.remoteLoginMessage(r, mac: i.mac))
+            }
+            onChange?()
+        }
+    }
+
+    /// Stops a running sign-in: swap-guard cancels it on that Mac and closes its tunnel.
+    func cancelRemoteLogin() {
+        if let pid = remoteLoginPID { kill(pid, SIGTERM) }
+        remoteLoginPID = nil
+        remoteLogin = nil
+        onChange?()
+    }
+
+    static func remoteLoginMessage(_ r: SwapGuard.RemoteLoginResult, mac: String) -> String {
+        switch r.error ?? "" {
+        case "kit-too-old": return "overclaude on \(mac) is older than 1.16. Run overclaude update there, then try again."
+        case "login-timeout": return "Nobody signed in within 10 minutes. Nothing was changed."
+        case "offline": return "\(mac) didn't answer over SSH. Nothing was changed."
+        case "login-busy": return "A sign-in on \(mac) is still open or still stopping. Wait a few seconds, then try again."
+        case "wrong-account": return r.detail ?? "The browser signed in as another account. Nothing was changed; try again with the right one."
+        default: return r.detail ?? "The sign-in didn't finish (\(r.error ?? "no answer")). Nothing was changed."
+        }
+    }
+
     func confirmMove() {
         guard var r = pendingMove, r.canConfirm else { return }
         r.running = true
@@ -324,7 +387,7 @@ struct AccountsView: View {
                     GroupLabel(text: "Codex and Grok · read only").padding(.top, 4)
                     grid(others.map { AnyView(windowCard($0, s).arrive(2)) })
                 }
-                Footnote(text: "Switching moves every session on that Mac to the account within about 30 seconds; Undo puts it back for 10 minutes. A re-login opens the sign-in page on the Mac that holds the login and never touches the account in use. Codex and Grok can't be switched from here.")
+                Footnote(text: "Switching moves every session on that Mac to the account within about 30 seconds; Undo puts it back for 10 minutes. A re-login never touches the account in use; another Mac's login (not the one it is on) can be renewed from here, with the sign-in in this Mac's browser. Codex and Grok can't be switched from here.")
             }
         }
         .padding(Space.page(width))
@@ -498,7 +561,8 @@ struct AccountsView: View {
             EmptyView()
         } else if dead || ending {
             let issue = LoginIssue(mac: m.displayName, isThisMac: m.isThisMac, alias: u.alias, email: u.email, number: acct?.number,
-                                   ends: acct?.loginExpiresAt?.date, dead: dead, active: active)
+                                   ends: acct?.loginExpiresAt?.date, dead: dead, active: active,
+                                   host: m.isThisMac ? nil : m.name, kit: m.kit)
             SmallButton(m.isThisMac ? "Renew here…" : "Renew on \(m.displayName)…") { model.askRenew(issue) }
                 .fixedSize()
                 .help("Shows the steps to renew \(u.displayName)'s login on \(m.displayName)")
@@ -712,8 +776,10 @@ extension MoveCheck.Tone {
 
 // MARK: the renew card
 
-/// How to renew one Mac's login: names the Mac and the account, and gives each step
-/// with a copy button. Runs nothing itself (the sign-in opens a browser on that Mac).
+/// How to renew one Mac's login: names the Mac and the account. Another Mac's login
+/// (not the account it is on, overclaude 1.16+ there) is renewed from here in one click:
+/// the sign-in opens in this Mac's browser and the login is made on that Mac. Otherwise
+/// it gives the steps with a copy button.
 struct RenewCard: View {
     @ObservedObject var model: AppModel
     let issue: LoginIssue
@@ -733,7 +799,9 @@ struct RenewCard: View {
                         .font(DS.font(11.5, .semibold)).foregroundStyle(i.dead ? DS.bad : DS.warn)
                 }
             }
-            if i.active || cmd == nil {
+            if i.canSignInFromHere {
+                remoteSection(i, who: who, cmd: cmd)
+            } else if i.active || cmd == nil {
                 // In use there: swap-guard login refuses it (it would end the token in use).
                 step(1, "In Claude Code on \(i.mac), run /login and sign in as \(who):", copy: "/login")
                 step(2, "overclaude saves it within about 2 minutes (you'll get a notification). Only if it says it couldn't, run this in Terminal on \(i.mac):", copy: "cswap add")
@@ -746,15 +814,23 @@ struct RenewCard: View {
                 step(2, "Sign in as \(who) in the browser window that opens.", copy: nil)
                 Text("The account in use on \(i.mac) is not touched.")
                     .font(DS.font(10.5, .medium)).foregroundStyle(DS.muted)
+                if i.needsKitForSignIn {
+                    Text("With overclaude 1.16 on \(i.mac) (run overclaude update there), this can be done from this Mac in one click.")
+                        .font(DS.font(10.5, .medium)).foregroundStyle(DS.muted).fixedSize(horizontal: false, vertical: true)
+                }
             }
             HStack(spacing: 8) {
                 Spacer()
-                if !i.active, i.isThisMac, let cmd {
-                    SmallButton("Open Terminal") { SwapGuard.openInTerminal(cmd) }
-                        .help("Opens Terminal and runs \(cmd)")
+                if i.canSignInFromHere {
+                    remoteButtons(i)
+                } else {
+                    if !i.active, i.isThisMac, let cmd {
+                        SmallButton("Open Terminal") { SwapGuard.openInTerminal(cmd) }
+                            .help("Opens Terminal and runs \(cmd)")
+                    }
+                    PrimaryButton("Done") { animate(Motion.soft) { model.renewing = nil } }
+                        .keyboardShortcut(.defaultAction)
                 }
-                PrimaryButton("Done") { animate(Motion.soft) { model.renewing = nil } }
-                    .keyboardShortcut(.defaultAction)
             }
         }
         .padding(Space.pad)
@@ -762,6 +838,64 @@ struct RenewCard: View {
         .background(RoundedRectangle(cornerRadius: DS.radius, style: .continuous).fill(DS.card)
             .shadow(color: .black.opacity(0.14), radius: 24, y: 10))
         .cardChrome(fill: .clear)
+    }
+
+    /// The sign-in from this Mac, by phase: before, waiting for the browser, done, failed.
+    @ViewBuilder
+    private func remoteSection(_ i: LoginIssue, who: String, cmd: String?) -> some View {
+        let run = model.remoteLogin?.issue == i ? model.remoteLogin : nil
+        switch run?.phase {
+        case nil:
+            Text("Sign in from this Mac: a browser window opens here; sign in as \(who). The new login is made on \(i.mac), and the account in use there is not touched.")
+                .font(DS.font(12, .semibold)).fixedSize(horizontal: false, vertical: true)
+        case .running?:
+            HStack(alignment: .top, spacing: 10) {
+                Spinner(size: 13).padding(.top, 2)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Sign in as \(who) in the browser window that opened on this Mac.")
+                        .font(DS.font(12, .semibold)).fixedSize(horizontal: false, vertical: true)
+                    Text("Waiting for you. \(i.mac) saves the login as soon as you're done; it gives up after 10 minutes.")
+                        .font(DS.font(10.5, .medium)).foregroundStyle(DS.muted).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous).fill(DS.row))
+        case .done?:
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(DS.good)
+                Text("\(i.alias) has a new login on \(i.mac).").font(DS.font(12.5, .bold))
+            }
+        case .failed(let message)?:
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(DS.warn).padding(.top, 1)
+                Text(message).font(DS.font(12, .semibold)).fixedSize(horizontal: false, vertical: true)
+            }
+            if let cmd {
+                step(1, "Or in Terminal on \(i.mac):", copy: cmd)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func remoteButtons(_ i: LoginIssue) -> some View {
+        let run = model.remoteLogin?.issue == i ? model.remoteLogin : nil
+        switch run?.phase {
+        case .running?:
+            SmallButton("Cancel") { model.cancelRemoteLogin() }
+                .help("Stops the sign-in on \(i.mac); nothing is changed")
+        case .done?:
+            PrimaryButton("Done") { animate(Motion.soft) { model.renewing = nil } }
+                .keyboardShortcut(.defaultAction)
+        case .failed?:
+            SmallButton("Close") { animate(Motion.soft) { model.renewing = nil } }
+            PrimaryButton("Try again") { model.startRemoteLogin(i) }
+                .keyboardShortcut(.defaultAction)
+        case nil:
+            SmallButton("Close") { animate(Motion.soft) { model.renewing = nil } }
+            PrimaryButton("Sign in from this Mac") { model.startRemoteLogin(i) }
+                .keyboardShortcut(.defaultAction)
+                .help("Opens the sign-in for \(i.email ?? i.alias) in this Mac's browser; the login is made on \(i.mac)")
+        }
     }
 
     private func step(_ n: Int, _ text: String, copy: String?) -> some View {

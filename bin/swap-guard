@@ -90,7 +90,9 @@ usage: swap-guard <subcommand> [args]   (swap-guard help: this list)
                                   usage per account, login end dates per Mac, sessions with context %, data ages
   fleet move <mac|local> --to <account> [--expect <email>]
                                   switch one Mac to an account (the menu bar app's Move; dead or ending logins refused)
-  fleet agent on|off|status       the take agent that runs those switches in this Mac's login session (on)
+  fleet agent on|off|status       the take and login agents that run other Macs' requests in this Mac's login session (on)
+  fleet login-start|login-status|login-cancel ...
+                                  run ON this Mac by another Mac's `login --host` (internal)
   fleet follow|take ...           run ON this Mac by another Mac's fleet swap or the menu bar app (internal)
   dash                            everything at a glance: each account's week and Fable, the Macs on it, sessions
   insights [--days N] [--cached|--fresh]
@@ -123,6 +125,9 @@ usage: swap-guard <subcommand> [args]   (swap-guard help: this list)
   login <slot|alias|email> [--profile P]
                                   re-login a dead account WITHOUT killing the live one's token
                                   (the sign-in page opens in that account's Chrome profile)
+  login <alias|email> --host <mac>
+                                  re-login that account on another Mac of the fleet from here: the
+                                  sign-in opens in this Mac's browser, the login is made on <mac>
   browser list | set <account> <profile> | clear <account>
                                   which Chrome profile a re-login opens in
   login --new                     add a new account the same safe way
@@ -4172,47 +4177,194 @@ _take_queue_run() {
   return 0
 }
 
-# fleet agent on|off|status: the take agent (on by default; install.sh turns it on).
+# fleet agent on|off|status: the take agent and the login agent (on by default;
+# install.sh turns them on). One switch for both: each runs requests from other Macs
+# in this Mac's login session.
+_agent_plist() { # _agent_plist <label> <queue dir> <fleet subcommand> <plist> <error log name>
+  local self path_env
+  self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  path_env="$(_launchd_path_env)"
+  xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }
+  printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+    '<plist version="1.0"><dict>' \
+    "  <key>Label</key><string>$1</string>" \
+    "  <key>ProgramArguments</key><array><string>$(xml "$self")</string><string>fleet</string><string>$3</string></array>" \
+    "  <key>QueueDirectories</key><array><string>$(xml "$2")</string></array>" \
+    "  <key>EnvironmentVariables</key><dict><key>PATH</key><string>$(xml "$path_env")</string><key>HOME</key><string>$(xml "$HOME")</string></dict>" \
+    '  <key>StandardOutPath</key><string>/dev/null</string>' \
+    "  <key>StandardErrorPath</key><string>$(xml "$STATE_ROOT/$5")</string>" \
+    '</dict></plist>' > "$4.tmp.$$" || return 1
+  plutil -lint "$4.tmp.$$" >/dev/null 2>&1 || { echo "fleet agent on: plist failed plutil -lint" >&2; rm -f "$4.tmp.$$"; return 1; }
+  mv "$4.tmp.$$" "$4" || return 1
+  if [ -z "${SWAP_GUARD_NO_LAUNCHCTL:-}" ]; then
+    launchctl bootout "gui/$(id -u)/$1" >/dev/null 2>&1 || true
+    # Not loaded: take the plist away again, so nothing mistakes it for a working agent.
+    launchctl bootstrap "gui/$(id -u)" "$4" 2>/dev/null || { rm -f "$4"; echo "fleet agent on: launchctl bootstrap failed ($1)" >&2; return 1; }
+  fi
+}
+
 _take_agent() {
-  local sub="${1:-status}" plist uid self path_env
+  local sub="${1:-status}" plist lplist uid
   plist="$HOME/Library/LaunchAgents/$TAKE_LABEL.plist"; uid="$(id -u)"
+  lplist="$HOME/Library/LaunchAgents/$LOGIN_LABEL.plist"
   case "$sub" in
     on)
-      self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
-      path_env="$(_launchd_path_env)"
-      mkdir -p "$(dirname "$plist")" "$TAKE_QUEUE" "$TAKE_RESULTS" || return 1
-      xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }
-      printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
-        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-        '<plist version="1.0"><dict>' \
-        "  <key>Label</key><string>$TAKE_LABEL</string>" \
-        "  <key>ProgramArguments</key><array><string>$(xml "$self")</string><string>fleet</string><string>take-queue</string></array>" \
-        "  <key>QueueDirectories</key><array><string>$(xml "$TAKE_QUEUE")</string></array>" \
-        "  <key>EnvironmentVariables</key><dict><key>PATH</key><string>$(xml "$path_env")</string><key>HOME</key><string>$(xml "$HOME")</string></dict>" \
-        '  <key>StandardOutPath</key><string>/dev/null</string>' \
-        "  <key>StandardErrorPath</key><string>$(xml "$STATE_ROOT/take-launchd.err")</string>" \
-        '</dict></plist>' > "$plist.tmp.$$" || return 1
-      plutil -lint "$plist.tmp.$$" >/dev/null 2>&1 || { echo "fleet agent on: plist failed plutil -lint" >&2; rm -f "$plist.tmp.$$"; return 1; }
-      mv "$plist.tmp.$$" "$plist" || return 1
-      if [ -z "${SWAP_GUARD_NO_LAUNCHCTL:-}" ]; then
-        launchctl bootout "gui/$uid/$TAKE_LABEL" >/dev/null 2>&1 || true
-        # Not loaded: take the plist away again, so nothing mistakes it for a working agent.
-        launchctl bootstrap "gui/$uid" "$plist" 2>/dev/null || { rm -f "$plist"; echo "fleet agent on: launchctl bootstrap failed" >&2; return 1; }
-      fi
+      mkdir -p "$(dirname "$plist")" "$TAKE_QUEUE" "$TAKE_RESULTS" "$RLOGIN_QUEUE" || return 1
+      _agent_plist "$TAKE_LABEL" "$TAKE_QUEUE" take-queue "$plist" take-launchd.err || return 1
       rm -f "$STATE_ROOT/take.off"
-      jq -cn --arg p "$plist" '{takeAgent:true, plist:$p}';;
+      # The take agent stands on its own: a login agent that won't load only means
+      # re-logins from another Mac don't work here (it says so).
+      if _agent_plist "$LOGIN_LABEL" "$RLOGIN_QUEUE" login-queue "$lplist" login-launchd.err; then
+        jq -cn --arg p "$plist" --arg l "$lplist" '{takeAgent:true, plist:$p, loginAgent:true, loginPlist:$l}'
+      else
+        jq -cn --arg p "$plist" '{takeAgent:true, plist:$p, loginAgent:false}'
+      fi;;
     off)
-      [ -z "${SWAP_GUARD_NO_LAUNCHCTL:-}" ] && launchctl bootout "gui/$uid/$TAKE_LABEL" >/dev/null 2>&1
-      rm -f "$plist"
+      if [ -z "${SWAP_GUARD_NO_LAUNCHCTL:-}" ]; then
+        launchctl bootout "gui/$uid/$TAKE_LABEL" >/dev/null 2>&1
+        launchctl bootout "gui/$uid/$LOGIN_LABEL" >/dev/null 2>&1
+      fi
+      rm -f "$plist" "$lplist"
       # Remembered: install and overclaude update leave it off.
       : > "$STATE_ROOT/take.off"
-      jq -cn '{takeAgent:false}';;
+      jq -cn '{takeAgent:false, loginAgent:false}';;
     status)
       jq -cn --argjson p "$([ -f "$plist" ] && echo true || echo false)" \
         --argjson l "$([ -z "${SWAP_GUARD_NO_LAUNCHCTL:-}" ] && launchctl print "gui/$uid/$TAKE_LABEL" >/dev/null 2>&1 && echo true || echo false)" \
-        '{takeAgent:$p, loaded:$l}';;
+        --argjson lp "$([ -f "$lplist" ] && echo true || echo false)" \
+        --argjson ll "$([ -z "${SWAP_GUARD_NO_LAUNCHCTL:-}" ] && launchctl print "gui/$uid/$LOGIN_LABEL" >/dev/null 2>&1 && echo true || echo false)" \
+        '{takeAgent:$p, loaded:$l, loginAgent:$lp, loginLoaded:$ll}';;
     *) echo "usage: swap-guard fleet agent on|off|status" >&2; return 2;;
   esac
+}
+
+# --- re-login from another Mac ------------------------------------------------------
+# A sign-in on this Mac, asked for from another Mac (Huddle's "Sign in from this Mac",
+# or `swap-guard login <account> --host <this mac>` there). Over SSH the keychain is
+# locked, so the sign-in runs in the login agent: a LaunchAgent in this Mac's login
+# session, like the take agent, but its own, because a sign-in waits minutes for the
+# user and a switch must never queue behind it. The sign-in link is saved here instead
+# of opened: the Mac that asked opens it in its own browser and tunnels the page's
+# answer (http://localhost:<port>/callback) back to this Mac over SSH.
+#   fleet login-start <email>   queue it; answers {id} at once
+#   fleet login-status <id>     queued | starting | waiting (+ link, port) | done | failed
+#   fleet login-cancel <id>     stop it (the throwaway profile and keychain item go too)
+#   fleet login-queue           run by the login agent
+LOGIN_LABEL="com.overclaude.login"
+RLOGIN_QUEUE="$STATE_ROOT/login-queue"
+RLOGIN_DIR="$STATE_ROOT/remote-login"
+
+_rlogin_valid_id() { case "$1" in ''|*[!0-9a-z-]*) return 1;; esac; return 0; }
+
+_rlogin_agent_ok() {
+  [ -f "$HOME/Library/LaunchAgents/$LOGIN_LABEL.plist" ] || return 1
+  [ -n "${SWAP_GUARD_NO_LAUNCHCTL:-}" ] || launchctl print "gui/$(id -u)/$LOGIN_LABEL" >/dev/null 2>&1
+}
+
+# The port a sign-in link's answer comes back to (its redirect_uri), or nothing.
+_rlogin_port() {
+  printf '%s' "$1" | sed -n 's/.*redirect_uri=http%3A%2F%2Flocalhost%3A\([0-9][0-9]*\)%2Fcallback.*/\1/p' | head -n 1
+}
+
+_rlogin_start() {
+  local email="${1:-}" e slot live id d
+  _fleet_valid_email "$email" && case "$email" in *@*) true;; *) false;; esac ||
+    { jq -cn '{error:"bad-arguments", detail:"usage: swap-guard fleet login-start <email>"}'; return 1; }
+  e="$(printf '%s' "$email" | tr '[:upper:]' '[:lower:]')"
+  slot="$(jq -r --arg e "$e" '[.accounts | to_entries[] | select(((.value.email // "") | ascii_downcase) == $e) | .key]
+    | if length == 1 then .[0] elif length > 1 then "AMBIGUOUS" else empty end' "$STATE_ROOT/sequence.json" 2>/dev/null)"
+  [ -n "$slot" ] || { jq -cn --arg e "$email" --arg m "$(_mac_name)" '{error:"unknown-target", target:$e,
+    detail:("no account " + $e + " on " + $m + " (a new account is added there: swap-guard login --new)")}'; return 1; }
+  [ "$slot" != AMBIGUOUS ] || { jq -cn --arg e "$email" '{error:"ambiguous-target", target:$e,
+    detail:"that address is in two slots there (two organizations?): run swap-guard login <slot> on that Mac"}'; return 1; }
+  live="$(cswap list --json 2>/dev/null | jq -r '[.accounts[]? | select(.active == true) | .number | tostring] | first // empty' 2>/dev/null)"
+  [ -n "$live" ] || live="$(jq -r '.activeAccountNumber // empty | tostring' "$STATE_ROOT/sequence.json" 2>/dev/null)"
+  if [ "$slot" = "$live" ]; then
+    jq -cn --arg s "$slot" --arg m "$(_mac_name)" '{error:"target-is-live", slot:$s,
+      detail:($m + " is on that account: renew it with /login in Claude Code there, or move " + $m + " to another account first")}'
+    return 1
+  fi
+  _rlogin_agent_ok || { jq -cn --arg m "$(_mac_name)" '{error:"login-agent-missing",
+    detail:("the login agent is not running on " + $m + ": run overclaude install there (or swap-guard fleet agent on)")}'; return 1; }
+  mkdir -p "$RLOGIN_QUEUE" "$RLOGIN_DIR" || return 1
+  chmod 700 "$RLOGIN_DIR" 2>/dev/null
+  # One sign-in at a time: a second one would wait unseen behind the first.
+  for d in "$RLOGIN_DIR"/*/; do
+    [ -f "$d/request.json" ] && [ ! -f "$d/result.json" ] && [ -z "$(find "$d/request.json" -mmin +15 2>/dev/null)" ] &&
+      { jq -cn '{error:"login-busy", detail:"another sign-in is already waiting on that Mac; finish or cancel it first"}'; return 1; }
+  done
+  id="$(date +%s)-$$-$RANDOM"
+  d="$RLOGIN_DIR/$id"
+  mkdir "$d" || return 1
+  jq -cn --arg e "$email" --arg s "$slot" --argjson t "$(date +%s)" '{email:$e, slot:$s, startedAt:$t}' > "$d/request.json" || return 1
+  # Built beside the queue and moved in whole: launchd starts the agent on anything there.
+  : > "$d/.queued" && mv "$d/.queued" "$RLOGIN_QUEUE/$id.json" || return 1
+  jq -cn --arg id "$id" --arg s "$slot" --arg e "$email" '{id:$id, slot:$s, email:$e}'
+}
+
+_rlogin_status() {
+  local id="${1:-}" d link
+  _rlogin_valid_id "$id" || { jq -cn '{error:"bad-arguments", detail:"usage: swap-guard fleet login-status <id>"}'; return 1; }
+  d="$RLOGIN_DIR/$id"
+  if [ ! -f "$d/request.json" ]; then jq -cn --arg id "$id" '{id:$id, state:"unknown"}'
+  elif [ -f "$d/result.json" ]; then
+    jq -c --arg id "$id" '{id:$id, state:(if .error then "failed" else "done" end), result:.}' "$d/result.json" 2>/dev/null ||
+      jq -cn --arg id "$id" '{id:$id, state:"failed", result:{error:"no-answer"}}'
+  elif [ -s "$d/link" ]; then
+    link="$(head -n 1 "$d/link")"
+    jq -cn --arg id "$id" --arg l "$link" --arg p "$(_rlogin_port "$link")" '{id:$id, state:"waiting", link:$l, port:($p | tonumber? // null)}'
+  elif [ -f "$d/running" ]; then jq -cn --arg id "$id" '{id:$id, state:"starting"}'
+  else jq -cn --arg id "$id" '{id:$id, state:"queued"}'
+  fi
+}
+
+_rlogin_cancel() {
+  local id="${1:-}" d
+  _rlogin_valid_id "$id" || { jq -cn '{error:"bad-arguments", detail:"usage: swap-guard fleet login-cancel <id>"}'; return 1; }
+  d="$RLOGIN_DIR/$id"
+  [ -f "$d/request.json" ] || { jq -cn --arg id "$id" '{id:$id, cancelled:false, state:"unknown"}'; return 1; }
+  [ -f "$d/result.json" ] && { jq -cn --arg id "$id" '{id:$id, cancelled:false, state:"finished"}'; return 0; }
+  : > "$d/cancel"
+  # Not picked up yet: take it back out of the queue and answer for it.
+  if rm "$RLOGIN_QUEUE/$id.json" 2>/dev/null; then
+    jq -cn '{error:"login-cancelled"}' > "$d/result.json"
+  fi
+  jq -cn --arg id "$id" '{id:$id, cancelled:true}'
+}
+
+_rlogin_queue_run() {
+  local f id d slot self out
+  self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  mkdir -p "$RLOGIN_QUEUE" "$RLOGIN_DIR" || return 1
+  find "$RLOGIN_DIR" -mindepth 1 -maxdepth 1 -type d -mmin +1440 -exec rm -rf {} + 2>/dev/null
+  find "$RLOGIN_QUEUE" -mindepth 1 -maxdepth 1 ! -name '*.json' -exec rm -rf {} + 2>/dev/null
+  local cur=""
+  trap '[ -n "$cur" ] && [ ! -f "$cur/result.json" ] && { jq -cn "{error:\"agent-stopped\", detail:\"the login agent was stopped during the sign-in; nothing was changed\"}" > "$cur/result.json"; rm -f "$cur/running" "$cur/link" "$cur/open-link"; }' EXIT
+  trap 'exit 143' TERM HUP INT
+  for f in "$RLOGIN_QUEUE"/*.json; do
+    [ -f "$f" ] || continue
+    id="$(basename "$f" .json)"
+    rm -f "$f"
+    _rlogin_valid_id "$id" || continue
+    d="$RLOGIN_DIR/$id"
+    [ -f "$d/request.json" ] && [ ! -f "$d/result.json" ] || continue
+    if [ -f "$d/cancel" ]; then jq -cn '{error:"login-cancelled"}' > "$d/result.json"; continue; fi
+    slot="$(jq -r '.slot // empty' "$d/request.json" 2>/dev/null)"
+    case "$slot" in ''|*[!0-9]*) jq -cn '{error:"bad-request"}' > "$d/result.json"; continue;; esac
+    # The sign-in's "browser": saves the link for the Mac that asked, opens nothing here.
+    { printf '#!/bin/bash\n# overclaude: save the sign-in link for the Mac that asked (fleet login-status)\n'
+      printf 'printf "%%s\\n" "$1" > %q && mv %q %q\n' "$d/link.tmp" "$d/link.tmp" "$d/link"; } > "$d/open-link" &&
+      chmod 700 "$d/open-link"
+    : > "$d/running"; cur="$d"
+    out="$(SWAP_NO_CHROME_PROFILE=1 BROWSER="$d/open-link" SWAP_LOGIN_DEADLINE="${SWAP_RLOGIN_DEADLINE:-600}" \
+      SWAP_LOGIN_CANCEL_FILE="$d/cancel" "$self" login "$slot" </dev/null 2>"$d/log")"
+    printf '%s' "$out" | jq -e 'type == "object"' >/dev/null 2>&1 ||
+      out="$(jq -cn --arg d "$(tail -c 300 "$d/log" 2>/dev/null)" '{error:"no-answer", detail:$d}')"
+    printf '%s\n' "$out" > "$d/result.tmp" && mv "$d/result.tmp" "$d/result.json"
+    rm -f "$d/running" "$d/link" "$d/open-link"; cur=""
+  done
+  return 0
 }
 
 # --- switch: the one way to switch this Mac -------------------------------------------
@@ -4689,6 +4841,10 @@ cmd_fleet() {
     take)   _fleet_take "$@"; exit $?;;
     take-queue) _take_queue_run; exit $?;;
     agent)  _take_agent "$@"; exit $?;;
+    login-start)  _rlogin_start "$@"; exit $?;;
+    login-status) _rlogin_status "$@"; exit $?;;
+    login-cancel) _rlogin_cancel "$@"; exit $?;;
+    login-queue)  _rlogin_queue_run; exit $?;;
     # Whether an instant swap here also moves the other Macs off the capped account
     # (default on; remembered). SWAP_NO_FLEET_SWAP=1 still turns it off per process.
     auto)
@@ -6764,18 +6920,174 @@ _art_backfill() {
 #      keyed to that dir, so the live login is never touched;
 #   3. that profile is registered into the slot, `cswap add` re-anchors cswap on the
 #      live account, and the throwaway dir + its keychain item are deleted.
+# swap-guard login <alias|email> --host <mac>: renew a login on another Mac from here.
+# That Mac's login agent starts the sign-in and saves its link; this Mac tunnels the
+# sign-in's port to that Mac over SSH, opens the link here (in the Chrome profile for
+# that account, like a local login), and waits. The new login is made on that Mac, in
+# its own keychain: no credentials ever travel between Macs. Ctrl-C, a kill (Huddle's
+# Cancel) or an error cancels the sign-in there and closes the tunnel.
+RL_HOST="" RL_ID="" RL_TUNNEL="" RL_FINISHED=0
+_rlogin_remote_cmd() { # _rlogin_remote_cmd <fleet subcommand> <arg> — values checked by the caller
+  _fleet_ssh "$RL_HOST" "PATH=\"\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH\" swap-guard fleet $1 '$2'" </dev/null 2>/dev/null
+}
+_rlogin_cleanup() {
+  if [ -n "$RL_TUNNEL" ]; then kill "$RL_TUNNEL" 2>/dev/null; wait "$RL_TUNNEL" 2>/dev/null; RL_TUNNEL=""; fi
+  if [ "$RL_FINISHED" -eq 0 ] && [ -n "$RL_ID" ]; then _rlogin_remote_cmd login-cancel "$RL_ID" >/dev/null 2>&1; RL_ID=""; fi
+}
+_login_remote() {
+  local raw="$2" email out rc st state link port w=0 limit res tlog bline bdir bname bhow
+  RL_HOST="$1"
+  _fleet_valid_host "$RL_HOST" || { jq -cn '{error:"bad-arguments", detail:"usage: swap-guard login <alias|email> --host <mac>"}'; return 2; }
+  _fleet_hosts | grep -qxF "$RL_HOST" || { jq -cn --arg h "$RL_HOST" '{error:"not-in-fleet", host:$h, detail:("not one of your Macs: swap-guard fleet add " + $h)}'; return 1; }
+  case "$raw" in
+    '') jq -cn '{error:"bad-arguments", detail:"usage: swap-guard login <alias|email> --host <mac>"}'; return 2;;
+    *[!0-9]*) ;;
+    *) jq -cn --arg h "$RL_HOST" '{error:"use-alias", detail:("slot numbers differ between Macs: pass the alias or the email (swap-guard login <alias> --host " + $h + ")")}'; return 2;;
+  esac
+  case "$raw" in
+    *@*) email="$raw";;
+    *) email="$(jq -r --arg a "$raw" 'first(.accounts[] | select((.alias // "") == $a) | .email) // empty' "$STATE_ROOT/sequence.json" 2>/dev/null)";;
+  esac
+  _fleet_valid_email "$email" && case "$email" in *@*) true;; *) false;; esac ||
+    { jq -cn --arg t "$raw" '{error:"unknown-target", target:$t, detail:"no such alias here: pass the email address instead"}'; return 1; }
+  trap '_rlogin_cleanup' EXIT
+  trap '_rlogin_cleanup; trap - EXIT; exit 130' INT TERM HUP
+
+  echo "1/3 asking $RL_HOST to start a sign-in for ${email}…" >&2
+  out="$(_rlogin_remote_cmd login-start "$email")"; rc=$?
+  if [ -z "$out" ]; then
+    jq -cn --arg h "$RL_HOST" --argjson rc "$rc" 'if $rc == 255 then {error:"offline", host:$h, detail:($h + " did not answer over SSH")}
+      elif $rc == 2 then {error:"kit-too-old", host:$h, detail:("overclaude on " + $h + " is older than 1.16: run there: overclaude update")}
+      else {error:"no-answer", host:$h, rc:$rc} end'
+    return 1
+  fi
+  RL_ID="$(printf '%s' "$out" | jq -r '.id // empty' 2>/dev/null)"
+  if [ -z "$RL_ID" ] || ! _rlogin_valid_id "$RL_ID"; then
+    RL_ID=""
+    printf '%s' "$out" | jq -c --arg h "$RL_HOST" '. + {host:$h}' 2>/dev/null || jq -cn --arg h "$RL_HOST" '{error:"no-answer", host:$h}'
+    return 1
+  fi
+
+  # The link comes as soon as the sign-in listens (seconds).
+  while :; do
+    st="$(_rlogin_remote_cmd login-status "$RL_ID")"
+    state="$(printf '%s' "$st" | jq -r '.state // empty' 2>/dev/null)"
+    case "$state" in
+      waiting) break;;
+      done|failed) RL_FINISHED=1; printf '%s' "$st" | jq -c --arg h "$RL_HOST" '.result + {host:$h}'; [ "$state" = "done" ]; return $?;;
+      unknown) RL_FINISHED=1; jq -cn --arg h "$RL_HOST" '{error:"lost", host:$h, detail:("the sign-in on " + $h + " is gone (its agent restarted?); try again")}'; return 1;;
+    esac
+    w=$((w + 1))
+    [ "$w" -lt "${SWAP_RLOGIN_START_WAIT:-60}" ] || { jq -cn --arg h "$RL_HOST" '{error:"agent-no-answer", host:$h,
+      detail:("the login agent on " + $h + " did not start the sign-in: run overclaude install there")}'; return 1; }
+    sleep 1
+  done
+  link="$(printf '%s' "$st" | jq -r '.link // empty')"
+  # The link comes from the other Mac: open nothing but Claude's own sign-in page (a
+  # value starting with "-" would be read as an option by open or Chrome).
+  case "$link" in
+    https://claude.ai/*|https://claude.com/*|https://platform.claude.com/*|https://console.anthropic.com/*) ;;
+    *) jq -cn '{error:"bad-link", detail:"the sign-in link from that Mac is not a Claude sign-in page; nothing was opened"}'; return 1;;
+  esac
+  case "$link" in *[[:space:]]*) jq -cn '{error:"bad-link"}'; return 1;; esac
+  port="$(_rlogin_port "$link")"
+  case "$port" in ''|*[!0-9]*) jq -cn '{error:"bad-link", detail:"the sign-in link has no local port"}'; return 1;; esac
+  [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] || { jq -cn '{error:"bad-link"}'; return 1; }
+
+  # The page answers http://localhost:<port>/callback. Here that port must be free, so
+  # the answer reaches the tunnel and nothing else. The tunnel is never tested with a
+  # request: the sign-in ends at the first answer it can't use.
+  if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+    jq -cn --argjson p "$port" '{error:"port-busy", port:$p, detail:"something on this Mac already listens on the sign-in port; try again (each sign-in picks a new port)"}'
+    return 1
+  fi
+  tlog="$(mktemp "${TMPDIR:-/tmp}/overclaude-tunnel.XXXXXX")" || return 1
+  ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout="${SWAP_FLEET_TIMEOUT:-5}" \
+      -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new \
+      -L "$port:127.0.0.1:$port" -- "$RL_HOST" </dev/null >/dev/null 2>"$tlog" &
+  RL_TUNNEL=$!
+  w=0
+  until lsof -nP -a -p "$RL_TUNNEL" -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; do
+    if ! kill -0 "$RL_TUNNEL" 2>/dev/null || [ "$w" -ge 20 ]; then
+      jq -cn --arg d "$(tail -c 200 "$tlog" 2>/dev/null)" '{error:"tunnel-failed", detail:("could not forward the sign-in port over SSH: " + $d)}'
+      rm -f "$tlog"; return 1
+    fi
+    sleep 0.5; w=$((w + 1))
+  done
+  rm -f "$tlog"
+
+  echo "2/3 sign in as $email in the browser window that opens here…" >&2
+  if [ -n "${SWAP_LOGIN_OPEN:-}" ]; then
+    "$SWAP_LOGIN_OPEN" "$link" >/dev/null 2>&1   # tests
+  else
+    bline="$(_browser_for "$email")"
+    if [ -n "$bline" ] && [ -z "${SWAP_NO_CHROME_PROFILE:-}" ] && _chrome_installed; then
+      IFS="$(printf '\t')" read -r bdir bname bhow <<EOF
+$bline
+EOF
+      echo "    opening it in Chrome profile \"$bname\" ($bhow)" >&2
+      open -na "Google Chrome" --args --profile-directory="$bdir" "$link" >/dev/null 2>&1 || open "$link"
+    else
+      open "$link" >/dev/null 2>&1
+    fi
+  fi
+
+  # That Mac gives up after its own deadline (10 min); wait a little longer for its answer.
+  local t0 stop=""
+  limit="${SWAP_RLOGIN_WAIT:-660}"; t0="$(date +%s)"
+  while :; do
+    sleep "${SWAP_RLOGIN_POLL:-2}"
+    st="$(_rlogin_remote_cmd login-status "$RL_ID")"
+    state="$(printf '%s' "$st" | jq -r '.state // empty' 2>/dev/null)"
+    case "$state" in
+      done|failed) break;;
+      unknown) stop=lost; break;;
+    esac
+    if ! kill -0 "$RL_TUNNEL" 2>/dev/null; then RL_TUNNEL=""; stop=tunnel-closed; break; fi
+    [ $(( $(date +%s) - t0 )) -lt "$limit" ] || { stop=login-timeout; break; }
+  done
+  if [ -n "$stop" ]; then
+    # Cancel it there first, then read once more: an answer that got through just
+    # before still counts, and only then is "nothing was changed" true.
+    [ "$stop" = lost ] || _rlogin_remote_cmd login-cancel "$RL_ID" >/dev/null 2>&1
+    sleep "${SWAP_RLOGIN_POLL:-2}"
+    st="$(_rlogin_remote_cmd login-status "$RL_ID")"
+    state="$(printf '%s' "$st" | jq -r '.state // empty' 2>/dev/null)"
+    if [ "$state" != "done" ]; then
+      RL_FINISHED=1
+      case "$stop" in
+        tunnel-closed) jq -cn '{error:"tunnel-closed", detail:"the SSH tunnel closed before the sign-in finished; nothing was changed there"}';;
+        login-timeout) jq -cn '{error:"login-timeout", detail:"nobody signed in in time; nothing was changed"}';;
+        *) jq -cn --arg h "$RL_HOST" '{error:"lost", host:$h, detail:("the sign-in on " + $h + " is gone (its agent restarted?); try again")}';;
+      esac
+      return 1
+    fi
+  fi
+  RL_FINISHED=1
+  [ "$state" = "done" ] && echo "3/3 $RL_HOST saved the new login." >&2
+  res="$(printf '%s' "$st" | jq -c --arg h "$RL_HOST" '.result + {host:$h}')"
+  printf '%s\n' "$res"
+  [ "$state" = "done" ]
+}
+
 cmd_login() {
-  local raw="" new=0 slot="" email="" tmp svc st got live a profile_arg="" bline bdir="" bname="" bhow="" opener=""
+  local raw="" new=0 slot="" email="" tmp svc st got live a profile_arg="" bline bdir="" bname="" bhow="" opener="" host=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --new) new=1;;
       --profile) profile_arg="${2:-}"; shift;;
       --profile=*) profile_arg="${1#--profile=}";;
-      -*) echo "swap-guard login: unknown option: $1 (options: --new, --profile <Chrome profile>)" >&2; exit 2;;
+      --host) host="${2:-}"; shift;;
+      --host=*) host="${1#--host=}";;
+      -*) echo "swap-guard login: unknown option: $1 (options: --new, --profile <Chrome profile>, --host <mac>)" >&2; exit 2;;
       *) [ -z "$raw" ] && raw="$1";;
     esac
     shift
   done
+  if [ -n "$host" ]; then
+    [ "$new" -eq 0 ] || { jq -cn '{error:"bad-arguments", detail:"--new works on this Mac only; on another Mac: swap-guard login --new there"}'; exit 2; }
+    _login_remote "$host" "$raw"; exit $?
+  fi
   command -v cswap >/dev/null 2>&1 || { echo '{"error":"cswap-not-found"}'; exit 1; }
   command -v claude >/dev/null 2>&1 || { echo '{"error":"claude-not-found"}'; exit 1; }
   if [ "$new" -eq 0 ]; then
@@ -6838,10 +7150,34 @@ EOF
     fi
   fi
   local login_env=(CLAUDE_CONFIG_DIR="$tmp"); [ -n "$opener" ] && login_env+=(BROWSER="$opener")
-  if [ -n "$email" ]; then
-    env "${login_env[@]}" claude auth login --email "$email" >&2 || { jq -cn '{error:"login-failed"}'; exit 1; }
+  local login_args=(auth login); [ -n "$email" ] && login_args+=(--email "$email")
+  if [ -n "${SWAP_LOGIN_DEADLINE:-}" ]; then
+    # Unattended (the login agent, for another Mac): the sign-in gets its own process
+    # group, so a deadline or a cancel stops it and everything it started; the EXIT
+    # trap then removes the throwaway profile and its keychain item.
+    local lp lrc waited=0 stop="" limit="$SWAP_LOGIN_DEADLINE"
+    case "$limit" in ''|*[!0-9]*) limit=600;; esac
+    env "${login_env[@]}" perl -e 'setpgrp(0, 0); exec { $ARGV[0] } @ARGV or die "exec: $!\n"' claude "${login_args[@]}" </dev/null >&2 &
+    lp=$!
+    # Stopped from outside (the agent booted out by an update): the sign-in stops first,
+    # so it can't write a login after the throwaway keychain item is deleted.
+    trap 'kill -TERM -- "-$lp" 2>/dev/null; rm -rf "$tmp"; security delete-generic-password -s "$svc" >/dev/null 2>&1' EXIT
+    trap 'exit 143' TERM HUP INT
+    while kill -0 "$lp" 2>/dev/null; do
+      if [ -n "${SWAP_LOGIN_CANCEL_FILE:-}" ] && [ -f "$SWAP_LOGIN_CANCEL_FILE" ]; then stop=cancelled; break; fi
+      [ "$waited" -lt "$limit" ] || { stop=timeout; break; }
+      sleep 1; waited=$((waited + 1))
+    done
+    if [ -n "$stop" ]; then
+      kill -TERM -- "-$lp" 2>/dev/null; sleep 1; kill -KILL -- "-$lp" 2>/dev/null
+      wait "$lp" 2>/dev/null
+      jq -cn --arg s "$stop" '{error:("login-" + $s), detail:(if $s == "timeout" then "nobody signed in in time; nothing was changed" else "stopped; nothing was changed" end)}'
+      exit 1
+    fi
+    wait "$lp"; lrc=$?
+    [ "$lrc" -eq 0 ] || { jq -cn '{error:"login-failed"}'; exit 1; }
   else
-    env "${login_env[@]}" claude auth login >&2 || { jq -cn '{error:"login-failed"}'; exit 1; }
+    env "${login_env[@]}" claude "${login_args[@]}" >&2 || { jq -cn '{error:"login-failed"}'; exit 1; }
   fi
   st="$(CLAUDE_CONFIG_DIR="$tmp" claude auth status 2>/dev/null)"
   got="$(printf '%s' "$st" | jq -r '.email // .account.email // empty' 2>/dev/null)"

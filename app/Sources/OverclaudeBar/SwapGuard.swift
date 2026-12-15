@@ -15,7 +15,7 @@ enum SwapGuard {
     /// (nothing can fill a pipe nobody reads), stdout is read as it arrives, and on
     /// timeout the process and every process under it (ssh, cswap, jq) are stopped
     /// by PID and the call returns what it has.
-    static func run(_ args: [String], timeout: TimeInterval = 60) async throws -> Data {
+    static func run(_ args: [String], timeout: TimeInterval = 60, started: (@Sendable (pid_t) -> Void)? = nil) async throws -> Data {
         // Debug: with actions off, anything that changes something is printed, not run.
         if dryRun && !isRead(args) { return dryRunResult(args) }
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
@@ -49,6 +49,7 @@ enum SwapGuard {
                 return
             }
             let pid = p.processIdentifier
+            started?(pid)
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
                 guard !st.isDone else { return }
                 let data = st.data
@@ -180,6 +181,30 @@ enum SwapGuard {
                 ?? MoveResult(switched: false, reason: "no-answer", detail: String(data: data, encoding: .utf8), from: nil, to: nil)
         } catch {
             return MoveResult(switched: false, reason: "\(error)", detail: nil, from: nil, to: nil)
+        }
+    }
+
+    /// `login <email> --host <mac>`: renew another Mac's login, signing in from this
+    /// Mac's browser. Runs until the user signs in or it gives up (about 10 minutes);
+    /// `started` gets the process id, so Cancel can stop it (SIGTERM: swap-guard then
+    /// cancels the sign-in on that Mac and closes its tunnel itself).
+    struct RemoteLoginResult: Decodable {
+        let loggedIn: String?
+        let error: String?
+        let detail: String?
+    }
+
+    static func remoteLogin(email: String, host: String, started: @escaping @Sendable (pid_t) -> Void) async -> RemoteLoginResult {
+        do {
+            let data = try await run(["login", email, "--host", host], timeout: 720, started: started)
+            if let r = try? JSONDecoder().decode(RemoteLoginResult.self, from: data) { return r }
+            // A line before the JSON: take the last line that decodes.
+            for line in String(decoding: data, as: UTF8.self).split(separator: "\n").reversed() {
+                if let r = try? JSONDecoder().decode(RemoteLoginResult.self, from: Data(line.utf8)) { return r }
+            }
+            return RemoteLoginResult(loggedIn: nil, error: "no-answer", detail: nil)
+        } catch {
+            return RemoteLoginResult(loggedIn: nil, error: "no-answer", detail: "\(error)")
         }
     }
 

@@ -31,5 +31,19 @@ out="$(bash "$REPO/doctor.sh" 2>&1)"
 assert_contains "$out" "[ok]   global instructions 29 KB" "under the budget → ok"
 pre="$("$SG" preflight 1)"
 assert_eq "$(printf '%s' "$pre" | jq -r .verdict)" "ok" "preflight agrees: token_expired is not relogin-required"
+# Fleet: a Mac with a dead login AND an older kit gets both warnings (the dead login used to hide the version).
+B="$HOME/.claude-swap-backup"; mkdir -p "$B/cache"
+echo "1.15.0" > "$B/kit-version"
+echo '{"hosts":[{"name":"hub"},{"name":"mini"},{"name":"fine"}]}' > "$B/fleet.json"
+echo '{"macs":[{"name":"me","self":true,"online":true,"kit":"1.15.0"},
+  {"name":"hub","online":true,"kit":"1.14.2","dead":["personal@example.com"]},
+  {"name":"mini","online":true,"kit":"1.14.2"},
+  {"name":"fine","online":true,"kit":"1.15.0"}]}' > "$B/cache/fleet.json"
+out="$(bash "$REPO/doctor.sh" 2>&1)"
+assert_contains "$out" "[warn] hub: dead login(s): personal@example.com" "a worker's dead login is flagged"
+assert_contains "$out" "[warn] hub: overclaude 1.14.2 (this Mac: 1.15.0)" "and its older kit too, not hidden by the dead login"
+assert_contains "$out" "[warn] mini: overclaude 1.14.2 (this Mac: 1.15.0)" "an older kit alone is flagged"
+assert_contains "$out" "[ok]   fine: online, overclaude 1.15.0" "a current Mac with live logins is ok"
+assert_absent "$out" "[ok]   hub:" "a Mac with warnings gets no ok line"
 rm -rf "$HOME"
 finish

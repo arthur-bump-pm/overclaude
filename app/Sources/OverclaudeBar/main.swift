@@ -101,6 +101,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if args.contains("--dashboard-renew"), let s = model.status, let i = Rules.loginIssues(s, now: Date()).first {
                     model.renewing = i
                 }
+                // --dashboard-renew-remote <idle|running|done|failed|oldkit>: the renew card
+                // for a made-up dead login on another Mac, in that phase (nothing is run).
+                if let j = args.firstIndex(of: "--dashboard-renew-remote"), j + 1 < args.count {
+                    let phase = args[j + 1]
+                    let i = LoginIssue(mac: "studio", isThisMac: false, alias: "work", email: "name@example.com", number: 3,
+                                       ends: Date().addingTimeInterval(-3600), dead: true, active: false,
+                                       host: "studio", kit: phase == "oldkit" ? "1.15.0" : "1.16.0")
+                    model.renewing = i
+                    switch phase {
+                    case "running": model.remoteLogin = RemoteLoginState(issue: i, phase: .running)
+                    case "done": model.remoteLogin = RemoteLoginState(issue: i, phase: .done)
+                    case "failed": model.remoteLogin = RemoteLoginState(issue: i, phase: .failed("Nobody signed in within 10 minutes. Nothing was changed."))
+                    default: break
+                    }
+                }
                 if fake { model.burnShown = true; model.burn = nil; model.loadingBurn = true; model.burnSince = Date().addingTimeInterval(-12.4) }
                 // --dashboard-failed: the tab's read came back empty (no numbers at all);
                 // --dashboard-failed-range: a new range failed while the old one is on screen;

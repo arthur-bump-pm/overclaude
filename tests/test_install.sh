@@ -76,9 +76,11 @@ assert_contains "$(cat "$HOME/i4.log")" "memory watcher is off" "and says how to
 TA="$HOME/Library/LaunchAgents/com.overclaude.take.plist"
 if [ "$(uname -s)" = Darwin ]; then
   assert_eq "$([ -f "$TA" ] && echo yes || echo no)" "yes" "install turns the take agent on"
+  assert_eq "$([ -f "$HOME/Library/LaunchAgents/com.overclaude.login.plist" ] && echo yes || echo no)" "yes" "and the login agent (re-logins from another Mac)"
   "$HOME/.local/bin/swap-guard" fleet agent off >/dev/null
   bash "$REPO/install.sh" > "$HOME/i5.log" 2>&1
   assert_eq "$([ -f "$TA" ] && echo yes || echo no)" "no" "a re-install respects fleet agent off"
+  assert_eq "$([ -f "$HOME/Library/LaunchAgents/com.overclaude.login.plist" ] && echo yes || echo no)" "no" "for the login agent too"
   assert_contains "$(cat "$HOME/i5.log")" "take agent is off" "and says how to turn it back on"
   "$HOME/.local/bin/swap-guard" fleet agent on >/dev/null
   assert_eq "$([ -f "$HOME/.claude-swap-backup/take.off" ] && echo yes || echo no)" "no" "fleet agent on forgets the off choice"
