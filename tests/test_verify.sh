@@ -71,6 +71,15 @@ with mock.patch('socket.socket', side_effect=AssertionError('network')), \
     assert any('StopFailure hook' in x for x in verify(payload, home, '1.2.3')[0]), 'other wrappers are not'
     rl['command'] = plain + '; true'; save()
     assert any('StopFailure hook' in x for x in verify(payload, home, '1.2.3')[0]), 'added commands are not'
+    ids = 'import:claudeAgent:00000000-1111-4222-8333-444444444444|import:claudeAgent:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    rl['command'] = 'case "${T3CODE_THREAD_ID:-}" in ' + ids + ') : ;; *) ' + plain + ' ;; esac'; save()
+    assert not verify(payload, home, '1.2.3')[0], 'skipping named T3 threads is accepted'
+    rl['command'] = 'case "${T3CODE_THREAD_ID:-}" in *) : ;; *) ' + plain + ' ;; esac'; save()
+    assert any('StopFailure hook' in x for x in verify(payload, home, '1.2.3')[0]), 'a pattern that skips every thread is not'
+    rl['command'] = 'case "${T3CODE_THREAD_ID:-}" in import:claudeAgent:x) : ;; *) ' + plain + '; rm -rf ~ ;; esac'; save()
+    assert any('StopFailure hook' in x for x in verify(payload, home, '1.2.3')[0]), 'extra commands inside are not'
+    rl['command'] = 'case "${OTHER:-}" in import:claudeAgent:x) : ;; *) ' + plain + ' ;; esac'; save()
+    assert any('StopFailure hook' in x for x in verify(payload, home, '1.2.3')[0]), 'another variable is not'
     rl['command'] = plain; save()
     checkpoint = settings['hooks']['PostToolUse'][1]['hooks'][0]
     checkpoint['async'] = True; save()

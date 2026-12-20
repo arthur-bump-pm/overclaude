@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import stat
 from pathlib import Path
 
@@ -26,6 +27,17 @@ FILES = (
 # The one wrapper verify accepts around a kit hook command: it skips the hook in
 # Claude sessions that T3 Code starts (T3 sets T3CODE_CLAUDE_CLI).
 T3_SKIP = 'if [ -z "${{T3CODE_CLAUDE_CLI:-}}" ]; then {}; fi'
+# The other one: skip it in named T3 Code threads (only T3 thread IDs in the list).
+T3_THREAD_SKIP = (r'case "\$\{T3CODE_THREAD_ID:-\}" in '
+                  r'import:claudeAgent:[0-9A-Za-z-]+(?:\|import:claudeAgent:[0-9A-Za-z-]+)*\) : ;; '
+                  r'\*\) KIT ;; esac')
+
+
+def t3_wrapped(command, kit):
+    """Whether `command` is `kit` inside one of the two wrappers that skip T3 Code sessions."""
+    if not isinstance(command, str) or not isinstance(kit, str):
+        return False
+    return command == T3_SKIP.format(kit) or re.fullmatch(T3_THREAD_SKIP.replace('KIT', re.escape(kit)), command) is not None
 
 FILES += tuple(("bin/overclaude_runtime/" + name, ".local/bin/overclaude_runtime/" + name, 0o644)
                for name in ("README.md", "__init__.py", "tomli/LICENSE", "tomli/__init__.py",
@@ -116,7 +128,7 @@ def verify(payload, home, version):
                         # A user may wrap a kit command so it skips sessions that T3 Code runs
                         # (T3 handles those itself); that exact wrapper still counts as the hook.
                         command = candidate.get("command")
-                        if command != hook.get("command") and command != T3_SKIP.format(hook.get("command")):
+                        if command != hook.get("command") and not t3_wrapped(command, hook.get("command")):
                             return False
                         if candidate.get("disabled", False) is not False or candidate.get("enabled", True) is not True:
                             return False
