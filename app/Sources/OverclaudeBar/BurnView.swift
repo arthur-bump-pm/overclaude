@@ -19,6 +19,9 @@ struct BurnView: View {
     @State private var rateUnit: RateUnit = CommandLine.arguments.contains("--burn-rate-tokens") ? .tokens : .usd
 
     enum RateUnit: String, CaseIterable { case usd = "$", tokens = "Tokens" }
+    /// The time chart: one bar per day of the read, or per hour of the last 24 hours.
+    @State private var scale: Scale = CommandLine.arguments.contains("--burn-hours") ? .hours : .days
+    enum Scale: String, CaseIterable { case days = "Days", hours = "Last 24h" }
 
     enum Metric: String, CaseIterable { case tokens = "Tokens", cost = "Cost" }
     enum UnifiedBy: String, CaseIterable { case project = "Project", model = "Model", account = "Account" }
@@ -42,6 +45,8 @@ struct BurnView: View {
                     unifiedDashboard(unified, b).arrive(0)
                 } else {
                 summary(b).arrive(0)
+                timeline(b, .cost).arrive(1)
+                if let mix = b.byType { mixCard(mix, b).arrive(1) }
                 percentCard(b).arrive(1)
                 DashCard(title: "What to fix first", sub: "Claude habits to change, ordered by what could be avoided. Dollars are API-price equivalents, not money billed.") { findings(b) }.arrive(1)
                 DashCard(title: "Where Claude usage went", sub: "Claude usage at API prices, and the Mac and account each part ran on") {
@@ -57,7 +62,7 @@ struct BurnView: View {
                 }
                 }
                 .stale(b.days != model.insightsDays && !model.burnFailed)
-                Footnote(text: "Tokens combine recorded input (including cached input) and output for Claude and Codex. In the Cost view, the top tiles cover Claude and Codex at API list prices; what to fix first, the sessions, the setup and the project, branch and other breakdowns are Claude only, because only Claude's logs record each call. Codex models reflect the most common model in each session. 1% of a week is measured from Claude week % readings and turns usage into weeks of one account. Each Claude call's account comes from the switch log on its Mac. Branches come from the log, or from the repo's git reflog for sessions that moved into it. Kind of work is read from the tools each call used and the words of your request.")
+                Footnote(text: "Tokens combine recorded input (including cached input) and output for Claude and Codex. In the Cost view, the top tiles cover Claude and Codex at API list prices; what to fix first, the sessions, the setup and the project, branch and other breakdowns are Claude only, because only Claude's logs record each call. Codex models reflect the most common model in each session. 1% of a week is measured from Claude week % readings and turns usage into weeks of one account. Each Claude call's account comes from the switch log on its Mac. Branches come from the log, or from the repo's git reflog for sessions that moved into it. Kind of work is read from the tools each call used and the words of your request. The time chart comes from History's hourly read of the same days, so its totals can differ a little from the tiles. Cache saved is what cache reads cost less than the input price, less what cache writes cost over it, at API prices: a measure of how well the cache works, not money saved on a plan.")
             } else if !model.burnFailed {
                 loading
             }
@@ -173,6 +178,7 @@ struct BurnView: View {
                     }
                 }
             }
+            timeline(b, .tokens)
             percentCard(b)
             DashCard(title: "Where usage went", sub: "Tokens by provider and \(unifiedBy.rawValue.lowercased())") {
                 Segmented(options: UnifiedBy.allCases.map { ($0, $0.rawValue) }, selection: $unifiedBy, height: 26, track: DS.row)
@@ -324,6 +330,102 @@ struct BurnView: View {
                         Text(p.name).font(DS.font(10.5, .semibold)).foregroundStyle(DS.ink).lineLimit(1)
                         Text(sharePct(p.share)).font(DS.font(10.5, .medium)).foregroundStyle(DS.muted).monospacedDigit()
                     }
+                }
+            }
+        }
+    }
+
+    // MARK: over time
+
+    /// API value (by model) or tokens (by provider) per day of the read, or per hour of
+    /// the last 24 hours, from History's read of the same days.
+    private func timeline(_ b: Burn, _ metric: UsageTimeline.Metric) -> some View {
+        let ins = model.insights.flatMap { $0.days == b.days ? $0 : nil }
+        let hourly = scale == .hours
+        let t = ins.map { UsageTimeline($0, metric: metric, hourly: hourly, now: model.now) }
+        let fmt: (Double) -> String = metric == .cost ? { Fmt.money($0) } : { Burn.tokens($0) }
+        let what = metric == .cost ? "API value" : "Tokens"
+        let per = hourly ? "per hour, last 24 hours" : "per day, last \(b.days) days"
+        let sub: String = {
+            guard let t, t.total > 0 else { return "\(what) \(per)" }
+            let n = Double(max(1, hourly ? 24 : b.days))
+            let peak = t.peak.map { c in (hourly ? HistoryText.clock(c.date) : Fmt.day(c.date)) + " " + fmt(c.values.values.reduce(0, +)) }
+            return "\(what) \(per) · \(fmt(t.total / n)) a\(hourly ? "n hour" : " day") on average" + (peak.map { " · busiest \($0)" } ?? "")
+        }()
+        return DashCard(title: metric == .cost ? "API value over time" : "Tokens over time", sub: sub) {
+            Segmented(options: Scale.allCases.map { ($0, $0.rawValue) }, selection: $scale, height: 26, track: DS.row)
+        } content: {
+            if let t, !t.keys.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    DayStack(columns: t.columns.map { DayStack.Column(date: $0.date, values: $0.values) }, keys: t.keys, domain: t.domain,
+                             color: metric == .cost ? DS.modelColor : { $0 == "codex" ? DS.modelColor("codex") : DS.chartColor(0) },
+                             name: { $0 == "claude" ? "Claude" : $0 == "codex" ? "Codex" : Fmt.model($0) },
+                             value: fmt, height: 200, picked: [], range: nil, onRange: { _ in }, unit: hourly ? .hour : .day, formatAxis: true, lines: true)
+                    if metric == .cost, t.unsplitUsd >= 0.5 {
+                        Text("\(Fmt.money(t.unsplitUsd)) came from a Mac on an older kit that doesn't split it by model; it shows as Other.")
+                            .font(DS.font(10.5, .medium)).foregroundStyle(DS.faint)
+                    }
+                }
+            } else if ins == nil {
+                EmptyLine(text: model.loadingInsights ? "Reading the hours of the last \(b.days) days…" : "Open History once to read the hours of the last \(b.days) days.")
+            } else {
+                EmptyLine(text: hourly ? "Nothing recorded in the last 24 hours." : "Nothing recorded in this range.")
+            }
+        }
+    }
+
+    // MARK: what it is made of
+
+    /// The cheap-to-dear ramp of the four kinds of tokens (one ink, lighter to darker), so
+    /// it never borrows a model's colour.
+    private static let typeShade: [(String, Double)] = [("Cache read", 0.3), ("Input", 0.5), ("Cache write", 0.72), ("Output", 1)]
+    private func typeParts(_ s: Burn.Split) -> [Part] {
+        let tot = max(s.total, 1e-9)
+        return zip(Self.typeShade, [s.cacheRead, s.input, s.cacheWrite, s.output]).compactMap { k, v in
+            v > 0 ? Part(name: k.0, share: v / tot, color: DS.ink.opacity(k.1)) : nil
+        }
+    }
+
+    /// Claude's API value and tokens by type: how much of the input came from the cache,
+    /// what that saved, the price of a million tokens, fast mode; then each model.
+    private func mixCard(_ mix: Burn.Mix, _ b: Burn) -> some View {
+        let missing = mix.missing(from: (b.macs ?? []).map(\.name))
+        let rows: [RankRow] = (mix.byModel ?? []).filter { $0.totalTokens > 0 }.enumerated().map { i, m in
+            let name = m.model ?? "other"
+            return RankRow(id: "mx\(i)", title: Fmt.model(name), detail: "\(Burn.count(m.calls ?? 0)) calls · \(Burn.tokens(m.totalTokens)) tokens",
+                           share: m.totalUsd / max(mix.usd.total, 1e-9), tint: DS.modelColor(name),
+                           values: [m.usdPerMillion.map { Fmt.moneyFine($0) } ?? "–",
+                                    m.tokens?.cacheHit.map { sharePct($0) } ?? "–",
+                                    m.totalUsd > 0 ? money(m.totalUsd) : "no price"],
+                           sortKeys: [m.usdPerMillion ?? 0, m.tokens?.cacheHit ?? 0, m.totalUsd],
+                           help: m.fastUsd.map { $0 > 0 ? "Fast mode \(money($0)), \(money(m.fastPremiumUsd)) over standard speed" : "" } ?? "")
+        }
+        let net = mix.cacheNetUsd
+        return DashCard(title: "What the API value is made of",
+                        sub: "Claude's tokens by type and what each cost at API prices"
+                            + (mix.unpricedTokens > 0 ? " · \(Burn.tokens(mix.unpricedTokens)) tokens of models without a price left out" : "")
+                            + (missing.isEmpty ? "" : " · without \(missing.joined(separator: ", ")) (older kit or a saved read)")) {
+            VStack(alignment: .leading, spacing: Space.stack) {
+                EqualRow(width: width, count: 4) {
+                    StatTile(label: "Cache hit", value: mix.cacheHit.map { sharePct($0) } ?? "–",
+                             sub: "of input tokens read from the cache")
+                    StatTile(label: "Less than with no cache", value: money(max(net, 0)),
+                             sub: "reads \(money(mix.cacheSavedUsd)) under the input price, writes \(money(mix.cacheWriteExtraUsd)) over it (API prices)")
+                    StatTile(label: "Per 1M tokens", value: mix.usdPerMillion.map { Fmt.moneyFine($0) } ?? "–",
+                             sub: "API value per million tokens, cache included")
+                    if mix.fastUsd > 0 {
+                        StatTile(label: "Fast mode", value: money(mix.fastPremiumUsd),
+                                 sub: "extra over standard speed, of \(money(mix.fastUsd)) in fast calls", valueColor: DS.warn)
+                    } else {
+                        StatTile(label: "Output", value: sharePct(mix.usd.output / max(mix.usd.total, 1e-9)),
+                                 sub: "of the API value, from \(sharePct(mix.tokens.output / max(mix.tokens.total, 1e-9))) of the tokens")
+                    }
+                }
+                splitBarBody("API value by type", selected: false, typeParts(mix.usd))
+                splitBarBody("Tokens by type", selected: false, typeParts(mix.tokens))
+                if !rows.isEmpty {
+                    RankTable(first: "Model", columns: [("Per 1M", 64), ("Cache hit", 66), ("API value", 76)], rows: rows,
+                              limit: max(rows.count, 1), numbered: false, bar: Space.wide(width) ? 90 : 0, dot: true)
                 }
             }
         }

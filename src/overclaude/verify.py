@@ -23,6 +23,10 @@ FILES = (
     ("statusline/statusline-command.sh", ".claude/statusline-command.sh", 0o755),
 )
 
+# The one wrapper verify accepts around a kit hook command: it skips the hook in
+# Claude sessions that T3 Code starts (T3 sets T3CODE_CLAUDE_CLI).
+T3_SKIP = 'if [ -z "${{T3CODE_CLAUDE_CLI:-}}" ]; then {}; fi'
+
 FILES += tuple(("bin/overclaude_runtime/" + name, ".local/bin/overclaude_runtime/" + name, 0o644)
                for name in ("README.md", "__init__.py", "tomli/LICENSE", "tomli/__init__.py",
                             "tomli/_parser.py", "tomli/_re.py", "tomli/_types.py", "tomli/py.typed"))
@@ -106,7 +110,13 @@ def verify(payload, home, version):
                     if not isinstance(candidates, list):
                         return False
                     def hook_matches(candidate, hook):
-                        if not isinstance(candidate, dict) or any(candidate.get(k) != v for k, v in hook.items()):
+                        if not isinstance(candidate, dict) or any(candidate.get(k) != v for k, v in hook.items()
+                                                                  if k != "command"):
+                            return False
+                        # A user may wrap a kit command so it skips sessions that T3 Code runs
+                        # (T3 handles those itself); that exact wrapper still counts as the hook.
+                        command = candidate.get("command")
+                        if command != hook.get("command") and command != T3_SKIP.format(hook.get("command")):
                             return False
                         if candidate.get("disabled", False) is not False or candidate.get("enabled", True) is not True:
                             return False

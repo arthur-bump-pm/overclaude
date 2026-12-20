@@ -79,11 +79,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // --dashboard-loading: the Burn tab as it looks during its first read.
                 let fake = args.contains("--dashboard-loading")
                 if let j = args.firstIndex(of: "--dashboard-days"), j + 1 < args.count, let d = Int(args[j + 1]) { model.insightsDays = d }
-                if hist { model.loadInsights() }
+                if hist || burn { model.loadInsights() }  // Burn's time chart reads History's hours
                 let accounts = model.page == .accounts
                 if accounts { model.loadControls() }
-                if burn && !fake { model.burnShown = true; model.loadBurn() }
-                for _ in 0..<420 where model.status == nil || model.history == nil || model.loading || (hist && model.insights == nil) || (burn && !fake && model.burn == nil) {
+                // --burn-json <file>: the Burn tab from a saved `swap-guard burn` answer (no read).
+                if let j = args.firstIndex(of: "--burn-json"), j + 1 < args.count,
+                   let d = try? Data(contentsOf: URL(fileURLWithPath: args[j + 1])), let saved = try? Burn.decode(d) {
+                    model.burn = saved; model.insightsDays = saved.days; model.loadInsights()
+                }
+                if burn && !fake && model.burn == nil { model.burnShown = true; model.loadBurn() }
+                if burn && !fake { model.burnShown = true }
+                for _ in 0..<420 where model.status == nil || model.history == nil || model.loading || (hist && model.insights == nil) || (burn && !fake && (model.burn == nil || model.insights == nil)) {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     if !model.loading && model.history == nil { model.dashboardOpened() }
                 }
@@ -140,10 +146,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if args.contains("--history-open-session") { model.historyOpenSession = model.activitySummary?.sessions.first?.id }
                 var width = DashboardView.size.width
                 if let j = args.firstIndex(of: "--dashboard-width"), j + 1 < args.count, let v = Double(args[j + 1]) { width = v }
-                let r = ImageRenderer(content: DashboardView(model: model, scrolls: false, fixedWidth: width).environment(\.motionOff, true))
-                r.scale = 2
-                if let img = r.nsImage, let t = img.tiffRepresentation, let rep = NSBitmapImageRep(data: t) {
-                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1]))
+                // --dashboard-dark: the same render in dark mode.
+                let dark = args.contains("--dashboard-dark")
+                NSAppearance(named: dark ? .darkAqua : .aqua)!.performAsCurrentDrawingAppearance {
+                    let r = ImageRenderer(content: DashboardView(model: model, scrolls: false, fixedWidth: width)
+                        .environment(\.colorScheme, dark ? .dark : .light).environment(\.motionOff, true))
+                    r.scale = 2
+                    if let img = r.nsImage, let t = img.tiffRepresentation, let rep = NSBitmapImageRep(data: t) {
+                        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1]))
+                    }
                 }
                 NSApp.terminate(nil)
             }

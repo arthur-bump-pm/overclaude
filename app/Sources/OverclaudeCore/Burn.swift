@@ -116,6 +116,8 @@ public struct Burn: Decodable, Sendable {
     @Lenient public var unused: [Item]?
     @Lenient public var files: [File]?
     @Lenient public var week: Week?
+    /// Tokens and API value by type, cache and fast-mode figures (see UsageMix.swift).
+    @Lenient public var byType: Mix?
 
     /// What 1% of a week is worth in usage, measured from the week % readings: pooled
     /// over every model, per model, for the separate Fable limit, and week by week.

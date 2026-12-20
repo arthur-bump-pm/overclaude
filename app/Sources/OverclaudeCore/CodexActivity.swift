@@ -111,6 +111,8 @@ public struct ActivitySummary {
     /// Value per account (hours without a price add nothing).
     public var accountUsd: [String: Double] = [:]
     public var usd = 0.0
+    /// Value by model family for each hour (its start), for an hour-by-hour view.
+    public var hourModels: [Date: [String: Double]] = [:]
     public var total: Int { days.reduce(0) { $0 + $1.byAccount.values.reduce(0, +) } }
 
     public init(_ insights: Insights, filter: HistoryFilter = HistoryFilter(), calendar: Calendar = .current) {
@@ -133,6 +135,10 @@ public struct ActivitySummary {
             daily[day, default: Day(date: day)].byAccount[r.account, default: 0] += 1
             daily[day, default: Day(date: day)].byMac[r.mac, default: 0] += 1
             for (m, v) in r.models { daily[day]?.models[m, default: 0] += v }
+            if !r.models.isEmpty {
+                let hourStart = calendar.dateInterval(of: .hour, for: date)?.start ?? date
+                for (m, v) in r.models { hourModels[hourStart, default: [:]][m, default: 0] += v }
+            }
             hours[r.mac, default: [:]][r.account, default: 0] += 1
             grid[weekday][hour] += 1
             if macGrids[r.mac] == nil { macGrids[r.mac] = Array(repeating: Array(repeating: 0.0, count: 24), count: 7) }
@@ -145,6 +151,16 @@ public struct ActivitySummary {
         }
         days = daily.values.sorted { $0.date < $1.date }
         sessions = grouped.values.sorted { $0.hours.count == $1.hours.count ? $0.id < $1.id : $0.hours.count > $1.hours.count }
+    }
+
+    /// The last 24 hours (this one included), one entry per hour with any value.
+    public func lastDay(now: Date, calendar: Calendar = .current) -> (domain: ClosedRange<Date>, hours: [(date: Date, models: [String: Double])]) {
+        let current = calendar.dateInterval(of: .hour, for: now)?.start ?? now
+        let first = calendar.date(byAdding: .hour, value: -23, to: current) ?? current.addingTimeInterval(-23 * 3600)
+        let upper = calendar.date(byAdding: .hour, value: 1, to: current) ?? current.addingTimeInterval(3600)
+        let hours = hourModels.filter { $0.key >= first && $0.key < upper && $0.value.values.contains { $0 > 0 } }
+            .sorted { $0.key < $1.key }.map { (date: $0.key, models: $0.value) }
+        return (first...upper, hours)
     }
 
     /// Session-hours per account across every Mac.

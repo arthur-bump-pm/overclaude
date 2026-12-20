@@ -64,6 +64,14 @@ with mock.patch('socket.socket', side_effect=AssertionError('network')), \
     settings['hooks']['StopFailure'][0]['matcher'] = 'wrong'; save()
     assert any('StopFailure hook' in x for x in verify(payload, home, '1.2.3')[0])
     settings['hooks']['StopFailure'][0]['matcher'] = 'rate_limit'; save()
+    rl = settings['hooks']['StopFailure'][0]['hooks'][0]; plain = rl['command']
+    rl['command'] = 'if [ -z "${T3CODE_CLAUDE_CLI:-}" ]; then ' + plain + '; fi'; save()
+    assert not verify(payload, home, '1.2.3')[0], 'T3 skip wrapper is accepted'
+    rl['command'] = 'if [ -z "${OTHER:-}" ]; then ' + plain + '; fi'; save()
+    assert any('StopFailure hook' in x for x in verify(payload, home, '1.2.3')[0]), 'other wrappers are not'
+    rl['command'] = plain + '; true'; save()
+    assert any('StopFailure hook' in x for x in verify(payload, home, '1.2.3')[0]), 'added commands are not'
+    rl['command'] = plain; save()
     checkpoint = settings['hooks']['PostToolUse'][1]['hooks'][0]
     checkpoint['async'] = True; save()
     assert any('checkpoint' in x for x in verify(payload, home, '1.2.3')[0])

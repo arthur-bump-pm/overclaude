@@ -15,6 +15,21 @@ struct HistoryView: View {
     let width: CGFloat
     @State private var dailyBy = 0          // 0 = by account, 1 = by Mac
     @State private var allSwaps = false
+    // --history-quota together|total: debug renders open the quota chart on that view.
+    @State private var quotaView: QuotaChart.Mode = {
+        let args = CommandLine.arguments
+        guard let i = args.firstIndex(of: "--history-quota"), i + 1 < args.count else { return .lanes }
+        return args[i + 1] == "together" ? .together : args[i + 1] == "total" ? .total : .lanes
+    }()
+    // --history-mix share|hours: debug renders open the model mix on that view.
+    @State private var mixView: MixView = {
+        let args = CommandLine.arguments
+        guard let i = args.firstIndex(of: "--history-mix"), i + 1 < args.count else { return .money }
+        return args[i + 1] == "hours" ? .hours : args[i + 1] == "share" ? .share : .money
+    }()
+
+    /// The model mix as $ per day, each day's share, or $ per hour over the last 24 hours.
+    enum MixView: String, CaseIterable { case money = "$ per day", share = "Share", hours = "Last 24h" }
 
     private var filter: HistoryFilter { model.historyFilter }
 
@@ -44,13 +59,17 @@ struct HistoryView: View {
                         DashCard(title: "What to change", sub: filter.isEmpty ? "From the last \(ins.days) days. Click one to look at it."
                                  : "All accounts and Macs · last \(ins.days) days, not the filters. Click one to look at it.") { findings(model.historyFindings) }.arrive(1)
                     }
-                    DashCard(title: "Quota used, every account", sub: weekSub(ins.weeklyAccounts)) { weekChart(ins) }.arrive(2)
+                    DashCard(title: "Quota used, every account", sub: quotaView == .total ? "Weeks of quota used since the first reading: a reset adds on top, so the slope is the pace" : weekSub(ins.weeklyAccounts)) {
+                        Segmented(options: QuotaChart.Mode.allCases.map { ($0, $0.rawValue) }, selection: $quotaView, height: 26, track: DS.row)
+                    } content: { weekChart(ins) }.arrive(2)
                     Pair(width: width, lead: 0.62) {
                         DashCard(title: "Work per day", sub: "Session-hours · click a day or drag across days") {
                             Segmented(options: [(0, "By account"), (1, "By Mac")], selection: $dailyBy, height: 26, track: DS.row)
                         } content: { daily(ins) }
                     } b: {
-                        DashCard(title: "Model mix", sub: "Each day's work value by model") { modelMix(ins) }
+                        DashCard(title: "Model mix", sub: modelMixSub(ins)) {
+                            Segmented(options: MixView.allCases.map { ($0, $0.rawValue) }, selection: $mixView, height: 26, track: DS.row)
+                        } content: { modelMix(ins) }
                     }.arrive(3)
                     DashCard(title: filter.accounts.isEmpty ? "Accounts" : "Every account, compared", sub: "Left at reset: the week still unused when it reset. Time full: hours at \(Int(model.fullAt))% or more. Per 1%: work value for each 1% of the week.") {
                         accounts(ins)
@@ -326,7 +345,7 @@ struct HistoryView: View {
                               let n = a.chartName ?? a.alias
                               return model.status?.usage(alias: account).map { ($0.plan ?? "").trimmingCharacters(in: .whitespaces).isEmpty ? n : "\(n) · \($0.planLabel)" } ?? n
                           },
-                          picked: filter.accounts, range: range, fullAt: model.fullAt,
+                          picked: filter.accounts, range: range, fullAt: model.fullAt, mode: quotaView,
                           onRange: setRange, onPick: { k, add in model.historyFilter.pick(account: k, add: add) })
     }
 
@@ -387,18 +406,55 @@ struct HistoryView: View {
     /// stack stay apart for colour-blind eyes (checked with the dataviz validator).
     static func modelColor(_ m: String) -> Color { DS.modelColor(m) }
 
-    private func modelMix(_ ins: Insights) -> some View {
+    /// The columns the model mix draws: days in the page's range, or the last 24 hours.
+    private func modelMixData(_ ins: Insights) -> (cols: [DayStack.Column], keys: [String], domain: ClosedRange<Date>) {
         let a = model.historyActivity(filter.withoutRange)
-        let cols = a.days.map { DayStack.Column(date: $0.date, values: $0.models) }
+        let cols: [DayStack.Column]
+        let domain: ClosedRange<Date>
+        if mixView == .hours {
+            let day = a.lastDay(now: model.now)
+            cols = day.hours.map { DayStack.Column(date: $0.date, values: $0.models) }
+            domain = day.domain
+        } else {
+            cols = a.days.map { DayStack.Column(date: $0.date, values: $0.models) }
+            domain = dayDomain(ins)
+        }
         let present = Set(cols.flatMap { $0.values.filter { $0.value > 0 }.keys })
         let keys = Self.modelOrder.filter(present.contains) + present.subtracting(Self.modelOrder).sorted()
+        return (cols, keys, domain)
+    }
+
+    private func modelMixSub(_ ins: Insights) -> String {
+        let d = modelMixData(ins)
+        let hourly = mixView == .hours
+        let sums = d.cols.map { ($0.date, $0.values.values.reduce(0, +)) }
+        let total = sums.reduce(0) { $0 + $1.1 }
+        let lead: String
+        switch mixView {
+        case .money: lead = "Work value by model, each day"
+        case .share: lead = "Each day's work value split by model"
+        case .hours: lead = "Work value by model, each hour"
+        }
+        guard total > 0, let peak = sums.max(by: { $0.1 < $1.1 }) else { return lead }
+        let when = hourly ? HistoryText.clock(peak.0) : Fmt.day(peak.0)
+        // An average, not a total: the API value tile also counts hours sent without a model split.
+        let n = Double(max(1, hourly ? 24 : ins.days))
+        let avg = mixView == .share ? "" : " · \(Fmt.money(total / n)) a\(hourly ? "n hour" : " day") on average"
+        return "\(lead)\(avg) · busiest \(when) \(Fmt.money(peak.1))"
+    }
+
+    private func modelMix(_ ins: Insights) -> some View {
+        let d = modelMixData(ins)
+        let hourly = mixView == .hours
         return Group {
-            if keys.isEmpty {
-                EmptyLine(text: "No model split yet: each Mac sends it from its next read.")
+            if d.keys.isEmpty {
+                EmptyLine(text: hourly ? "No model split in the last 24 hours." : "No model split yet: each Mac sends it from its next read.")
             } else {
-                DayStack(columns: cols, keys: keys, domain: dayDomain(ins), share: true,
+                DayStack(columns: d.cols, keys: d.keys, domain: d.domain, share: mixView == .share,
                          color: Self.modelColor, name: Self.modelName, value: { Fmt.money($0) }, height: 220,
-                         picked: [], range: range, onRange: setRange)
+                         picked: [], range: hourly ? nil : range, onRange: hourly ? { _ in } : setRange,
+                         unit: hourly ? .hour : .day, formatAxis: mixView != .share, lines: mixView != .share)
+                .id(mixView)
             }
         }
     }

@@ -1900,6 +1900,20 @@ cat > "$ba" <<'AWK'
       if (sd[id] == "main") smain[s] = m[id]
       if (rt[id] > 0) { rtc += c; rtn += rt[id] }
       if (fam(m[id]) == "fable") { fc += c; fn++ }
+      # Per model family: tokens and API value by type (input, cache read, cache write,
+      # output), what cache reads saved against the input price, what cache writes cost
+      # over it, and fast mode's value and its premium over standard speed.
+      vf = fam(m[id]); vn[vf]++
+      vti[vf] += a[id]; vtr[vf] += r[id]; vtw[vf] += w5[id] + w1[id]; vto[vf] += o[id]
+      vx = price(m[id], (m[id] ~ /:fast$/) ? "fast" : "standard", ctx)
+      if (vx == "") vun[vf] += ctx + o[id]
+      else {
+        split(vx, vp, " ")
+        vci[vf] += a[id] * vp[1] / 1e6; vco[vf] += o[id] * vp[2] / 1e6
+        vcw[vf] += (w5[id] * vp[3] + w1[id] * vp[4]) / 1e6; vcr[vf] += r[id] * vp[5] / 1e6
+        vsv[vf] += r[id] * (vp[1] - vp[5]) / 1e6; vwp[vf] += (w5[id] * (vp[3] - vp[1]) + w1[id] * (vp[4] - vp[1])) / 1e6
+        if (m[id] ~ /:fast$/) { vfu[vf] += c; vfp[vf] += c - usd(substr(m[id], 1, length(m[id]) - 5), a[id], w5[id], w1[id], r[id], o[id]) }
+      }
       hu[int(ts[id] / 3600) * 3600] += c
       # Each hour's usage per model family and account (for what 1% of a week is per model).
       yk = (int(ts[id] / 3600) * 3600) "\t" fam(m[id]) "\t" ac; yu[yk] += c; yt[yk] += ctx + o[id]; yo[yk] += o[id]
@@ -1907,6 +1921,8 @@ cat > "$ba" <<'AWK'
     for (x in hu) printf "Q\t%s\t%.4f\n", x, hu[x]
     for (x in yu) printf "Y\t%s\t%.4f\t%.0f\t%.0f\n", x, yu[x], yt[x], yo[x]
     printf "T\t%.4f\t%d\n", total, calls
+    # V fam calls tok-in tok-cache-read tok-cache-write tok-out usd-in usd-cache-read usd-cache-write usd-out cache-saved cache-write-extra fast-usd fast-premium unpriced-tokens
+    for (vf in vn) printf "V\t%s\t%d\t%.0f\t%.0f\t%.0f\t%.0f\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\t%.0f\n", vf, vn[vf], vti[vf], vtr[vf], vtw[vf], vto[vf], vci[vf], vcr[vf], vcw[vf], vco[vf], vsv[vf], vwp[vf], vfu[vf], vfp[vf], vun[vf]
     for (k in bu) printf "B\t%s\t%.4f\t%d\t%.0f\t%.0f\n", k, bu[k], bc[k], bx[k], bo[k]
     printf "W\tbig-context\t%.4f\t%d\t%.4f\t\n", hc, hn, hx
     printf "W\tcache-rewrite\t%.4f\t%d\t0\t\n", mc, mn
@@ -2480,7 +2496,7 @@ cmd_burn() {
   case "$days" in ''|*[!0-9]*) echo "burn: --days must be a whole number" >&2; return 2;; esac
   [ "$days" -ge 1 ] && [ "$days" -le 90 ] || days=14
   cache="$STATE_ROOT/cache/burn.$days.json"
-  if [ -f "$cache" ] && jq -e --argjson d "$days" '.days == $d and .codexSchema == 4' "$cache" >/dev/null 2>&1; then
+  if [ -f "$cache" ] && jq -e --argjson d "$days" '.days == $d and .codexSchema == 5' "$cache" >/dev/null 2>&1; then
     if [ "$cached" -eq 1 ] || { [ "$fresh" -eq 0 ] && [ -z "$(find "$cache" -mmin +10 2>/dev/null)" ] \
        && jq -e '[.macs[]? | select(.answered == false)] | length == 0' "$cache" >/dev/null 2>&1; }; then
       _burn_out "$cache" "$text"; return 0
@@ -2581,7 +2597,7 @@ cmd_burn() {
     | [$l[] | select(.[1] == "G") | {mac: .[0], kind: .[2], name: .[3], val: .[4]}] as $g
     | [$l[] | select(.[1] == "U") | {mac: .[0], kind: .[2], name: .[3], n: (.[4] | num)}] as $u
     | def dim($d): [$b[] | select(.dim == $d)] | group_by(.name) | map({name: .[0].name, macs: (map(.mac) | unique)} + sumrows) | top(30);
-    {days: $days, generatedAt: $now, codexSchema: 4,
+    {days: $days, generatedAt: $now, codexSchema: 5,
      totalUsd: ([$l[] | select(.[1] == "T") | .[2] | num] | add // 0),
      calls: ([$l[] | select(.[1] == "T") | .[3] | num] | add // 0),
      macs: ([$l[] | .[0]] | unique | map(. as $m | {name: $m,
@@ -2591,6 +2607,21 @@ cmd_burn() {
         autoCompact: ([$g[] | select(.mac == $m and .kind == "autocompact") | .name] | first // null)})),
      byProject: (dim("project") | map(.name as $n | . + {where: where([$pa[] | select(.name == $n)])})),
      byAccount: dim("account"), byKind: dim("kind"), byModel: dim("model"), byAgent: dim("agent"),
+     # Per model family: tokens and API value by type, cache and fast-mode figures; null
+     # when no Mac sent them (an older read), and the Macs that did, so a part can be said.
+     byType: ([$l[] | select(.[1] == "V") | {mac: .[0], model: .[2], calls: (.[3] | num),
+        tokens: {input: (.[4] | num), cacheRead: (.[5] | num), cacheWrite: (.[6] | num), output: (.[7] | num)},
+        usd: {input: (.[8] | num), cacheRead: (.[9] | num), cacheWrite: (.[10] | num), output: (.[11] | num)},
+        cacheSavedUsd: (.[12] | num), cacheWriteExtraUsd: (.[13] | num), fastUsd: (.[14] | num), fastPremiumUsd: (.[15] | num),
+        unpricedTokens: (.[16] | num)}] as $v
+        | if ($v | length) == 0 then null else
+          {macs: ([$v[].mac] | unique),
+           byModel: ($v | group_by(.model) | map(. as $g | {model: $g[0].model, calls: ([$g[].calls] | add),
+              tokens: ($g | map(.tokens) | {input: (map(.input) | add), cacheRead: (map(.cacheRead) | add), cacheWrite: (map(.cacheWrite) | add), output: (map(.output) | add)}),
+              usd: ($g | map(.usd) | {input: (map(.input) | add), cacheRead: (map(.cacheRead) | add), cacheWrite: (map(.cacheWrite) | add), output: (map(.output) | add)}),
+              cacheSavedUsd: ([$g[].cacheSavedUsd] | add), cacheWriteExtraUsd: ([$g[].cacheWriteExtraUsd] | add),
+              fastUsd: ([$g[].fastUsd] | add), fastPremiumUsd: ([$g[].fastPremiumUsd] | add), unpricedTokens: ([$g[].unpricedTokens] | add)})
+              | sort_by(-(.usd | .input + .cacheRead + .cacheWrite + .output)))} end),
      # Codex: tokens per project (no prices in its logs) and its week % as last seen.
      codex: (([$l[] | select(.[1] == "D") | {mac: .[0], ts: (.[2] | num), project: .[3], model: .[4], input: (.[5] | num), cached: (.[6] | num), output: (.[7] | num), week: .[8], account: .[9], session: .[10]}]
         | group_by(.session // [.mac, .ts, .project, .model]) | map(max_by((.input + .output), .ts, (.account == "primary")))) as $d

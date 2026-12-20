@@ -137,8 +137,13 @@ struct PointerLayer: View {
 
 // MARK: - quota lines
 
-/// Week % per account over the range: step lines, reset markers, a crosshair readout.
+/// Week % per account over the range, three ways: a lane per account (nothing hides
+/// anything), every account on one chart (a reset is a faded drop), or a running total
+/// that never resets (weeks of quota used: the slope is the pace). All three share
+/// the crosshair readout, the legend picks and dragging across a stretch.
 struct QuotaChart: View {
+    enum Mode: String, CaseIterable { case lanes = "Lanes", together = "Together", total = "Running total" }
+
     let accts: [Insights.Account]
     let start: Date
     let end: Date
@@ -150,6 +155,7 @@ struct QuotaChart: View {
     let picked: Set<String>
     let range: (Date, Date)?
     let fullAt: Double
+    var mode: Mode = .lanes
     let onRange: ((Date, Date)?) -> Void
     let onPick: (String, Bool) -> Void
 
@@ -157,100 +163,303 @@ struct QuotaChart: View {
     @State private var drag: (Date, Date)? = nil
 
     private func off(_ a: Insights.Account) -> Bool { !picked.isEmpty && !picked.contains(a.chartAccount ?? a.alias) }
+    private func tint(_ a: Insights.Account) -> Color { color(a.chartAccount ?? a.alias) }
+
+    private struct LinePoint: Identifiable {
+        let id: String
+        /// The account and piece: a reset starts a new piece.
+        let series: String
+        let seg: Int
+        let date: Date
+        let y: Double
+    }
+
+    /// Everything the three views draw, worked out once per body.
+    private struct Lines {
+        var week: [String: [(t: Double, w: Double, seg: Int)]] = [:]
+        var total: [String: [(t: Double, weeks: Double)]] = [:]
+    }
+    private func lines() -> Lines {
+        var l = Lines()
+        for a in accts {
+            let w = Insights.quotaLine(a.series ?? [])
+            l.week[a.alias] = w
+            l.total[a.alias] = Insights.quotaTotal(w)
+        }
+        return l
+    }
+    private func points(_ a: Insights.Account, _ l: Lines, total: Bool) -> [LinePoint] {
+        let w = l.week[a.alias] ?? [], tot = l.total[a.alias] ?? []
+        return w.indices.map { i in
+            LinePoint(id: "\(a.alias)|\(i)", series: total ? a.alias : "\(a.alias)|\(w[i].seg)", seg: w[i].seg,
+                      date: Date(timeIntervalSince1970: w[i].t), y: total ? (tot[i].weeks) : w[i].w)
+        }
+    }
+    /// The value a line shows at a moment, in the view's units.
+    private func value(_ a: Insights.Account, at d: Date, _ l: Lines, total: Bool) -> Double? {
+        let t = d.timeIntervalSince1970
+        if total {
+            let tot = (l.total[a.alias] ?? []).map { (t: $0.t, w: $0.weeks, seg: 0) }
+            return Insights.quotaValue(at: t, line: tot)
+        }
+        return Insights.quotaValue(at: t, line: l.week[a.alias] ?? [])
+    }
+
+    private var step: Int { days <= 7 ? 1 : days <= 14 ? 2 : 5 }
+    private var dayFormat: Date.FormatStyle { days <= 7 ? .dateTime.weekday(.abbreviated).day() : .dateTime.month(.abbreviated).day() }
+    private var first: Date? { accts.compactMap { $0.series?.first?.date }.min() }
 
     var body: some View {
-        let first = accts.compactMap { $0.series?.first?.date }.min()
-        let step = days <= 7 ? 1 : days <= 14 ? 2 : 5
+        let l = lines()
         VStack(alignment: .leading, spacing: 8) {
+            if mode == .lanes { lanes(l) } else { together(l, total: mode == .total).frame(height: height) }
+            legend
+        }
+    }
+
+    // MARK: one chart
+
+    private func together(_ l: Lines, total: Bool) -> some View {
+        let top = total ? max(1, (l.total.values.compactMap { $0.last?.weeks }.max() ?? 1) * 1.08) : 100
+        return Chart {
+            if let f = first, f > start.addingTimeInterval(3600) {
+                RectangleMark(xStart: .value("from", start), xEnd: .value("to", f), yStart: .value("lo", 0), yEnd: .value("hi", top))
+                    .foregroundStyle(DS.row.opacity(0.8))
+                    .annotation(position: .overlay, alignment: .center) {
+                        Text("No quota readings before \(Fmt.day(f))")
+                            .font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
+                            .multilineTextAlignment(.center).padding(.horizontal, 6)
+                    }
+            }
+            ForEach(accts) { a in
+                let c = tint(a).opacity(off(a) ? 0.15 : 1)
+                let line = points(a, l, total: total)
+                if line.count == 1, let p = line.first {
+                    PointMark(x: .value("t", p.date), y: .value("v", p.y)).foregroundStyle(c)
+                }
+                ForEach(line) { p in
+                    LineMark(x: .value("t", p.date), y: .value("v", p.y), series: .value("a", p.series))
+                        .foregroundStyle(c)
+                        .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round, dash: a.shortWindow == true ? [5, 4] : []))
+                        .interpolationMethod(.monotone)
+                }
+                // A reset, on the week view: a faded drop from where the week ended to
+                // where the next began, so no line just stops.
+                if !total {
+                    ForEach(Array(zip(line, line.dropFirst())).filter { $0.0.seg != $0.1.seg }, id: \.1.id) { a0, b0 in
+                        ForEach([a0, b0], id: \.id) { p in
+                            LineMark(x: .value("t", p.date), y: .value("v", p.y), series: .value("a", "\(a.alias)|drop|\(b0.seg)"))
+                                .foregroundStyle(c.opacity(0.35))
+                                .lineStyle(StrokeStyle(lineWidth: 1.2, lineCap: .round, dash: [2, 3]))
+                        }
+                    }
+                }
+            }
+            ForEach(accts.filter { !off($0) && $0.shortWindow != true }) { a in
+                let line = points(a, l, total: total)
+                let at = Dictionary(line.map { ($0.date, $0.y) }, uniquingKeysWith: { _, b in b })
+                ForEach(Array(Insights.drops(a.series ?? []).enumerated()), id: \.offset) { _, d in
+                    PointMark(x: .value("t", d.at), y: .value("v", total ? (at[d.at] ?? 0) : d.to))
+                        .symbol(symbol: { ResetDot(color: tint(a), kind: d.kind) })
+                }
+            }
+            if hover == nil {
+                ForEach(accts.filter { !off($0) }) { a in
+                    if let p = points(a, l, total: total).last, (l.week[a.alias]?.count ?? 0) > 1 {
+                        PointMark(x: .value("t", p.date), y: .value("v", p.y)).symbol { HoverDot(color: tint(a)) }
+                    }
+                }
+            }
+            if let r = drag ?? range {
+                RectangleMark(xStart: .value("from", max(r.0, start)), xEnd: .value("to", min(r.1, end)), yStart: .value("lo", 0), yEnd: .value("hi", top))
+                    .foregroundStyle(DS.ink.opacity(drag == nil ? 0.06 : 0.09))
+            }
+            if !total {
+                RuleMark(y: .value("full", fullAt)).foregroundStyle(DS.bad.opacity(0.35)).lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 4]))
+            }
+            if let h = hover {
+                RuleMark(x: .value("at", h)).foregroundStyle(DS.ink.opacity(0.22)).lineStyle(StrokeStyle(lineWidth: 1))
+                    .annotation(position: .top, spacing: 0, overflowResolution: .init(x: .fit(to: .chart), y: .disabled)) { tip(at: h, l) }
+                ForEach(accts.filter { !off($0) }) { a in
+                    if let v = value(a, at: h, l, total: total) {
+                        PointMark(x: .value("t", h), y: .value("v", v)).symbol { HoverDot(color: tint(a)) }
+                    }
+                }
+            }
+        }
+        .chartYScale(domain: 0...top)
+        .chartXScale(domain: start...end)
+        .chartYAxis {
+            if total {
+                AxisMarks(values: .automatic(desiredCount: 4)) { v in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.6)).foregroundStyle(DS.ink.opacity(0.08))
+                    AxisValueLabel { Text(Self.weeks(v.as(Double.self) ?? 0)) }
+                }
+            } else {
+                AxisMarks(values: [0, 25, 50, 75, 100]) { v in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.6)).foregroundStyle(DS.ink.opacity(0.08))
+                    AxisValueLabel { Text("\(v.as(Int.self) ?? 0)%") }
+                }
+            }
+        }
+        .chartXAxis { dayAxis }
+        .chartOverlay { proxy in pointer(proxy) }
+    }
+
+    static func weeks(_ w: Double) -> String {
+        w == 0 ? "0" : w < 10 ? String(format: "%.1f wk", w) : String(format: "%.0f wk", w)
+    }
+
+    private var dayAxis: some AxisContent {
+        AxisMarks(values: .stride(by: .day, count: step)) { _ in
+            AxisTick(length: 4, stroke: StrokeStyle(lineWidth: 0.8)).foregroundStyle(DS.ink.opacity(0.2))
+            AxisValueLabel(format: dayFormat)
+        }
+    }
+
+    private func pointer(_ proxy: ChartProxy) -> some View {
+        PointerLayer(proxy: proxy, hover: $hover, drag: $drag,
+                     onDrag: { a, b in
+                         // Whole hours: the readings are hourly.
+                         let lo = (a.timeIntervalSince1970 / 3600).rounded(.down) * 3600
+                         let hi = (b.timeIntervalSince1970 / 3600).rounded(.up) * 3600
+                         if hi - lo >= 3600 { onRange((Date(timeIntervalSince1970: lo), Date(timeIntervalSince1970: hi))) }
+                     },
+                     onDoubleTap: { onRange(nil) })
+    }
+
+    // MARK: lanes
+
+    /// A row per account: its own filled week line from 0 to 100%, the % now (or at the
+    /// pointer) on the right. One crosshair runs through every row.
+    private func lanes(_ l: Lines) -> some View {
+        let laneH: CGFloat = accts.count > 6 ? 30 : 38
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(hover.map { HistoryText.moment($0, now: Date()) } ?? "Now")
+                    .font(DS.font(10.5, .bold)).foregroundStyle(hover == nil ? DS.faint : DS.ink)
+                Spacer()
+            }
+            .padding(.leading, 132)
+            ForEach(Array(accts.enumerated()), id: \.element.id) { i, a in
+                lane(a, l, height: laneH, last: i == accts.count - 1)
+            }
+        }
+    }
+
+    private func lane(_ a: Insights.Account, _ l: Lines, height: CGFloat, last: Bool) -> some View {
+        let c = tint(a)
+        let faded = off(a)
+        let line = points(a, l, total: false)
+        let now = (hover.flatMap { value(a, at: $0, l, total: false) }) ?? (hover == nil ? line.last?.y : nil)
+        return HStack(spacing: 8) {
+            Button { onPick(a.chartAccount ?? a.alias, NSEvent.modifierFlags.contains(.command)) } label: {
+                HStack(spacing: 6) {
+                    RoundedRectangle(cornerRadius: 1.5).fill(c).frame(width: 3, height: 14)
+                    Text(a.chartName ?? a.alias).font(DS.font(11, .bold)).foregroundStyle(faded ? DS.faint : DS.ink)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                .frame(width: 124, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(label(a))
+            .padding(.bottom, last ? 18 : 0)
             Chart {
-                if let f = first, f > start.addingTimeInterval(3600) {
+                if let f = a.series?.first?.date, f > start.addingTimeInterval(3600) {
                     RectangleMark(xStart: .value("from", start), xEnd: .value("to", f), yStart: .value("lo", 0), yEnd: .value("hi", 100))
-                        .foregroundStyle(DS.row.opacity(0.8))
-                        .annotation(position: .overlay, alignment: .center) {
-                            Text("No quota readings before \(Fmt.day(f))")
-                                .font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
-                                .multilineTextAlignment(.center).padding(.horizontal, 6)
-                        }
+                        .foregroundStyle(DS.row.opacity(0.7))
                 }
-                ForEach(accts) { a in
-                    let c = color(a.chartAccount ?? a.alias).opacity(off(a) ? 0.15 : 1)
-                    if a.series?.count == 1, let p = a.series?.first, let w = p.w {
-                        PointMark(x: .value("t", p.date), y: .value("week", w)).foregroundStyle(c)
-                    }
-                    ForEach(Array((a.series ?? []).enumerated()), id: \.offset) { _, p in
-                        if let w = p.w {
-                            LineMark(x: .value("t", p.date), y: .value("week", w), series: .value("a", a.alias))
-                                .foregroundStyle(c)
-                                .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round, dash: a.shortWindow == true ? [5, 4] : []))
-                                .interpolationMethod(.stepEnd)
-                        }
-                    }
+                RuleMark(y: .value("full", 100)).foregroundStyle(DS.ink.opacity(0.06)).lineStyle(StrokeStyle(lineWidth: 0.6))
+                ForEach(line) { p in
+                    AreaMark(x: .value("t", p.date), y: .value("v", p.y), series: .value("a", p.series), stacking: .unstacked)
+                        .interpolationMethod(.monotone)
+                        .foregroundStyle(LinearGradient(colors: [c.opacity(faded ? 0.05 : 0.28), c.opacity(faded ? 0.01 : 0.04)], startPoint: .top, endPoint: .bottom))
+                    LineMark(x: .value("t", p.date), y: .value("v", p.y), series: .value("a", p.series))
+                        .interpolationMethod(.monotone)
+                        .foregroundStyle(c.opacity(faded ? 0.25 : 1))
+                        .lineStyle(StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round, dash: a.shortWindow == true ? [4, 3] : []))
                 }
-                ForEach(accts) { a in
-                    if !off(a) {
-                        ForEach(Array((a.shortWindow == true ? [] : Insights.drops(a.series ?? [])).enumerated()), id: \.offset) { _, d in
-                            PointMark(x: .value("t", d.at), y: .value("week", d.to))
-                                .symbol(symbol: { ResetDot(color: color(a.chartAccount ?? a.alias), kind: d.kind) })
-                        }
-                    }
+                // In a lane a reset is a clean drop: a thin line from the old % to the new.
+                ForEach(Array(zip(line, line.dropFirst())).filter { $0.0.seg != $0.1.seg }, id: \.1.id) { a0, b0 in
+                    RuleMark(x: .value("t", b0.date), yStart: .value("lo", b0.y), yEnd: .value("hi", a0.y))
+                        .foregroundStyle(c.opacity(faded ? 0.15 : 0.5))
+                        .lineStyle(StrokeStyle(lineWidth: 1))
                 }
                 if let r = drag ?? range {
                     RectangleMark(xStart: .value("from", max(r.0, start)), xEnd: .value("to", min(r.1, end)), yStart: .value("lo", 0), yEnd: .value("hi", 100))
                         .foregroundStyle(DS.ink.opacity(drag == nil ? 0.06 : 0.09))
                 }
-                RuleMark(y: .value("full", fullAt)).foregroundStyle(DS.bad.opacity(0.35)).lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 4]))
                 if let h = hover {
                     RuleMark(x: .value("at", h)).foregroundStyle(DS.ink.opacity(0.25)).lineStyle(StrokeStyle(lineWidth: 1))
-                        .annotation(position: .top, spacing: 0, overflowResolution: .init(x: .fit(to: .chart), y: .disabled)) { tip(at: h) }
+                    if let v = value(a, at: h, l, total: false) {
+                        PointMark(x: .value("t", h), y: .value("v", v)).symbol { HoverDot(color: c) }
+                    }
                 }
             }
             .chartYScale(domain: 0...100)
             .chartXScale(domain: start...end)
-            .chartYAxis { AxisMarks(values: [0, 25, 50, 75, 100]) { v in AxisGridLine(); AxisValueLabel { Text("\(v.as(Int.self) ?? 0)%") } } }
-            .chartXAxis {
-                AxisMarks(values: .stride(by: .day, count: step)) { _ in
-                    AxisGridLine()
-                    AxisValueLabel(format: days <= 7 ? .dateTime.weekday(.abbreviated).day() : .dateTime.month(.abbreviated).day())
-                }
-            }
-            .chartOverlay { proxy in
-                PointerLayer(proxy: proxy, hover: $hover, drag: $drag,
-                             onDrag: { a, b in
-                                 // Whole hours: the readings are hourly.
-                                 let lo = (a.timeIntervalSince1970 / 3600).rounded(.down) * 3600
-                                 let hi = (b.timeIntervalSince1970 / 3600).rounded(.up) * 3600
-                                 if hi - lo >= 3600 { onRange((Date(timeIntervalSince1970: lo), Date(timeIntervalSince1970: hi))) }
-                             },
-                             onDoubleTap: { onRange(nil) })
-            }
-            .frame(height: height)
-            HStack(alignment: .top, spacing: 16) {
+            .chartYAxis(.hidden)
+            .chartXAxis { if last { dayAxis } }
+            .chartOverlay { proxy in pointer(proxy) }
+            .frame(height: height + (last ? 18 : 0))
+            Text(now.map { "\(Int($0.rounded()))%" } ?? "–")
+                .font(DS.font(12, .heavy)).monospacedDigit()
+                .foregroundStyle(faded ? DS.faint : (now ?? 0) >= fullAt ? DS.bad : DS.ink)
+                .frame(width: 40, alignment: .trailing)
+                .padding(.bottom, last ? 18 : 0)
+        }
+    }
+
+    // MARK: legend and readout
+
+    private var legend: some View {
+        HStack(alignment: .top, spacing: 16) {
+            if mode != .lanes {
                 FlowLayout(spacing: 10) {
                     ForEach(accts) { a in
-                        LegendKey(color: color(a.chartAccount ?? a.alias), dashed: a.shortWindow == true, bar: false,
+                        LegendKey(color: tint(a), dashed: a.shortWindow == true, bar: false,
                                   name: label(a), off: off(a), pick: { add in onPick(a.chartAccount ?? a.alias, add) })
                     }
                 }
-                Spacer(minLength: 8)
+            } else {
+                Text("Click a name to look at just that account · the number is the week % now, or under the pointer")
+                    .foregroundStyle(DS.faint)
+            }
+            Spacer(minLength: 8)
+            if mode != .lanes {
                 HStack(spacing: 5) { Circle().fill(DS.muted).frame(width: 8, height: 8); Text("weekly reset") }
                 HStack(spacing: 5) { Circle().strokeBorder(DS.muted, lineWidth: 1.6).frame(width: 8, height: 8); Text("reset coupon") }
                     .help("The week went back to 0% before its reset date: a weekly reset coupon was used.")
                 HStack(spacing: 5) { ResetDot(color: DS.muted, kind: .fable).scaleEffect(0.9); Text("Fable reset") }
                     .help("The week dropped before its reset date but not to 0%: the Fable usage was reset and taken off the week.")
             }
-            .font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
         }
+        .font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
     }
 
-    /// Each account's week % at the moment under the pointer, fullest first.
-    private func tip(at t: Date) -> some View {
+    /// Each account at the moment under the pointer, fullest first (with the running
+    /// total in that view).
+    private func tip(at t: Date, _ l: Lines) -> some View {
         let ts = t.timeIntervalSince1970
-        let lines: [ChartTip.Line] = accts.compactMap { a -> (Double, ChartTip.Line)? in
+        let rows: [ChartTip.Line] = accts.compactMap { a -> (Double, ChartTip.Line)? in
             guard let p = (a.series ?? []).last(where: { $0.t <= ts && $0.w != nil }), let w = p.w else { return nil }
-            return (w, ChartTip.Line(id: a.alias, color: color(a.chartAccount ?? a.alias), dashed: a.shortWindow == true,
-                                     name: a.chartName ?? a.alias, value: "\(Int(w.rounded()))%", faded: off(a)))
+            let tot = mode == .total ? value(a, at: t, l, total: true) : nil
+            let key = tot ?? w
+            return (key, ChartTip.Line(id: a.alias, color: tint(a), dashed: a.shortWindow == true, name: a.chartName ?? a.alias,
+                                       value: tot.map { "\(Self.weeks($0)) · \(Int(w.rounded()))% now" } ?? "\(Int(w.rounded()))%", faded: off(a)))
         }.sorted { $0.0 > $1.0 }.map(\.1)
-        return ChartTip(title: HistoryText.moment(t, now: Date()), lines: lines)
+        return ChartTip(title: HistoryText.moment(t, now: Date()), lines: rows, width: mode == .total ? 230 : 188)
+    }
+}
+
+/// A line's dot at the pointer or at its latest reading: the line's colour in a ring
+/// of the card's, so it reads on top of other lines.
+struct HoverDot: View {
+    let color: Color
+    var body: some View {
+        Circle().fill(color).frame(width: 7, height: 7)
+            .padding(2).background(Circle().fill(DS.card))
     }
 }
 
@@ -296,6 +505,13 @@ struct DayStack: View {
     let onRange: ((Date, Date)?) -> Void
     var onPick: ((String, Bool) -> Void)? = nil
     var calendar = Calendar.current
+    /// One bar per day, or per hour (Burn's last 24 hours).
+    var unit: Calendar.Component = .day
+    /// Label the value axis with `value` ($, tokens) instead of bare numbers.
+    var formatAxis = false
+    /// One smooth line per series, each from zero (not stacked), with a light fill under
+    /// it: for amounts over time. Empty days or hours count as zero.
+    var lines = false
 
     @State private var hover: Date? = nil
     @State private var drag: (Date, Date)? = nil
@@ -304,26 +520,74 @@ struct DayStack: View {
 
     private var chosen: Set<String> { onPick == nil ? solo : picked }
     private func off(_ k: String) -> Bool { !chosen.isEmpty && !chosen.contains(k) }
-    private func dayOf(_ d: Date) -> Date { calendar.startOfDay(for: d) }
-    private func next(_ d: Date) -> Date { calendar.date(byAdding: .day, value: 1, to: d) ?? d.addingTimeInterval(86_400) }
+    private func dayOf(_ d: Date) -> Date { calendar.dateInterval(of: unit, for: d)?.start ?? d }
+    private func next(_ d: Date) -> Date { calendar.date(byAdding: unit, value: 1, to: d) ?? d.addingTimeInterval(unit == .hour ? 3600 : 86_400) }
+
+    private struct Point: Identifiable {
+        let id: String
+        let key: String
+        let start: Date
+        let x: Date
+        let v: Double
+    }
+    private func mid(_ d: Date) -> Date { Date(timeIntervalSince1970: (d.timeIntervalSince1970 + next(d).timeIntervalSince1970) / 2) }
+    /// Every bucket of the window for every series, largest series first so the small
+    /// ones are drawn on top of it.
+    private var points: [Point] {
+        let by = Dictionary(columns.map { ($0.date, $0.values) }, uniquingKeysWith: { a, _ in a })
+        let total = Dictionary(uniqueKeysWithValues: keys.map { k in (k, columns.reduce(0) { $0 + ($1.values[k] ?? 0) }) })
+        let starts = TimeBuckets.starts(in: domain, unit: unit, calendar: calendar)
+        return keys.sorted { (total[$0] ?? 0) > (total[$1] ?? 0) }.flatMap { k in
+            starts.map { s in Point(id: "\(k)|\(s.timeIntervalSince1970)", key: k, start: s, x: mid(s), v: by[s]?[k] ?? 0) }
+        }
+    }
 
     var body: some View {
         let hoverDay = hover.map(dayOf)
+        let pts = lines ? points : []
         VStack(alignment: .leading, spacing: 8) {
             Chart {
                 if let d = hoverDay {
-                    RectangleMark(xStart: .value("from", d), xEnd: .value("to", next(d)))
-                        .foregroundStyle(DS.ink.opacity(0.04))
-                        .annotation(position: .top, spacing: 0, overflowResolution: .init(x: .fit(to: .chart), y: .disabled)) { tip(d) }
+                    if lines {
+                        RuleMark(x: .value("at", mid(d)))
+                            .foregroundStyle(DS.ink.opacity(0.22))
+                            .lineStyle(StrokeStyle(lineWidth: 1))
+                            .annotation(position: .top, spacing: 0, overflowResolution: .init(x: .fit(to: .chart), y: .disabled)) { tip(d) }
+                    } else {
+                        RectangleMark(xStart: .value("from", d), xEnd: .value("to", next(d)))
+                            .foregroundStyle(DS.ink.opacity(0.04))
+                            .annotation(position: .top, spacing: 0, overflowResolution: .init(x: .fit(to: .chart), y: .disabled)) { tip(d) }
+                    }
                 }
+                if lines {
+                    ForEach(pts) { p in
+                        AreaMark(x: .value("Time", p.x), y: .value("Amount", p.v), series: .value("Series", p.key), stacking: .unstacked)
+                            .interpolationMethod(.monotone)
+                            .foregroundStyle(color(p.key).opacity(off(p.key) ? 0.03 : 0.12))
+                    }
+                    ForEach(pts) { p in
+                        LineMark(x: .value("Time", p.x), y: .value("Amount", p.v), series: .value("Series", p.key))
+                            .interpolationMethod(.monotone)
+                            .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                            .foregroundStyle(color(p.key).opacity(off(p.key) ? 0.18 : 1))
+                    }
+                    if let d = hoverDay {
+                        ForEach(pts.filter { $0.start == d && !off($0.key) }) { p in
+                            PointMark(x: .value("Time", p.x), y: .value("Amount", p.v))
+                                .symbolSize(30)
+                                .foregroundStyle(color(p.key))
+                        }
+                    }
+                } else {
                 ForEach(columns) { col in
                     let total = share ? max(0.0001, keys.reduce(0) { $0 + (off($1) ? 0 : col.values[$1] ?? 0) }) : 1
                     ForEach(keys, id: \.self) { key in
                         if let n = col.values[key], n > 0, !(share && off(key)) {
-                            BarMark(x: .value("Day", col.date, unit: .day), y: .value("Amount", share ? n / total * 100 : n))
+                            BarMark(x: .value("Day", col.date, unit: unit), y: .value("Amount", share ? n / total * 100 : n))
                                 .foregroundStyle(color(key).opacity(off(key) ? 0.18 : (hoverDay == nil || hoverDay == col.date ? 1 : 0.55)))
                         }
                     }
+                }
                 }
                 if let r = drag.map({ (dayOf($0.0), next(dayOf($0.1))) }) ?? range {
                     RectangleMark(xStart: .value("from", r.0), xEnd: .value("to", r.1))
@@ -331,9 +595,12 @@ struct DayStack: View {
                 }
             }
             .chartXScale(domain: domain)
+            .modifier(HourAxis(on: unit == .hour))
             .chartYAxis {
                 if share {
                     AxisMarks(values: [0, 50, 100]) { v in AxisGridLine(); AxisValueLabel { Text("\(v.as(Int.self) ?? 0)%") } }
+                } else if formatAxis {
+                    AxisMarks(values: .automatic(desiredCount: 4)) { v in AxisGridLine(); AxisValueLabel { Text(value(v.as(Double.self) ?? 0)) } }
                 } else {
                     AxisMarks { _ in AxisGridLine(); AxisValueLabel() }
                 }
@@ -367,13 +634,29 @@ struct DayStack: View {
         let vals = keys.compactMap { k -> (String, Double)? in (col?.values[k]).flatMap { $0 > 0 ? (k, $0) : nil } }
             .sorted { $0.1 > $1.1 }
         let total = vals.reduce(0) { $0 + $1.1 }
-        let lines = vals.map { k, v in
-            ChartTip.Line(id: k, color: color(k), bar: true, name: name(k),
+        let rows = vals.map { k, v in
+            ChartTip.Line(id: k, color: color(k), bar: !lines, name: name(k),
                           value: share ? "\(HistoryText.pct(v / max(total, 0.0001))) · \(value(v))" : value(v), faded: off(k))
         }
-        return ChartTip(title: "\(HeatGrid.days[(calendar.component(.weekday, from: d) + 5) % 7]) \(Fmt.day(d))",
+        let day = "\(HeatGrid.days[(calendar.component(.weekday, from: d) + 5) % 7]) \(Fmt.day(d))"
+        return ChartTip(title: unit == .hour ? "\(day) · \(HistoryText.clock(d))–\(HistoryText.clock(next(d)))" : day,
                         sub: vals.isEmpty ? "nothing" : value(total),
-                        lines: lines, width: share ? 210 : 188)
+                        lines: rows, width: share ? 210 : 188)
+    }
+}
+
+/// Hour bars read their times as the rest of the app does ("15:00"), every 6 hours.
+private struct HourAxis: ViewModifier {
+    let on: Bool
+    func body(content: Content) -> some View {
+        if on {
+            content.chartXAxis {
+                AxisMarks(values: .stride(by: .hour, count: 6)) { v in
+                    AxisGridLine(); AxisTick()
+                    AxisValueLabel { Text(v.as(Date.self).map(HistoryText.clock) ?? "") }
+                }
+            }
+        } else { content }
     }
 }
 
