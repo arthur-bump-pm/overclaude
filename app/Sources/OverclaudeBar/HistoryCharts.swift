@@ -221,71 +221,19 @@ struct QuotaChart: View {
 
     private func together(_ l: Lines, total: Bool) -> some View {
         let top = total ? max(1, (l.total.values.compactMap { $0.last?.weeks }.max() ?? 1) * 1.08) : 100
+        // In pieces: one big builder is too slow for older Swift compilers to type-check.
         return Chart {
-            if let f = first, f > start.addingTimeInterval(3600) {
-                RectangleMark(xStart: .value("from", start), xEnd: .value("to", f), yStart: .value("lo", 0), yEnd: .value("hi", top))
-                    .foregroundStyle(DS.row.opacity(0.8))
-                    .annotation(position: .overlay, alignment: .center) {
-                        Text("No quota readings before \(Fmt.day(f))")
-                            .font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
-                            .multilineTextAlignment(.center).padding(.horizontal, 6)
-                    }
-            }
-            ForEach(accts) { a in
-                let c = tint(a).opacity(off(a) ? 0.15 : 1)
-                let line = points(a, l, total: total)
-                if line.count == 1, let p = line.first {
-                    PointMark(x: .value("t", p.date), y: .value("v", p.y)).foregroundStyle(c)
-                }
-                ForEach(line) { p in
-                    LineMark(x: .value("t", p.date), y: .value("v", p.y), series: .value("a", p.series))
-                        .foregroundStyle(c)
-                        .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round, dash: a.shortWindow == true ? [5, 4] : []))
-                        .interpolationMethod(.monotone)
-                }
-                // A reset, on the week view: a faded drop from where the week ended to
-                // where the next began, so no line just stops.
-                if !total {
-                    ForEach(Array(zip(line, line.dropFirst())).filter { $0.0.seg != $0.1.seg }, id: \.1.id) { a0, b0 in
-                        ForEach([a0, b0], id: \.id) { p in
-                            LineMark(x: .value("t", p.date), y: .value("v", p.y), series: .value("a", "\(a.alias)|drop|\(b0.seg)"))
-                                .foregroundStyle(c.opacity(0.35))
-                                .lineStyle(StrokeStyle(lineWidth: 1.2, lineCap: .round, dash: [2, 3]))
-                        }
-                    }
-                }
-            }
-            ForEach(accts.filter { !off($0) && $0.shortWindow != true }) { a in
-                let line = points(a, l, total: total)
-                let at = Dictionary(line.map { ($0.date, $0.y) }, uniquingKeysWith: { _, b in b })
-                ForEach(Array(Insights.drops(a.series ?? []).enumerated()), id: \.offset) { _, d in
-                    PointMark(x: .value("t", d.at), y: .value("v", total ? (at[d.at] ?? 0) : d.to))
-                        .symbol(symbol: { ResetDot(color: tint(a), kind: d.kind) })
-                }
-            }
+            before(top)
+            ForEach(accts) { a in accountLine(a, l, total: total) }
+            ForEach(accts.filter { !off($0) && $0.shortWindow != true }) { a in resets(a, l, total: total) }
             if hover == nil {
-                ForEach(accts.filter { !off($0) }) { a in
-                    if let p = points(a, l, total: total).last, (l.week[a.alias]?.count ?? 0) > 1 {
-                        PointMark(x: .value("t", p.date), y: .value("v", p.y)).symbol { HoverDot(color: tint(a)) }
-                    }
-                }
+                ForEach(accts.filter { !off($0) }) { a in latest(a, l, total: total) }
             }
-            if let r = drag ?? range {
-                RectangleMark(xStart: .value("from", max(r.0, start)), xEnd: .value("to", min(r.1, end)), yStart: .value("lo", 0), yEnd: .value("hi", top))
-                    .foregroundStyle(DS.ink.opacity(drag == nil ? 0.06 : 0.09))
-            }
+            stretch(top)
             if !total {
                 RuleMark(y: .value("full", fullAt)).foregroundStyle(DS.bad.opacity(0.35)).lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 4]))
             }
-            if let h = hover {
-                RuleMark(x: .value("at", h)).foregroundStyle(DS.ink.opacity(0.22)).lineStyle(StrokeStyle(lineWidth: 1))
-                    .annotation(position: .top, spacing: 0, overflowResolution: .init(x: .fit(to: .chart), y: .disabled)) { tip(at: h, l) }
-                ForEach(accts.filter { !off($0) }) { a in
-                    if let v = value(a, at: h, l, total: total) {
-                        PointMark(x: .value("t", h), y: .value("v", v)).symbol { HoverDot(color: tint(a)) }
-                    }
-                }
-            }
+            if let h = hover { crosshair(h, l, total: total) }
         }
         .chartYScale(domain: 0...top)
         .chartXScale(domain: start...end)
@@ -304,6 +252,82 @@ struct QuotaChart: View {
         }
         .chartXAxis { dayAxis }
         .chartOverlay { proxy in pointer(proxy) }
+    }
+
+    @ChartContentBuilder private func before(_ top: Double) -> some ChartContent {
+        if let f = first, f > start.addingTimeInterval(3600) {
+            RectangleMark(xStart: .value("from", start), xEnd: .value("to", f), yStart: .value("lo", 0), yEnd: .value("hi", top))
+                .foregroundStyle(DS.row.opacity(0.8))
+                .annotation(position: .overlay, alignment: .center) {
+                    Text("No quota readings before \(Fmt.day(f))")
+                        .font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
+                        .multilineTextAlignment(.center).padding(.horizontal, 6)
+                }
+        }
+    }
+
+    @ChartContentBuilder private func accountLine(_ a: Insights.Account, _ l: Lines, total: Bool) -> some ChartContent {
+        let c = tint(a).opacity(off(a) ? 0.15 : 1)
+        let line = points(a, l, total: total)
+        let dash: [CGFloat] = a.shortWindow == true ? [5, 4] : []
+        if line.count == 1, let p = line.first {
+            PointMark(x: .value("t", p.date), y: .value("v", p.y)).foregroundStyle(c)
+        }
+        ForEach(line) { p in
+            LineMark(x: .value("t", p.date), y: .value("v", p.y), series: .value("a", p.series))
+                .foregroundStyle(c)
+                .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round, dash: dash))
+                .interpolationMethod(.monotone)
+        }
+        // A reset, on the week view: a faded drop from where the week ended to where the
+        // next began, so no line just stops.
+        if !total { drops(a, line, c) }
+    }
+
+    @ChartContentBuilder private func drops(_ a: Insights.Account, _ line: [LinePoint], _ c: Color) -> some ChartContent {
+        let pairs: [(LinePoint, LinePoint)] = Array(zip(line, line.dropFirst())).filter { $0.0.seg != $0.1.seg }
+        ForEach(pairs, id: \.1.id) { pair in
+            let key = "\(a.alias)|drop|\(pair.1.seg)"
+            ForEach([pair.0, pair.1], id: \.id) { p in
+                LineMark(x: .value("t", p.date), y: .value("v", p.y), series: .value("a", key))
+                    .foregroundStyle(c.opacity(0.35))
+                    .lineStyle(StrokeStyle(lineWidth: 1.2, lineCap: .round, dash: [2, 3]))
+            }
+        }
+    }
+
+    @ChartContentBuilder private func resets(_ a: Insights.Account, _ l: Lines, total: Bool) -> some ChartContent {
+        let line = points(a, l, total: total)
+        let at: [Date: Double] = Dictionary(line.map { ($0.date, $0.y) }, uniquingKeysWith: { _, b in b })
+        let marks: [Insights.Drop] = Insights.drops(a.series ?? [])
+        let c = tint(a)
+        ForEach(Array(marks.enumerated()), id: \.offset) { _, d in
+            PointMark(x: .value("t", d.at), y: .value("v", total ? (at[d.at] ?? 0) : d.to))
+                .symbol(symbol: { ResetDot(color: c, kind: d.kind) })
+        }
+    }
+
+    @ChartContentBuilder private func latest(_ a: Insights.Account, _ l: Lines, total: Bool) -> some ChartContent {
+        if let p = points(a, l, total: total).last, (l.week[a.alias]?.count ?? 0) > 1 {
+            PointMark(x: .value("t", p.date), y: .value("v", p.y)).symbol { HoverDot(color: tint(a)) }
+        }
+    }
+
+    @ChartContentBuilder private func stretch(_ top: Double) -> some ChartContent {
+        if let r = drag ?? range {
+            RectangleMark(xStart: .value("from", max(r.0, start)), xEnd: .value("to", min(r.1, end)), yStart: .value("lo", 0), yEnd: .value("hi", top))
+                .foregroundStyle(DS.ink.opacity(drag == nil ? 0.06 : 0.09))
+        }
+    }
+
+    @ChartContentBuilder private func crosshair(_ h: Date, _ l: Lines, total: Bool) -> some ChartContent {
+        RuleMark(x: .value("at", h)).foregroundStyle(DS.ink.opacity(0.22)).lineStyle(StrokeStyle(lineWidth: 1))
+            .annotation(position: .top, spacing: 0, overflowResolution: .init(x: .fit(to: .chart), y: .disabled)) { tip(at: h, l) }
+        ForEach(accts.filter { !off($0) }) { a in
+            if let v = value(a, at: h, l, total: total) {
+                PointMark(x: .value("t", h), y: .value("v", v)).symbol { HoverDot(color: tint(a)) }
+            }
+        }
     }
 
     static func weeks(_ w: Double) -> String {
