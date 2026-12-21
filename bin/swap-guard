@@ -1312,14 +1312,505 @@ _usage_history_event() {
 # (week % per account, the active account, swaps). Each Mac runs the same collector
 # (sent over SSH, so a 1.11 Mac needs nothing new) and reuses spend's per-transcript
 # cache; this Mac merges the answers. Value is share of work, not % of a week.
-_insights_script() { # _insights_script <days> — the collector, a bash script on stdout
+# --- the log reader burn and insights share ----------------------------------------
+# _logsync_sh — bash on stdout, included in both collectors (they run on every Mac).
+# Each Claude Code log is read once, and after that only the lines added since (logs
+# only grow): its place, the raw records of the turn still open and the facts already
+# final are kept in cache/logs/<key>.*; a log that shrank, was replaced or no longer
+# matches what was kept is read again from the start. The results go where each read
+# looks: burn's facts (cache/burn/<key>.f7, .m) and the priced rows with the session's
+# name (cache/spend/<key>.tsv, .meta, .title, as spend writes them). The merge step
+# keeps each call once (resumed and forked sessions copy their history into new logs).
+_logsync_sh() {
+  cat <<'EOF'
+ls_init() {
+  LD="$SR/cache/logs"; mkdir -p "$LD" "$SR/cache/burn" "$SR/cache/spend" || return 1
+  LSD=$(mktemp -d "$TD/oc-ls.XXXXXX") || return 1
+  cat > "$LSD/facts.awk" <<'AWK'
+# Stitches one log's raw records (from the jq pass) into facts. A turn runs from one
+# typed prompt to the next; every call in it gets the turn's kind of work. The kind
+# rules follow codeburn's classifier (MIT, getagentseal/codeburn), with Korean words added.
+function words(s,   t) {
+  t = " " tolower(s) " "
+  gsub(/[][(){}<>.,;:!?"'`*_=+|\\\/#@$%^&~-]/, " ", t)
+  gsub(/[ \t]+/, " ", t)
+  return t
+}
+function isdebug(t)    { return t ~ / (fix|fixes|fixed|bug|bugs|error|errors|broken|failing|fails|crash|crashes|issue|debug|traceback|exception|wrong|unexpected|404|500|401|403) / || t ~ /not working|stack trace|고쳐|고치|수정해|버그|에러|오류|안 ?돼|안됨|안되|깨졌|깨져|실패/ }
+function isfeature(t)  { return t ~ / (add|create|implement|new|build|feature|introduce|setup|scaffold|generate) / || t ~ / set up | make (a|me|the) | write (a|me|the) |추가|만들|구현|생성|새로|기능/ }
+function isrefactor(t) { return t ~ / (refactor|cleanup|rename|reorganize|simplify|extract|restructure|move|migrate|split) / || t ~ / clean up |리팩|정리해|이름 ?바꿔|단순하게|옮겨|분리/ }
+function isbrain(t)    { return t ~ / (brainstorm|idea|ideas|explore|approach|strategy|design|consider|opinion|suggest|recommend) / || t ~ / what if | think about | how should | what would |아이디어|브레인|어떻게 생각|제안|추천|설계|방향/ }
+function isresearch(t) { return t ~ / (research|investigate|check|search|analyze|review|understand|explain|list|compare) / || t ~ / look into | find out | how does | what is | show me |조사|찾아|확인|분석|리뷰|검토|설명|알려|비교|검색|봐줘|살펴/ }
+function istest(t)     { return t ~ / (test|tests|pytest|vitest|jest|mocha|spec|coverage|qa) / || t ~ /테스트/ }
+function isgit(t)      { return t ~ / git (push|pull|commit|merge|rebase|checkout|branch|stash|log|diff|status|add|reset|cherry|tag) / || t ~ / (commit|push|merge|rebase|pr) / || t ~ /커밋|푸시|머지|브랜치/ }
+function isbuild(t)    { return t ~ / (deploy|docker|publish|release|install|pm2|systemctl|brew) / || t ~ / npm run (build|dev)| npm start | cargo build | make build |배포|빌드|설치|릴리스|릴리즈/ }
+function kind(   t, c, ed, rd, sh, tk, se, mc, sk, k) {
+  t = pw
+  ed = (tt["Edit"] || tt["Write"] || tt["MultiEdit"] || tt["NotebookEdit"])
+  rd = (tt["Read"] || tt["Grep"] || tt["Glob"])
+  sh = (tt["Bash"] || tt["PowerShell"] || tt["Monitor"])
+  tk = (tt["TaskCreate"] || tt["TaskUpdate"] || tt["TodoWrite"])
+  se = (tt["WebSearch"] || tt["WebFetch"] || tt["ToolSearch"])
+  mc = tt["mcp"]; sk = tt["Skill"]
+  if (ntools == 0) {
+    if (isbrain(t)) return "brainstorming"
+    if (isresearch(t)) return "exploration"
+    if (isfeature(t)) return "feature"
+    if (isdebug(t)) return "debugging"
+    return "conversation"
+  }
+  if (tt["EnterPlanMode"] || tt["ExitPlanMode"]) return "planning"
+  if (tt["Agent"] || tt["Task"] || tt["Workflow"] || tt["SendMessage"]) return "delegation"
+  if (sh && !ed) {
+    c = words(cmdtext)
+    if (istest(c)) return "testing"
+    if (isgit(c)) return "git"
+    if (isbuild(c)) return "build/deploy"
+    if (cmdtext == "") { if (istest(t)) return "testing"; if (isgit(t)) return "git"; if (isbuild(t)) return "build/deploy" }
+  }
+  if (ed) {
+    if (isrefactor(t)) return "refactoring"
+    if (isfeature(t)) return "feature"
+    if (isdebug(t)) return "debugging"
+    return "coding"
+  }
+  # Commands run without editing: only reading is exploring; the rest is running and
+  # watching things (an agent lead's day).
+  if (sh && !rd && cmdro) return "exploration"
+  if (sh && !rd) return isdebug(t) ? "debugging" : "operations"
+  if (sh || se || mc || rd) return isdebug(t) && !isresearch(t) ? "debugging" : "exploration"
+  if (tk) return "planning"
+  return "conversation"
+}
+function gitroot(c,   cmd, r) {
+  if (c in root) return root[c]
+  r = ""
+  if (c !~ /["$`\\]/) {
+    cmd = "cd \"" c "\" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null"
+    cmd | getline r; close(cmd)
+    # git answers with the real path (/private/var/...); keep the spelling the log used.
+    if (r != "" && index(c, r) != 1 && index("/private" c, r) == 1) r = substr(r, 9)
+  }
+  root[c] = r
+  return r
+}
+# The branch a repo had checked out at time t, rebuilt from its reflog (each worktree
+# keeps its own): the target of the last checkout before t; before the first checkout,
+# where it came from; with no checkouts, the current branch while the reflog covers t.
+# Claude Code records a branch only for the folder a session started in, so this fills
+# in the rest (and a session that moved into another repo). Kept as long as git keeps
+# the reflog (90 days by default).
+function loadref(r,   cmd, l, t, a, n) {
+  rn[r] = 0; rfirst[r] = 0
+  if (r ~ /["$`\\]/) return
+  cmd = "git -C \"" r "\" reflog --date=unix --format=\"%gd %gs\" 2>/dev/null"
+  while ((cmd | getline l) > 0) {
+    if (!match(l, /@\{[0-9]+\}/)) continue
+    t = substr(l, RSTART + 2, RLENGTH - 3) + 0
+    rfirst[r] = t
+    if (match(l, / checkout: moving from [^ ]+ to [^ ]+$/)) {
+      n = split(substr(l, RSTART + 23), a, " to ")
+      rn[r]++; rt[r, rn[r]] = t; rfr[r, rn[r]] = a[1]; rto[r, rn[r]] = a[2]
+    }
+  }
+  close(cmd)
+  cmd = "git -C \"" r "\" symbolic-ref --short -q HEAD 2>/dev/null"
+  l = ""; cmd | getline l; close(cmd); rcur[r] = l
+}
+function cwdkey(c) { gsub(/\/\/+/, "/", c); return c }
+function named(b) { return (b ~ /^[0-9a-f]+$/ && length(b) >= 7) ? "(detached)" : b }
+function refbranch(r, t,   i) {
+  if (!(r in rn)) loadref(r)
+  if (rfirst[r] == 0 || t < rfirst[r]) return ""
+  # newest first: the first checkout at or before t
+  for (i = 1; i <= rn[r]; i++) if (rt[r, i] <= t) return named(rto[r, i])
+  if (rn[r] > 0) return named(rfr[r, rn[r]])
+  return rcur[r]
+}
+function project(c,   r) {
+  gsub(/\/\/+/, "/", c)
+  if (c == "") return start
+  r = gitroot(c)
+  if (r != "") return r
+  if (c != home && index(c, home "/") != 1 && (c ~ /^(\/private)?\/tmp(\/|$)/ || c ~ /^(\/private)?\/var\/folders\//)) return (start ~ /^(\/private)?\/(tmp|var\/folders)(\/|$)/ ? "(temp folder)" : start)
+  if (start != "" && start != home && index(c, start "/") == 1) return start
+  return c
+}
+function flush(   n, id) {
+  if (nids == 0) { ntools = 0; split("", tt); return }
+  # The prompt's words, once per turn (every call in it is classified against them).
+  pw = words(prompt); cmdtext = ""; cmdro = 0; k = kind()
+  for (n = 1; n <= nids; n++) {
+    id = ids[n]
+    kk = k
+    if (ctl[id] != "") {
+      split("", tt); ntools = split(ctl[id], tl, " "); cmdtext = ccmd[id]; cmdro = (id in cro) ? cro[id] : 0
+      for (q = 1; q <= ntools; q++) tt[tl[q]] = 1
+      kk = kind()
+    }
+    printf "C\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\n", id, cts[id], cm[id], ci[id], c5[id], c1[id], cr[id], co[id], cs[id], cb[id], cp[id], csd[id], kk, ced[id] + 0, crt[id] + 0
+  }
+  nids = 0; ntools = 0; split("", tt); split("", ids); split("", lastedit); split("", ctl); split("", ccmd); split("", cro); lastverify = -1; step = 0
+}
+BEGIN { nids = 0; ntools = 0; lastverify = -1; step = 0; start = ""; gsub(/\/\/+/, "/", home); sub(/\/$/, "", home)
+  # A log read in parts starts each part at a typed prompt, with what the parts before
+  # it left (cin): the folder the session started in, the calls already counted (a
+  # later copy of one changes nothing, as in one pass), tool names by id, PR links.
+  if (cin != "") {
+    while ((getline l < cin) > 0) {
+      split(l, cq, "\t")
+      if (cq[1] == "S") start = cq[2]
+      else if (cq[1] == "I") { cts[cq[2]] = ""; co[cq[2]] = 1e18; cs[cq[2]] = cq[3] }
+      else if (cq[1] == "T") tool[cq[2]] = cq[3]
+      else if (cq[1] == "P") pr[cq[2]] = 1
+    }
+    close(cin)
+  }
+}
+$1 == "U" {
+  # A slash command you typed (/swap, /checkpoint) counts as using that skill.
+  if (match($4, /<command-name>\/[^<]+<\/command-name>/)) nm["skill\t" substr($4, RSTART + 15, RLENGTH - 15 - 15)]++
+  if ($4 ~ /^[ ]*</ || $4 ~ /^\[Request interrupted/ || $4 == "") next
+  flush(); prompt = $4; next
+}
+$1 == "A" {
+  id = $2; if (id == "") next
+  if (start == "" && $12 != "") { start = $12; gsub(/\/\/+/, "/", start) }
+  if (!(id in cts)) { ids[++nids] = id; cts[id] = $3; co[id] = -1 }
+  if ($9 + 0 > co[id]) {
+    cm[id] = $4; ci[id] = $5; c5[id] = $6; c1[id] = $7; cr[id] = $8; co[id] = $9; cs[id] = $10
+    cp[id] = project($12); csd[id] = ($13 == "1" || atype != "") ? ((atype != "") ? atype : "agent") : "main"
+    # The recorded branch belongs to the folder the session started in; anywhere else
+    # (or when it was not recorded) the repo's reflog says which branch was out.
+    if (!(start in sroot)) sroot[start] = gitroot(start)
+    b = ($11 == "HEAD") ? "" : $11
+    if (root[cwdkey($12)] != "" && (b == "" || root[cwdkey($12)] != sroot[start])) b = refbranch(root[cwdkey($12)], $3 + 0)
+    else if (b == "" && $12 != "" && root[cwdkey($12)] == "") b = "(not a git repo)"
+    cb[id] = b
+  }
+  next
+}
+$1 == "X" {
+  id = $2; name = $3; tool[$4] = name; ses = cs[id]; step++
+  if (name ~ /^mcp__/) { split(name, mp, "__"); tt["mcp"] = 1; nm["mcp\t" mp[2]]++; ctl[id] = ctl[id] " mcp" } else { tt[name] = 1; ctl[id] = ctl[id] " " name }
+  if (name == "Bash" || name == "Monitor") {
+    # Leading "cd somewhere &&" says nothing about the work; a call whose every command
+    # only reads (cat, grep, sed -n, git log...) is exploring, not operating.
+    shcmd = $5; while (sub(/^[ ]*cd [^;&|]*(&&|;)[ ]*/, "", shcmd)) {}
+    ccmd[id] = ccmd[id] " " shcmd
+    if (!(id in cro)) cro[id] = 1
+    if (shcmd !~ /^[ ]*(cat|ls|head|tail|grep|rg|find|wc|echo|pwd|which|jq|sed -n|stat|file|du|diff|git (status|diff|log|show|branch))( |$)/) cro[id] = 0
+  }
+  ntools++
+  if (name == "Skill" && $6 != "") nm["skill\t" $6]++
+  if ((name == "Agent" || name == "Task") && $6 != "") nm["agent\t" $6]++
+  if (name == "Read" && $5 != "") rc[ses "\t" $5]++
+  if (name == "Edit" || name == "Write" || name == "MultiEdit" || name == "NotebookEdit") {
+    ced[id]++
+    f = ($5 == "") ? "-" : $5
+    if ((f in lastedit) && lastverify > lastedit[f]) crt[id]++
+    lastedit[f] = step
+  }
+  if (name == "Bash" && $5 !~ /^[ ]*(cat|ls|head|tail|grep|rg|find|wc|echo|pwd|which|sed -n|git (status|diff|log|show))( |$)/) lastverify = step
+  next
+}
+$1 == "T" {
+  name = ($3 in tool) ? tool[$3] : "?"
+  if (name ~ /^mcp__/) { split(name, mp, "__"); name = "mcp__" mp[2] }
+  tot[name]++; if ($5 == 1) err[name]++
+  if ($4 + 0 > 20000) printf "O\t%s\t%s\t%d\n", $2, name, $4
+  if ($6 + 0 > 0) img[name] += $6
+  next
+}
+$1 == "K" { printf "K\t%s\t%s\t%s\t%s\t%s\n", $2, $3, $4, $5, $6; next }
+$1 == "P" { if (!pr[$3]++) printf "P\t%s\t%s\n", $2, $3; next }
+END {
+  flush()
+  for (x in rc) printf "R\t%s\t%d\n", x, rc[x]
+  for (x in tot) printf "E\t%s\t%d\t%d\n", x, err[x] + 0, tot[x]
+  for (x in nm) printf "N\t%s\t%d\n", x, nm[x]
+  for (x in img) printf "I\t%s\t%d\n", x, img[x]
+  # R E N I are per part (the summary adds them up); what the next part needs goes to cout.
+  if (cout != "") {
+    printf "S\t%s\n", start > cout
+    for (x in cts) printf "I\t%s\t%s\n", x, cs[x] > cout
+    for (x in tool) printf "T\t%s\t%s\n", x, tool[x] > cout
+    for (x in pr) if (pr[x]) printf "P\t%s\n", x > cout
+    close(cout)
+  }
+}
+AWK
+  cat > "$LSD/raw.jq" <<'JQ'
+def ts: (.timestamp // "") | sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch 0;
+(fromjson? // empty) | . as $l | (.sessionId // "") as $s |
+if .type == "assistant" and (.message.usage | type) == "object" then
+  .message.usage as $u | ($u.cache_creation // null) as $cc |
+  ["A", (.message.id // .requestId // ""), ts, ((.message.model // "unknown") + (if $u.speed == "fast" then ":fast" else "" end)), ($u.input_tokens // 0),
+   (if $cc != null then ($cc.ephemeral_5m_input_tokens // 0) else ($u.cache_creation_input_tokens // 0) end),
+   (if $cc != null then ($cc.ephemeral_1h_input_tokens // 0) else 0 end),
+   ($u.cache_read_input_tokens // 0), ($u.output_tokens // 0), $s, (.gitBranch // ""), (.cwd // ""),
+   (if .isSidechain == true then 1 else 0 end), ($u.speed // "standard")],
+  (.message.content[]? | select(type == "object" and .type == "tool_use")
+    | ["X", ($l.message.id // ""), (.name // ""), (.id // ""),
+       ((.input.file_path // .input.notebook_path // .input.command // "") | tostring | .[0:200]),
+       ((.input.subagent_type // .input.skill // "") | tostring)])
+elif .type == "user" then
+  if (.message.content | type) == "string" then
+    (if .isCompactSummary == true then empty else ["U", ts, $s, (.message.content | .[0:400])] end)
+  else
+    (.message.content[]? | select(type == "object") |
+      if .type == "tool_result" then ["T", $s, (.tool_use_id // ""), (if (.content | type) == "string" then (.content | length) else ([.content[]? | select(type == "object" and .type == "text") | (.text // "") | length] | add // 0) end), (if .is_error == true then 1 else 0 end), ([.content[]? | select(type == "object" and .type == "image")] | length)]
+      elif .type == "text" then ["U", ($l | ts), $s, ((.text // "") | .[0:400])]
+      else empty end)
+  end
+elif .type == "system" then ["K", ts, $s, (.compactMetadata.preTokens // 0), (.compactMetadata.postTokens // 0), (.compactMetadata.trigger // "")]
+elif .type == "pr-link" then ["P", $s, (.prUrl // "")]
+else empty end
+| map(tostring | gsub("[\t\r\n]+"; " ")) | @tsv
+JQ
+  # A session's name when it has none: the start of the first message typed (in the
+  # log's first 300 user lines).
+  cat > "$LSD/first.jq" <<'JQ'
+(fromjson? // empty)
+| select(.isMeta != true and .isSidechain != true) | .message.content
+| if type == "string" then . else ([.[]? | select(.type == "text") | .text] | first // "") end
+| select(. != "" and (startswith("<") | not) and (startswith("[Request interrupted") | not) and (startswith("This session is being continued") | not)
+  and (startswith("Another Claude session") | not) and (startswith("Caveat:") | not))
+| gsub("\\s+"; " ") | if length > 60 then .[:57] + "…" else . end
+JQ
+  cat > "$LSD/sync.pl" <<'PL'
+# sync.pl <todo> <logs dir> <burn dir> <spend dir> <programs dir> <home> <tag>: brings
+# every changed log (todo: "C<TAB>meta<TAB>path<TAB>key" lines) up to date, one log at
+# a time per Mac (whichever read gets there first does it for both). Per log, kept in
+# <logs dir>/<key>.*: s (the place, a check on the bytes before it, the session's folder
+# and names), r (raw records of the turn still open), fc (final facts), c (what the next
+# part needs), ft (the open turn's facts), rows (priced rows), fu (first message typed).
+# Anything that does not match what was kept (another file at the path, shorter, other
+# bytes before the place, a read stopped half way) is read again from the first byte.
+use strict; no warnings;
+use JSON::PP (); use Digest::MD5 ();
+my ($todo, $LD, $BD, $SD, $P, $HOME, $TAG) = @ARGV;
+my $J = JSON::PP->new->utf8->allow_nonref;
+my $lock = "";
+$SIG{TERM} = $SIG{INT} = sub { rmdir $lock if $lock ne ""; exit 1 };
+$SIG{PIPE} = "IGNORE";
+# Under 2 GB free on this disk (SWAP_LOGS_MIN_FREE_MB): nothing is written (the read answers from what is kept).
+my $minfree = (($ENV{SWAP_LOGS_MIN_FREE_MB} // "") =~ /^([0-9]+)$/ ? $1 : 2048) * 1024;
+if (open(my $df, "-|", "df", "-Pk", $LD)) { my @d = <$df>; close $df; my @f = split ' ', ($d[1] // ""); exit 0 if @f >= 4 && $f[3] =~ /^[0-9]+$/ && $f[3] < $minfree }
+sub slurp { my ($f) = @_; open(my $h, "<:raw", $f) or return undef; local $/; my $s = <$h>; close $h; defined $s ? $s : "" }
+sub spit { my ($f, $s, $m) = @_; open(my $h, ($m // ">") . ":raw", $f) or return 0; print $h $s; close $h or return 0; 1 }
+# A program with its input and output files (its errors dropped), like a shell pipe.
+sub run { my ($in, $out, $app, @cmd) = @_;
+  my $pid = fork; return 255 unless defined $pid;
+  if (!$pid) { open(STDIN, "<", $in) or exit 127; open(STDOUT, $app ? ">>" : ">", $out) or exit 127; open(STDERR, ">", "/dev/null"); exec { $cmd[0] } @cmd; exit 127 }
+  waitpid($pid, 0); return $? >> 8 }
+# A JSON string as jq -r prints it, tabs and line breaks as one space ("" when not one).
+sub dec { my ($lit) = @_; return "" if $lit eq ""; my $v = eval { $J->decode($lit) };
+  return "" if !defined $v || ref $v; utf8::encode($v); $v =~ s/[\t\r\n]+/ /g; $v }
+sub take { my ($lk) = @_;
+  for my $i (0 .. 60) { if (mkdir $lk) { $lock = $lk; return 1 }
+    my @s = stat($lk); if (@s && time - $s[9] > 600) { rmdir $lk; next } sleep 1 }
+  return 0 }
+my @ALL = qw(s r fc ft rows c fu dirty n nr u cm fq);
+# A log not written for 3 days is unlikely to grow again: its place is let go (read
+# from the start if it ever does), as is what a read stopped half way left.
+if (opendir(my $dh, $LD)) {
+  for my $e (readdir $dh) {
+    next unless $e =~ /^([0-9a-f]+)\.(s|rows)$/; my $k = "$LD/$1";
+    next if -d "$k.lk" || ($2 eq "s" ? -M "$LD/$e" <= 3 : (-e "$k.s" || -M "$LD/$e" <= 1));
+    unlink map { "$k.$_" } @ALL;
+  }
+  closedir $dh;
+}
+sub one {
+  my ($meta, $f, $key) = @_; my $p = "$LD/$key";
+  my @st = stat($f) or return 0;
+  my ($ino, $size) = ($st[1], $st[7]);
+  my %s = (off => 0, tail => "", uc => 0, cwd => "", ct => "", ai => "");
+  my $ok = 0;
+  if (!-e "$p.dirty" && -e "$p.r" && -e "$p.fc" && -e "$p.ft" && -e "$p.rows" && open(my $sh, "<:raw", "$p.s")) {
+    my @l = <$sh>; close $sh; chomp @l;
+    my @h = split /\t/, ($l[0] // ""), -1;
+    if (@l >= 4 && $h[0] eq "v1" && $h[1] eq $ino && $h[2] =~ /^[0-9]+$/ && $h[2] <= $size && ($h[4] // "") =~ /^[0-9]+$/) {
+      @s{qw(off tail uc cwd ct ai)} = ($h[2], $h[3], $h[4], $l[1], $l[2], $l[3]);
+      $ok = 1;
+      if ($s{off} > 0) {
+        my ($n, $sum) = split /:/, $s{tail}, 2; my $b = "";
+        if ($n =~ /^[0-9]+$/ && $n > 0 && $n <= $s{off} && open(my $g, "<:raw", $f)) { seek($g, $s{off} - $n, 0); read($g, $b, $n); close $g }
+        $ok = 0 unless $n =~ /^[0-9]+$/ && $n > 0 && length($b) == $n && Digest::MD5::md5_hex($b) eq ($sum // "");
+      }
+    }
+  }
+  unless ($ok) {
+    %s = (off => 0, tail => "", uc => 0, cwd => "", ct => "", ai => "");
+    for my $x (qw(r fc ft rows)) { spit("$p.$x", "") or return 0 }
+    unlink "$p.c", "$p.fu";
+  }
+  spit("$p.dirty", "") or return 0;
+  # The complete lines past the place: the ones facts are made from, the session's
+  # folder (the first named), the name given with /rename (the last), Claude Code's own
+  # title (the first), and the first user lines for a name when the log has neither.
+  open(my $g, "<:raw", $f) or return 0; seek($g, $s{off}, 0) or return 0;
+  # The lines facts are made from go straight to jq (never to disk: a log can be GBs).
+  my $jp = open(my $n, "|-"); return 0 unless defined $jp;
+  if (!$jp) { open(STDOUT, ">", "$p.nr") or exit 127; open(STDERR, ">", "/dev/null"); exec { "jq" } "jq", "-R", "-r", "-f", "$P/raw.jq"; exit 127 }
+  binmode $n; open(my $u, ">:raw", "$p.u") or return 0;
+  my $wu = (!-e "$p.fu" && $s{uc} < 300); my $new = 0;
+  while (defined(my $l = <$g>)) {
+    last if substr($l, -1) ne "\n";   # a line still being written is read next time
+    $s{off} += length($l);
+    if ($l =~ /"type":"(?:assistant|user|pr-link)"|"subtype":"compact_boundary"/) { print $n $l; $new = 1 }
+    $s{cwd} = "=" . $1 if $s{cwd} eq "" && $l =~ /"cwd":"([^"]*)"/;
+    if (index($l, '"customTitle":"') >= 0) { $s{ct} = $1 while $l =~ /"customTitle":("(?:[^"\\]|\\.)*")/g }
+    $s{ai} = $1 if $s{ai} eq "" && $l =~ /"aiTitle":("(?:[^"\\]|\\.)*")/;
+    if ($wu && $s{uc} < 300 && ($s{ai} eq "" || $s{ai} eq '""') && index($l, '"type":"user"') >= 0) { print $u $l; $s{uc}++ }
+  }
+  close $n; close $u or return 0;   # (jq's own exit status is not checked, as in a pipe)
+  $s{tail} = "";
+  # The check on the bytes before the place: the last 4 KB (a whole line, as a rule).
+  if ($s{off} > 0) { my $k = $s{off} < 4096 ? $s{off} : 4096; my $b = ""; seek($g, $s{off} - $k, 0); read($g, $b, $k); $s{tail} = "$k:" . Digest::MD5::md5_hex($b) }
+  close $g;
+  if ($new) {
+    # A subagent's log: its agent type is in the meta file beside it.
+    my $at = "";
+    if ($f =~ m{/subagents/}) {
+      (my $mf = $f) =~ s/\.jsonl$/.meta.json/;
+      my $mj = slurp($mf); my $v = defined $mj ? eval { $J->decode($mj) } : undef;
+      my $x = (ref $v eq "HASH") ? $v->{agentType} : undef;
+      $at = "$x" if defined $x && !ref $x;
+      $at = "agent" if $at eq "";
+    }
+    # Each new record: a priced row for assistant calls; the last prompt typed starts
+    # the turn still open, and everything before it is final.
+    open(my $nr, "<:raw", "$p.nr") or return 0; open(my $rw, ">>:raw", "$p.rows") or return 0;
+    my (@lines, $b);
+    while (my $r = <$nr>) {
+      $lines[@lines] = $r;
+      chomp(my $c = $r); my @x = split /\t/, $c, -1;
+      if ($x[0] eq "A") { my $m = $x[3]; $m =~ s/:fast$// if ($x[13] // "") eq "fast"; print $rw join("\t", $x[1], $x[2], $m, @x[4 .. 8], $x[13] // "", $x[9]), "\n" }
+      elsif ($x[0] eq "U" && ($x[3] // "") ne "" && $x[3] !~ /^[ ]*</ && $x[3] !~ /^\[Request interrupted/) { $b = $#lines }
+    }
+    close $nr; close $rw or return 0;
+    my @fa = ("awk", "-F", "\t", "-v", "home=$HOME", "-v", "atype=$at", "-v", "cin=$p.c");
+    if (defined $b && ($b > 0 || -s "$p.r")) {
+      spit("$p.cm", (slurp("$p.r") // "") . join("", @lines[0 .. $b - 1])) or return 0;
+      run("$p.cm", "$p.fc", 1, @fa, "-v", "cout=$p.c.new", "-f", "$P/facts.awk") == 0 or return 0;
+      rename("$p.c.new", "$p.c") or return 0;
+      spit("$p.r", join("", @lines[$b .. $#lines])) or return 0;
+    } else {
+      spit("$p.r", join("", @lines), ">>") or return 0;
+    }
+    run("$p.r", "$p.ft", 0, @fa, "-f", "$P/facts.awk") == 0 or return 0;
+  }
+  # Name: the one given with /rename (last wins), else Claude Code's own title, else
+  # the start of the first message typed (looked for only while the log has neither).
+  my $t = dec($s{ct}); $t = dec($s{ai}) if $t eq "";
+  if ($t eq "" && -s "$p.u" && !-e "$p.fu") {
+    run("$p.u", "$p.fq", 0, "jq", "-R", "-r", "-f", "$P/first.jq");
+    my ($fu) = split /\n/, (slurp("$p.fq") // ""); $fu //= "";
+    spit("$p.fu", "$fu\n") or return 0 if $fu ne "";
+  }
+  if ($t eq "") { my $fu = slurp("$p.fu"); if (defined $fu) { $fu =~ s/\n+\z//; $t = $fu } }
+  # Where each read looks (written whole, then moved into place).
+  spit("$BD/$key.f7.tmp.$TAG", (slurp("$p.fc") // "") . (slurp("$p.ft") // "")) && rename("$BD/$key.f7.tmp.$TAG", "$BD/$key.f7") && spit("$BD/$key.m", "$meta\n") or return 0;
+  spit("$SD/$key.tsv.tmp.$TAG", slurp("$p.rows") // "") && rename("$SD/$key.tsv.tmp.$TAG", "$SD/$key.tsv") && spit("$SD/$key.meta", "$meta\n") or return 0;
+  unlink "$SD/$key.title";
+  if (-s "$p.rows") {
+    my $c = $s{cwd}; $c =~ s/^=//;
+    if ($c eq $HOME) { $c = "~" } elsif (index($c, "$HOME/") == 0) { $c = "~" . substr($c, length $HOME) }
+    (my $line = "$c\t$t\n") =~ s/\r//g;
+    spit("$SD/$key.title", $line) or return 0;
+  }
+  spit("$p.s.new", join("\t", "v1", $ino, $s{off}, $s{tail}, $s{uc}) . "\n$s{cwd}\n$s{ct}\n$s{ai}\n") && rename("$p.s.new", "$p.s") or return 0;
+  unlink "$p.dirty", "$p.n", "$p.nr", "$p.u", "$p.cm", "$p.fq";
+  return 1;
+}
+open(my $th, "<", $todo) or exit 3;
+while (my $l = <$th>) {
+  chomp $l; my @x = split /\t/, $l, -1;
+  next unless @x >= 4 && $x[0] eq "C" && $x[3] =~ /^[0-9a-f]+$/;
+  next unless take("$LD/$x[3].lk");
+  one($x[1], $x[2], $x[3]);
+  rmdir $lock; $lock = "";
+}
+close $th;
+exit 0;
+PL
+  cat > "$LSD/merge.pl" <<'PL'
+# merge.pl burn <dir> <start>, or merge.pl ins <dir> <start> <info>: every log's kept
+# results in one pass (keys on stdin), each call once and as the summary step would
+# have kept it. burn: every fact but calls as is, then each call in range in the order
+# first seen, the copy with the most output (the first of equals). ins: each call's
+# earliest row in sorted order and, when another copy has more output, the first of
+# those; the session and name of every log to <info>.
+use strict; no warnings;
+my ($mode, $dir, $start, $info) = @ARGV;
+my (%o, %w, @ord);
+if ($mode eq "burn") {
+  while (my $k = <STDIN>) {
+    chomp $k; open(my $h, "<", "$dir/$k.f7") or next;
+    while (my $l = <$h>) {
+      if (substr($l, 0, 2) ne "C\t") { print $l; next }
+      my (undef, $id, $ts, $m, undef, undef, undef, undef, $out) = split /\t/, $l, 10;
+      next unless $ts >= $start && $m ne "<synthetic>";
+      if (!exists $o{$id}) { $ord[@ord] = $id; $o{$id} = $out; $w{$id} = $l }
+      elsif ($out > $o{$id}) { $o{$id} = $out; $w{$id} = $l }
+    }
+    close $h;
+  }
+  print $w{$_} for @ord;
+  exit 0;
+}
+open(my $inf, ">>", $info) or exit 3;
+my (%mt, %ml, %bt, %bl);
+while (my $k = <STDIN>) {
+  chomp $k; open(my $h, "<", "$dir/$k.tsv") or next;
+  my $sid = "";
+  while (my $l = <$h>) {
+    chomp $l;
+    my @c = split /\t/, $l, -1;
+    $sid = $c[9] // "" if $sid eq "";
+    my ($id, $ts, $out) = ($c[0], $c[1], $c[7]);
+    next unless $ts >= $start && $id ne "";
+    if (!exists $ml{$id}) { $ord[@ord] = $id; ($mt{$id}, $ml{$id}, $o{$id}, $bt{$id}, $bl{$id}) = ($ts, $l, $out, $ts, $l); next }
+    ($mt{$id}, $ml{$id}) = ($ts, $l) if $ts < $mt{$id} || ($ts == $mt{$id} && $l lt $ml{$id});
+    ($o{$id}, $bt{$id}, $bl{$id}) = ($out, $ts, $l)
+      if $out > $o{$id} || ($out == $o{$id} && ($ts < $bt{$id} || ($ts == $bt{$id} && $l lt $bl{$id})));
+  }
+  close $h;
+  if ($sid ne "" && open(my $f, "<", "$dir/$k.title")) { my $tl = <$f>; close $f; if (defined $tl) { chomp $tl; print $inf "S\t$sid\t$tl\n" } }
+}
+for my $id (@ord) { print "$ml{$id}\n"; print "$bl{$id}\n" if $bl{$id} ne $ml{$id} }
+close $inf;
+exit 0;
+PL
+}
+# ls_sync <todo>: brings every changed log ("C<TAB>meta<TAB>path<TAB>key" lines) up to date.
+ls_sync() { perl "$LSD/sync.pl" "$1" "$LD" "$BD" "$SD" "$LSD" "$HOME" "$$"; }
+EOF
+}
+
+_insights_script() { # _insights_script <days> [force 0|1] [tick] — the collector, a bash script on stdout
   printf 'DAYS=%s\n' "$1"
+  printf 'FORCE=%s\n' "$([ "${2:-0}" = 1 ] && echo 1 || echo 0)"
+  printf 'TICK=%s\n' "$([ "${3:-}" = tick ] && echo 1 || echo 0)"
   printf 'PRICE_AWK=%q\n' "$SPEND_PRICE_AWK"
   local lw="${SWAP_INSIGHTS_LOCK_WAIT:-900}"; case "$lw" in ''|*[!0-9]*) lw=900;; esac
   printf 'LW=%s\n' "$lw"
+  _logsync_sh
   cat <<'EOF'
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-SR="$HOME/.claude-swap-backup"; SD="$SR/cache/spend"; mkdir -p "$SD" || exit 1
+SR="$HOME/.claude-swap-backup"; SD="$SR/cache/spend"; BD="$SR/cache/burn"; mkdir -p "$SD" || exit 1
+# As burn does: this Mac's last read (OWN) is sent as is while it is under 10 minutes
+# old; FORCE=1 (insights --fresh, and the tick that keeps OWN fresh) reads again; a
+# request (not the tick) leaves a stamp, so the tick knows insights is in use.
+OWN="$SR/cache/insights-own.$DAYS.raw"
+[ "$TICK" = 1 ] || date +%s > "$SR/cache/insights-wanted.$DAYS" 2>/dev/null
+own_fresh() {
+  [ "$FORCE" != 1 ] && [ -f "$OWN" ] && [ "$(tail -n 1 "$OWN" 2>/dev/null)" = END ] &&
+    [ $(( $(date +%s) - $(stat -f %m "$OWN" 2>/dev/null || echo 0) )) -lt 600 ]
+}
+own_fresh && { cat "$OWN"; exit 0; }
 # A read cut off at the deadline (the SSH link closes) keeps going here until every
 # log is priced and saved, so the next read is quick; only the answer is lost. One
 # read at a time per Mac: a second one waits for the first (then finds it all saved).
@@ -1333,9 +1824,11 @@ done
 # Still held after LW seconds (15 minutes): another read is running; leave it alone (this Mac
 # then shows as not answering, and the next read finds that one's work saved).
 [ "$got" = 1 ] || exit 1
+# A read that finished while this one waited for the lock is as good as a new one.
+own_fresh && { rmdir "$LK" 2>/dev/null; cat "$OWN"; exit 0; }
 # Stopped at the deadline (this Mac's own read gets SIGTERM): clean up on the way out.
-rows=""; sw=""; info=""; list=""; todo=""; keys=""
-trap 'rm -f ${rows:+"$rows"} ${sw:+"$sw"} ${info:+"$info"} ${list:+"$list"} ${todo:+"$todo" "$todo.n"} ${keys:+"$keys"} "$SD"/*.tsv.tmp.$$ 2>/dev/null; rmdir "$LK" 2>/dev/null' EXIT
+rows=""; sw=""; info=""; list=""; todo=""; keys=""; LSD=""
+trap 'rm -f ${rows:+"$rows"} ${sw:+"$sw"} ${info:+"$info"} ${list:+"$list"} ${todo:+"$todo" "$todo.n"} ${keys:+"$keys"} "$SD"/*.tsv.tmp.$$ "$BD"/*.f7.tmp.$$ "$OWN.tmp.$$" 2>/dev/null; rm -rf ${LSD:+"$LSD"}; rmdir "$LK" 2>/dev/null' EXIT
 trap 'exit 1' TERM INT
 now=$(date +%s); start=$(( now - DAYS * 86400 ))
 TD="${TMPDIR:-/tmp}"; rows=$(mktemp "$TD/oc-ins.XXXXXX") || exit 1; sw=$(mktemp "$TD/oc-ins.XXXXXX") || exit 1; info=$(mktemp "$TD/oc-ins.XXXXXX") || exit 1
@@ -1345,6 +1838,7 @@ TD="${TMPDIR:-/tmp}"; rows=$(mktemp "$TD/oc-ins.XXXXXX") || exit 1; sw=$(mktemp 
 # no program is started per unchanged log (a Mac can have ten thousand of them).
 IDX="$SD/index.tsv"; touch "$IDX"
 list=$(mktemp "$TD/oc-ins.XXXXXX") || exit 1; todo=$(mktemp "$TD/oc-ins.XXXXXX") || exit 1; keys=$(mktemp "$TD/oc-ins.XXXXXX") || exit 1
+ls_init || exit 1
 find "$HOME/.claude/projects" -name '*.jsonl' -type f -mtime "-$((DAYS + 1))" -exec stat -f '%m %z%t%N' {} + 2>/dev/null > "$list"
 awk -F '\t' -v sd="$SD" '
   FILENAME == ARGV[1] { k[$1] = $2; next }
@@ -1353,57 +1847,27 @@ awk -F '\t' -v sd="$SD" '
     key = k[p]; cur = ""; f = sd "/" key ".meta"
     if ((getline cur < f) <= 0) cur = ""; close(f)
     t = sd "/" key ".tsv"; n = sd "/" key ".title"
-    if (cur != m || (getline x < t) < 0 || (getline y < n) < 0) print "C\t" m "\t" p "\t" key
+    # A log with no priced rows has no name file; that alone is no change.
+    r = (getline x < t)
+    if (cur != m || r < 0 || (r > 0 && (getline y < n) < 0)) print "C\t" m "\t" p "\t" key
     else print "K\t" m "\t" p "\t" key
     close(t); close(n) }' "$IDX" "$list" > "$todo"
 # New logs: hash once, remember.
 grep '^N' "$todo" | while IFS="$(printf '\t')" read -r _ meta f; do
   key=$(printf '%s' "$f" | /usr/bin/shasum | cut -c1-20)
   [ -n "$key" ] && printf '%s\t%s\n' "$f" "$key" >> "$IDX"
-  if [ "$meta" = "$(cat "$SD/$key.meta" 2>/dev/null)" ] && [ -f "$SD/$key.tsv" ] && [ -f "$SD/$key.title" ]; then
+  if [ "$meta" = "$(cat "$SD/$key.meta" 2>/dev/null)" ] && [ -f "$SD/$key.tsv" ] && { [ -f "$SD/$key.title" ] || [ ! -s "$SD/$key.tsv" ]; }; then
     printf 'K\t%s\t%s\t%s\n' "$meta" "$f" "$key"
   else
     printf 'C\t%s\t%s\t%s\n' "$meta" "$f" "$key"
   fi
 done > "$todo.n"
 grep -v '^N' "$todo" >> "$todo.n"; mv "$todo.n" "$todo"
-# Changed or new logs: price them again and read their name.
-grep '^C' "$todo" | while IFS="$(printf '\t')" read -r _ meta f key; do
-    /usr/bin/grep -h '"output_tokens"' "$f" 2>/dev/null | jq -R -r '
-      (fromjson? // empty) | select(.type == "assistant" and (.message.usage | type) == "object")
-      | .message.usage as $u | ($u.cache_creation // null) as $cc
-      | [ (.message.id // .requestId // ""), ((.timestamp // "") | sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch 0),
-          (.message.model // "unknown"), ($u.input_tokens // 0),
-          (if $cc != null then ($cc.ephemeral_5m_input_tokens // 0) else ($u.cache_creation_input_tokens // 0) end),
-          (if $cc != null then ($cc.ephemeral_1h_input_tokens // 0) else 0 end),
-          ($u.cache_read_input_tokens // 0), ($u.output_tokens // 0), ($u.speed // "standard"), (.sessionId // "") ] | @tsv' \
-      > "$SD/$key.tsv.tmp.$$" 2>/dev/null && mv "$SD/$key.tsv.tmp.$$" "$SD/$key.tsv" && printf '%s\n' "$meta" > "$SD/$key.meta"
-    rm -f "${SD:?}/${key:?}.tsv.tmp.$$" "${SD:?}/${key:?}.title"
-  if [ -s "$SD/$key.tsv" ]; then
-    c=$(/usr/bin/grep -m1 -o '"cwd":"[^"]*"' "$f" 2>/dev/null | head -n 1 | sed 's/^"cwd":"//; s/"$//')
-    # Name: the one given with /rename (last wins), else Claude Code's own title,
-    # else the start of the first message the user typed.
-    t=$(/usr/bin/grep -oE '"customTitle":"([^"\\]|\\.)*"' "$f" 2>/dev/null | tail -n 1 | sed 's/^"customTitle"://' | jq -r 'gsub("[\t\r\n]+"; " ")' 2>/dev/null)
-    [ -n "$t" ] || t=$(/usr/bin/grep -m1 -oE '"aiTitle":"([^"\\]|\\.)*"' "$f" 2>/dev/null | head -n 1 | sed 's/^"aiTitle"://' | jq -r 'gsub("[\t\r\n]+"; " ")' 2>/dev/null)
-    [ -n "$t" ] || t=$(/usr/bin/grep -m300 '"type":"user"' "$f" 2>/dev/null | jq -R -r '(fromjson? // empty)
-        | select(.isMeta != true and .isSidechain != true) | .message.content
-        | if type == "string" then . else ([.[]? | select(.type == "text") | .text] | first // "") end
-        | select(. != "" and (startswith("<") | not) and (startswith("[Request interrupted") | not) and (startswith("This session is being continued") | not)
-          and (startswith("Another Claude session") | not) and (startswith("Caveat:") | not))
-        | gsub("\\s+"; " ") | if length > 60 then .[:57] + "…" else . end' 2>/dev/null | head -n 1)
-    case "$c" in "$HOME") c="~";; "$HOME"/*) c="~${c#"$HOME"}";; esac
-    printf '%s\t%s\n' "$c" "$t" | tr -d '\r' > "$SD/$key.title"
-  fi
-done
+# Changed or new logs: read what was added, price it, name the session (the shared reader).
+ls_sync "$todo"
 cut -f4 "$todo" > "$keys"
-# Every log in range, in one pass: its rows, and its session with folder and title.
-awk -v sd="$SD" -v info="$info" '
-  { key = $0; t = sd "/" key ".tsv"; sid = ""
-    while ((getline l < t) > 0) { print l; if (sid == "") { n = split(l, c, "\t"); sid = c[10] } }
-    close(t)
-    if (sid != "") { f = sd "/" key ".title"
-      if ((getline tl < f) > 0) print "S\t" sid "\t" tl > info
-      close(f) } }' "$keys" > "$rows"
+# Every log in range, in one pass: its rows (each call once), and its session with folder and title.
+perl "$LSD/merge.pl" ins "$SD" "$start" "$info" < "$keys" > "$rows"
 # Sessions still open go by the name Claude Code shows for them now.
 for j in "$HOME"/.claude/sessions/*.json; do
   [ -f "$j" ] || continue
@@ -1429,6 +1893,8 @@ if [ -n "$first" ]; then
   em=$(jq -r --arg n "$first" '.accounts[$n].email // empty' "$SR/sequence.json" 2>/dev/null)
   [ -n "$em" ] && { printf '0 %s\n' "$em"; cat "$sw"; } > "$sw.0" && mv "$sw.0" "$sw"
 fi
+# The answer, kept as this Mac's read (OWN) and sent.
+{
 printf 'M\t%s\n' "$(scutil --get LocalHostName 2>/dev/null || hostname -s)"
 printf 'T\t%s\n' "$now"
 sort -t "$(printf '\t')" -k2,2n "$rows" | awk -F '\t' -v start="$start" -v swf="$sw" "$PRICE_AWK"'
@@ -1604,6 +2070,7 @@ for (account, identity, minutes, t), pct in readings.items():
     print("Q", json.dumps(dict(account=account, identity=identity, minutes=minutes, t=t, pct=pct)), sep="\t")
 PYQUOTA
 echo 'END'
+} > "$OWN.tmp.$$" && mv "$OWN.tmp.$$" "$OWN" && cat "$OWN"
 EOF
 }
 
@@ -1616,9 +2083,10 @@ _burn_script() { # _burn_script <days> [force 0|1] [tick] — the burn collector
   printf 'PRICE_AWK=%q\n' "$SPEND_PRICE_AWK"
   local lw="${SWAP_INSIGHTS_LOCK_WAIT:-900}"; case "$lw" in ''|*[!0-9]*) lw=900;; esac
   printf 'LW=%s\n' "$lw"
+  _logsync_sh
   cat <<'EOF'
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-SR="$HOME/.claude-swap-backup"; BD="$SR/cache/burn"; mkdir -p "$BD" || exit 1
+SR="$HOME/.claude-swap-backup"; BD="$SR/cache/burn"; SD="$SR/cache/spend"; mkdir -p "$BD" || exit 1
 # This Mac's last read (OWN) is sent as is while it is under 10 minutes old; FORCE=1
 # (burn --fresh, and the tick that keeps OWN fresh) reads the logs again. A request
 # (not the tick) leaves a stamp, so the tick knows Burn is in use and which range.
@@ -1643,205 +2111,14 @@ done
 own_fresh && { rmdir "$LK" 2>/dev/null; cat "$OWN"; exit 0; }
 # Facts from older versions (.f6 stays while another Mac's older kit may still read it).
 rm -f "$BD"/*.f1 "$BD"/*.f2 "$BD"/*.f3 "$BD"/*.f4 "$BD"/*.f5 2>/dev/null
-list=""; todo=""; sf=""; fa=""; ba=""; out=""
-trap 'rm -f ${list:+"$list"} ${todo:+"$todo" "$todo.n"} ${sf:+"$sf"} ${fa:+"$fa"} ${ba:+"$ba"} ${out:+"$out"} "$BD"/*.f7.tmp.$$ "$OWN.tmp.$$" 2>/dev/null; rmdir "$LK" 2>/dev/null' EXIT
+list=""; todo=""; sf=""; ba=""; out=""; LSD=""
+trap 'rm -f ${list:+"$list"} ${todo:+"$todo" "$todo.n"} ${sf:+"$sf"} ${ba:+"$ba"} ${out:+"$out"} "$BD"/*.f7.tmp.$$ "$SD"/*.tsv.tmp.$$ "$OWN.tmp.$$" 2>/dev/null; rm -rf ${LSD:+"$LSD"}; rmdir "$LK" 2>/dev/null' EXIT
 trap 'exit 1' TERM INT
 now=$(date +%s); start=$(( now - DAYS * 86400 ))
 TD="${TMPDIR:-/tmp}"
 list=$(mktemp "$TD/oc-burn.XXXXXX") || exit 1; todo=$(mktemp "$TD/oc-burn.XXXXXX") || exit 1; sf=$(mktemp "$TD/oc-burn.XXXXXX") || exit 1
-fa=$(mktemp "$TD/oc-burn.XXXXXX") || exit 1; ba=$(mktemp "$TD/oc-burn.XXXXXX") || exit 1; out=$(mktemp "$TD/oc-burn.XXXXXX") || exit 1
-cat > "$fa" <<'AWK'
-# Stitches one log's raw records (from the jq pass) into facts. A turn runs from one
-# typed prompt to the next; every call in it gets the turn's kind of work. The kind
-# rules follow codeburn's classifier (MIT, getagentseal/codeburn), with Korean words added.
-function words(s,   t) {
-  t = " " tolower(s) " "
-  gsub(/[][(){}<>.,;:!?"'`*_=+|\\\/#@$%^&~-]/, " ", t)
-  gsub(/[ \t]+/, " ", t)
-  return t
-}
-function has(t, re) { return t ~ (" (" re ") ") }
-function isdebug(t)    { return has(t, "fix|fixes|fixed|bug|bugs|error|errors|broken|failing|fails|crash|crashes|issue|debug|traceback|exception|wrong|unexpected|404|500|401|403") || t ~ /not working|stack trace|고쳐|고치|수정해|버그|에러|오류|안 ?돼|안됨|안되|깨졌|깨져|실패/ }
-function isfeature(t)  { return has(t, "add|create|implement|new|build|feature|introduce|setup|scaffold|generate") || t ~ / set up | make (a|me|the) | write (a|me|the) |추가|만들|구현|생성|새로|기능/ }
-function isrefactor(t) { return has(t, "refactor|cleanup|rename|reorganize|simplify|extract|restructure|move|migrate|split") || t ~ / clean up |리팩|정리해|이름 ?바꿔|단순하게|옮겨|분리/ }
-function isbrain(t)    { return has(t, "brainstorm|idea|ideas|explore|approach|strategy|design|consider|opinion|suggest|recommend") || t ~ / what if | think about | how should | what would |아이디어|브레인|어떻게 생각|제안|추천|설계|방향/ }
-function isresearch(t) { return has(t, "research|investigate|check|search|analyze|review|understand|explain|list|compare") || t ~ / look into | find out | how does | what is | show me |조사|찾아|확인|분석|리뷰|검토|설명|알려|비교|검색|봐줘|살펴/ }
-function istest(t)     { return has(t, "test|tests|pytest|vitest|jest|mocha|spec|coverage|qa") || t ~ /테스트/ }
-function isgit(t)      { return t ~ / git (push|pull|commit|merge|rebase|checkout|branch|stash|log|diff|status|add|reset|cherry|tag) / || has(t, "commit|push|merge|rebase|pr") || t ~ /커밋|푸시|머지|브랜치/ }
-function isbuild(t)    { return has(t, "deploy|docker|publish|release|install|pm2|systemctl|brew") || t ~ / npm run (build|dev)| npm start | cargo build | make build |배포|빌드|설치|릴리스|릴리즈/ }
-function kind(   t, c, ed, rd, sh, tk, se, mc, sk, k) {
-  t = words(prompt)
-  ed = (tt["Edit"] || tt["Write"] || tt["MultiEdit"] || tt["NotebookEdit"])
-  rd = (tt["Read"] || tt["Grep"] || tt["Glob"])
-  sh = (tt["Bash"] || tt["PowerShell"] || tt["Monitor"])
-  tk = (tt["TaskCreate"] || tt["TaskUpdate"] || tt["TodoWrite"])
-  se = (tt["WebSearch"] || tt["WebFetch"] || tt["ToolSearch"])
-  mc = tt["mcp"]; sk = tt["Skill"]
-  if (ntools == 0) {
-    if (isbrain(t)) return "brainstorming"
-    if (isresearch(t)) return "exploration"
-    if (isfeature(t)) return "feature"
-    if (isdebug(t)) return "debugging"
-    return "conversation"
-  }
-  if (tt["EnterPlanMode"] || tt["ExitPlanMode"]) return "planning"
-  if (tt["Agent"] || tt["Task"] || tt["Workflow"] || tt["SendMessage"]) return "delegation"
-  if (sh && !ed) {
-    c = words(cmdtext)
-    if (istest(c)) return "testing"
-    if (isgit(c)) return "git"
-    if (isbuild(c)) return "build/deploy"
-    if (cmdtext == "") { if (istest(t)) return "testing"; if (isgit(t)) return "git"; if (isbuild(t)) return "build/deploy" }
-  }
-  if (ed) {
-    if (isrefactor(t)) return "refactoring"
-    if (isfeature(t)) return "feature"
-    if (isdebug(t)) return "debugging"
-    return "coding"
-  }
-  # Commands run without editing: only reading is exploring; the rest is running and
-  # watching things (an agent lead's day).
-  if (sh && !rd && cmdro) return "exploration"
-  if (sh && !rd) return isdebug(t) ? "debugging" : "operations"
-  if (sh || se || mc || rd) return isdebug(t) && !isresearch(t) ? "debugging" : "exploration"
-  if (tk) return "planning"
-  return "conversation"
-}
-function gitroot(c,   cmd, r) {
-  if (c in root) return root[c]
-  r = ""
-  if (c !~ /["$`\\]/) {
-    cmd = "cd \"" c "\" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null"
-    cmd | getline r; close(cmd)
-    # git answers with the real path (/private/var/...); keep the spelling the log used.
-    if (r != "" && index(c, r) != 1 && index("/private" c, r) == 1) r = substr(r, 9)
-  }
-  root[c] = r
-  return r
-}
-# The branch a repo had checked out at time t, rebuilt from its reflog (each worktree
-# keeps its own): the target of the last checkout before t; before the first checkout,
-# where it came from; with no checkouts, the current branch while the reflog covers t.
-# Claude Code records a branch only for the folder a session started in, so this fills
-# in the rest (and a session that moved into another repo). Kept as long as git keeps
-# the reflog (90 days by default).
-function loadref(r,   cmd, l, t, a, n) {
-  rn[r] = 0; rfirst[r] = 0
-  if (r ~ /["$`\\]/) return
-  cmd = "git -C \"" r "\" reflog --date=unix --format=\"%gd %gs\" 2>/dev/null"
-  while ((cmd | getline l) > 0) {
-    if (!match(l, /@\{[0-9]+\}/)) continue
-    t = substr(l, RSTART + 2, RLENGTH - 3) + 0
-    rfirst[r] = t
-    if (match(l, / checkout: moving from [^ ]+ to [^ ]+$/)) {
-      n = split(substr(l, RSTART + 23), a, " to ")
-      rn[r]++; rt[r, rn[r]] = t; rfr[r, rn[r]] = a[1]; rto[r, rn[r]] = a[2]
-    }
-  }
-  close(cmd)
-  cmd = "git -C \"" r "\" symbolic-ref --short -q HEAD 2>/dev/null"
-  l = ""; cmd | getline l; close(cmd); rcur[r] = l
-}
-function cwdkey(c) { gsub(/\/\/+/, "/", c); return c }
-function named(b) { return (b ~ /^[0-9a-f]+$/ && length(b) >= 7) ? "(detached)" : b }
-function refbranch(r, t,   i) {
-  if (!(r in rn)) loadref(r)
-  if (rfirst[r] == 0 || t < rfirst[r]) return ""
-  # newest first: the first checkout at or before t
-  for (i = 1; i <= rn[r]; i++) if (rt[r, i] <= t) return named(rto[r, i])
-  if (rn[r] > 0) return named(rfr[r, rn[r]])
-  return rcur[r]
-}
-function project(c,   r) {
-  gsub(/\/\/+/, "/", c)
-  if (c == "") return start
-  r = gitroot(c)
-  if (r != "") return r
-  if (c != home && index(c, home "/") != 1 && (c ~ /^(\/private)?\/tmp(\/|$)/ || c ~ /^(\/private)?\/var\/folders\//)) return (start ~ /^(\/private)?\/(tmp|var\/folders)(\/|$)/ ? "(temp folder)" : start)
-  if (start != "" && start != home && index(c, start "/") == 1) return start
-  return c
-}
-function flush(   n, id) {
-  if (nids == 0) { ntools = 0; split("", tt); return }
-  cmdtext = ""; cmdro = 0; k = kind()
-  for (n = 1; n <= nids; n++) {
-    id = ids[n]
-    kk = k
-    if (ctl[id] != "") {
-      split("", tt); ntools = split(ctl[id], tl, " "); cmdtext = ccmd[id]; cmdro = (id in cro) ? cro[id] : 0
-      for (q = 1; q <= ntools; q++) tt[tl[q]] = 1
-      kk = kind()
-    }
-    printf "C\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\n", id, cts[id], cm[id], ci[id], c5[id], c1[id], cr[id], co[id], cs[id], cb[id], cp[id], csd[id], kk, ced[id] + 0, crt[id] + 0
-  }
-  nids = 0; ntools = 0; split("", tt); split("", ids); split("", lastedit); split("", ctl); split("", ccmd); split("", cro); lastverify = -1; step = 0
-}
-BEGIN { nids = 0; ntools = 0; lastverify = -1; step = 0; start = ""; gsub(/\/\/+/, "/", home); sub(/\/$/, "", home) }
-$1 == "U" {
-  # A slash command you typed (/swap, /checkpoint) counts as using that skill.
-  if (match($4, /<command-name>\/[^<]+<\/command-name>/)) nm["skill\t" substr($4, RSTART + 15, RLENGTH - 15 - 15)]++
-  if ($4 ~ /^[ ]*</ || $4 ~ /^\[Request interrupted/ || $4 == "") next
-  flush(); prompt = $4; next
-}
-$1 == "A" {
-  id = $2; if (id == "") next
-  if (start == "" && $12 != "") { start = $12; gsub(/\/\/+/, "/", start) }
-  if (!(id in cts)) { ids[++nids] = id; cts[id] = $3; co[id] = -1 }
-  if ($9 + 0 > co[id]) {
-    cm[id] = $4; ci[id] = $5; c5[id] = $6; c1[id] = $7; cr[id] = $8; co[id] = $9; cs[id] = $10
-    cp[id] = project($12); csd[id] = ($13 == "1" || atype != "") ? ((atype != "") ? atype : "agent") : "main"
-    # The recorded branch belongs to the folder the session started in; anywhere else
-    # (or when it was not recorded) the repo's reflog says which branch was out.
-    if (!(start in sroot)) sroot[start] = gitroot(start)
-    b = ($11 == "HEAD") ? "" : $11
-    if (root[cwdkey($12)] != "" && (b == "" || root[cwdkey($12)] != sroot[start])) b = refbranch(root[cwdkey($12)], $3 + 0)
-    else if (b == "" && $12 != "" && root[cwdkey($12)] == "") b = "(not a git repo)"
-    cb[id] = b
-  }
-  next
-}
-$1 == "X" {
-  id = $2; name = $3; tool[$4] = name; ses = cs[id]; step++
-  if (name ~ /^mcp__/) { split(name, mp, "__"); tt["mcp"] = 1; nm["mcp\t" mp[2]]++; ctl[id] = ctl[id] " mcp" } else { tt[name] = 1; ctl[id] = ctl[id] " " name }
-  if (name == "Bash" || name == "Monitor") {
-    # Leading "cd somewhere &&" says nothing about the work; a call whose every command
-    # only reads (cat, grep, sed -n, git log...) is exploring, not operating.
-    shcmd = $5; while (sub(/^[ ]*cd [^;&|]*(&&|;)[ ]*/, "", shcmd)) {}
-    ccmd[id] = ccmd[id] " " shcmd
-    if (!(id in cro)) cro[id] = 1
-    if (shcmd !~ /^[ ]*(cat|ls|head|tail|grep|rg|find|wc|echo|pwd|which|jq|sed -n|stat|file|du|diff|git (status|diff|log|show|branch))( |$)/) cro[id] = 0
-  }
-  ntools++
-  if (name == "Skill" && $6 != "") nm["skill\t" $6]++
-  if ((name == "Agent" || name == "Task") && $6 != "") nm["agent\t" $6]++
-  if (name == "Read" && $5 != "") rc[ses "\t" $5]++
-  if (name == "Edit" || name == "Write" || name == "MultiEdit" || name == "NotebookEdit") {
-    ced[id]++
-    f = ($5 == "") ? "-" : $5
-    if ((f in lastedit) && lastverify > lastedit[f]) crt[id]++
-    lastedit[f] = step
-  }
-  if (name == "Bash" && $5 !~ /^[ ]*(cat|ls|head|tail|grep|rg|find|wc|echo|pwd|which|sed -n|git (status|diff|log|show))( |$)/) lastverify = step
-  next
-}
-$1 == "T" {
-  name = ($3 in tool) ? tool[$3] : "?"
-  if (name ~ /^mcp__/) { split(name, mp, "__"); name = "mcp__" mp[2] }
-  tot[name]++; if ($5 == 1) err[name]++
-  if ($4 + 0 > 20000) printf "O\t%s\t%s\t%d\n", $2, name, $4
-  if ($6 + 0 > 0) img[name] += $6
-  next
-}
-$1 == "K" { printf "K\t%s\t%s\t%s\t%s\t%s\n", $2, $3, $4, $5, $6; next }
-$1 == "P" { if (!pr[$3]++) printf "P\t%s\t%s\n", $2, $3; next }
-END {
-  flush()
-  for (x in rc) printf "R\t%s\t%d\n", x, rc[x]
-  for (x in tot) printf "E\t%s\t%d\t%d\n", x, err[x] + 0, tot[x]
-  for (x in nm) printf "N\t%s\t%d\n", x, nm[x]
-  for (x in img) printf "I\t%s\t%d\n", x, img[x]
-}
-AWK
+ba=$(mktemp "$TD/oc-burn.XXXXXX") || exit 1; out=$(mktemp "$TD/oc-burn.XXXXXX") || exit 1
+ls_init || exit 1
 cat > "$ba" <<'AWK'
   # Every log's facts in, one Mac's summary out (tab-separated):
   #   B dim name usd calls ctx out            dim: project, branch (name = project TAB branch), kind, model
@@ -1958,7 +2235,7 @@ cat > "$ba" <<'AWK'
     for (s in scost) printf "S\t%s\t%s\t%.4f\t%d\t%d\t%d\t%d\t%d\t%s\t%.0f\n", s, sproj[s], scost[s], scalls[s], maxctx[s], kn[s] + 0, sed[s], srt[s], sacl[s], stokens[s] > sfile
   }
 AWK
-# Each log's facts are kept (BD/<key>.f7; the number goes up when the facts change) and read again only when the log changed.
+# Each log's facts are kept (BD/<key>.f7; the number goes up when the facts change) and brought up to date only when the log changed.
 IDX="$BD/index.tsv"; touch "$IDX"
 find "$HOME/.claude/projects" -name '*.jsonl' -type f -mtime "-$((DAYS + 1))" -exec stat -f '%m %z%t%N' {} + 2>/dev/null > "$list"
 awk -F '\t' -v bd="$BD" '
@@ -1982,38 +2259,8 @@ grep '^N' "$todo" | while IFS="$(printf '\t')" read -r _ meta f; do
   fi
 done > "$todo.n"
 grep -v '^N' "$todo" >> "$todo.n"; mv "$todo.n" "$todo"
-grep '^C' "$todo" | while IFS="$(printf '\t')" read -r _ meta f key; do
-  # A subagent's log: its agent type is in the meta file beside it.
-  at=""; case "$f" in */subagents/*) at=$(jq -r '.agentType // empty' "${f%.jsonl}.meta.json" 2>/dev/null); [ -n "$at" ] || at=agent;; esac
-  /usr/bin/grep -E '"type":"(assistant|user|pr-link)"|"subtype":"compact_boundary"' "$f" 2>/dev/null | jq -R -r '
-  def ts: (.timestamp // "") | sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch 0;
-  (fromjson? // empty) | . as $l | (.sessionId // "") as $s |
-  if .type == "assistant" and (.message.usage | type) == "object" then
-    .message.usage as $u | ($u.cache_creation // null) as $cc |
-    ["A", (.message.id // .requestId // ""), ts, ((.message.model // "unknown") + (if $u.speed == "fast" then ":fast" else "" end)), ($u.input_tokens // 0),
-     (if $cc != null then ($cc.ephemeral_5m_input_tokens // 0) else ($u.cache_creation_input_tokens // 0) end),
-     (if $cc != null then ($cc.ephemeral_1h_input_tokens // 0) else 0 end),
-     ($u.cache_read_input_tokens // 0), ($u.output_tokens // 0), $s, (.gitBranch // ""), (.cwd // ""),
-     (if .isSidechain == true then 1 else 0 end)],
-    (.message.content[]? | select(type == "object" and .type == "tool_use")
-      | ["X", ($l.message.id // ""), (.name // ""), (.id // ""),
-         ((.input.file_path // .input.notebook_path // .input.command // "") | tostring | .[0:200]),
-         ((.input.subagent_type // .input.skill // "") | tostring)])
-  elif .type == "user" then
-    if (.message.content | type) == "string" then
-      (if .isCompactSummary == true then empty else ["U", ts, $s, (.message.content | .[0:400])] end)
-    else
-      (.message.content[]? | select(type == "object") |
-        if .type == "tool_result" then ["T", $s, (.tool_use_id // ""), (if (.content | type) == "string" then (.content | length) else ([.content[]? | select(type == "object" and .type == "text") | (.text // "") | length] | add // 0) end), (if .is_error == true then 1 else 0 end), ([.content[]? | select(type == "object" and .type == "image")] | length)]
-        elif .type == "text" then ["U", ($l | ts), $s, ((.text // "") | .[0:400])]
-        else empty end)
-    end
-  elif .type == "system" then ["K", ts, $s, (.compactMetadata.preTokens // 0), (.compactMetadata.postTokens // 0), (.compactMetadata.trigger // "")]
-  elif .type == "pr-link" then ["P", $s, (.prUrl // "")]
-  else empty end
-  | map(tostring | gsub("[\t\r\n]+"; " ")) | @tsv' 2>/dev/null | awk -F '\t' -v home="$HOME" -v atype="$at" -f "$fa" > "$BD/$key.f7.tmp.$$" && mv "$BD/$key.f7.tmp.$$" "$BD/$key.f7" && printf '%s\n' "$meta" > "$BD/$key.m"
-  rm -f "${BD:?}/${key:?}.f7.tmp.$$"
-done
+# Changed or new logs: read what was added (the shared reader, above).
+ls_sync "$todo"
 # Paths in this home folder are sent as ~/..., so the same folder matches on every Mac.
 {
 printf 'M\t%s\n' "$(scutil --get LocalHostName 2>/dev/null || hostname -s)"
@@ -2036,7 +2283,7 @@ offs=$(date +%z | awk '{ s = (substr($0, 1, 1) == "-") ? -1 : 1; print s * (subs
       | {t: (.ts | sub("\\.[0-9]+"; "") | try fromdateiso8601 catch 0), a: .acct}] | sort_by(.t)
     | . as $r | range(1; length) | select($r[.].a != $r[. - 1].a) | ["Z", $r[.].t, $r[. - 1].a, $r[.].a] | @tsv' "$SR/usage-history.jsonl" 2>/dev/null
   } | sort -t "$(printf '\t')" -k2,2n
-  cut -f4 "$todo" | awk -v bd="$BD" '{ f = bd "/" $0 ".f7"; while ((getline l < f) > 0) print l; close(f) }'
+  cut -f4 "$todo" | perl "$LSD/merge.pl" burn "$BD" "$start"
 } | awk -F '\t' -v start="$start" -v sfile="$sf" "$PRICE_AWK"" $(cat "$ba")" > "$out"
 cat "$out"
 cat "$sf"
@@ -2092,27 +2339,30 @@ mv "$OWN.tmp.$$" "$OWN" && cat "$OWN"
 EOF
 }
 
-# _burn_tick — keeps this Mac's burn read (burn-own.<days>.raw) under 10 minutes old
-# while Burn is in use: a range asked for in the last 2 hours and read over 5 minutes
-# ago is read again, one range per tick, so a Burn request is answered from it at once.
+# _burn_tick — keeps this Mac's burn and insights reads (burn-own.<days>.raw,
+# insights-own.<days>.raw) under 10 minutes old while they are in use: a range asked
+# for in the last 2 hours and read over 5 minutes ago is read again, one range of each
+# per tick, so a request is answered from it at once (and the logs stay read, for both).
 # Not while memory is critical, nor while another read holds the lock; a hung read is
 # stopped after 2 minutes, so it never stalls the tick it rides on.
 _burn_tick() {
   [ -z "${SWAP_NO_BURN_TICK:-}" ] || return 0
   jq -e '.level == "critical"' "$MEM_CACHE" >/dev/null 2>&1 && return 0
-  [ -d "$STATE_ROOT/cache/burn.lock" ] && return 0
-  local f d now
+  local k f d now rc lk
   now=$(date +%s)
-  for f in "$STATE_ROOT"/cache/burn-wanted.*; do
-    [ -f "$f" ] || continue
-    d="${f##*.}"; case "$d" in ''|*[!0-9]*) continue;; esac
-    [ $(( now - $(stat -f %m "$f" 2>/dev/null || echo 0) )) -le 7200 ] || continue
-    [ $(( now - $(stat -f %m "$STATE_ROOT/cache/burn-own.$d.raw" 2>/dev/null || echo 0) )) -ge 300 ] || continue
-    local rc lk="$STATE_ROOT/cache/burn.lock"
-    { SWAP_INSIGHTS_LOCK_WAIT=1 _burn_script "$d" 1 tick | perl -e 'alarm shift; exec @ARGV or exit 127' "${SWAP_BURN_TICK_LIMIT:-120}" bash -s >/dev/null 2>&1; rc=$?; } 2>/dev/null
-    # Stopped by the alarm (142): its EXIT trap never ran, so the lock it held is let go here.
-    [ "$rc" -eq 142 ] && rmdir "$lk" 2>/dev/null
-    return 0
+  for k in burn insights; do
+    lk="$STATE_ROOT/cache/$k.lock"
+    [ -d "$lk" ] && continue
+    for f in "$STATE_ROOT/cache/$k-wanted".*; do
+      [ -f "$f" ] || continue
+      d="${f##*.}"; case "$d" in ''|*[!0-9]*) continue;; esac
+      [ $(( now - $(stat -f %m "$f" 2>/dev/null || echo 0) )) -le 7200 ] || continue
+      [ $(( now - $(stat -f %m "$STATE_ROOT/cache/$k-own.$d.raw" 2>/dev/null || echo 0) )) -ge 300 ] || continue
+      { SWAP_INSIGHTS_LOCK_WAIT=1 "_${k}_script" "$d" 1 tick | perl -e 'alarm shift; exec @ARGV or exit 127' "${SWAP_BURN_TICK_LIMIT:-120}" bash -s >/dev/null 2>&1; rc=$?; } 2>/dev/null
+      # Stopped by the alarm (142): its EXIT trap never ran, so the lock it held is let go here.
+      [ "$rc" -eq 142 ] && rmdir "$lk" 2>/dev/null
+      break
+    done
   done
   return 0
 }
@@ -2762,7 +3012,7 @@ cmd_insights() {
   [ "$cached" -eq 1 ] && { echo '{"error":"no-cache"}'; return 1; }
   mkdir -p "$STATE_ROOT/cache" || return 1
   d="$(mktemp -d)" || return 1
-  script="$(_insights_script "$days")"
+  script="$(_insights_script "$days" "$fresh")"
   # This Mac, and every fleet Mac in parallel (each answers or is left out).
   printf '%s\n' "$(_mac_name)" > "$d/0.name"
   ( printf '%s\n' "$script" | bash -s > "$d/0.raw" 2>/dev/null ) &

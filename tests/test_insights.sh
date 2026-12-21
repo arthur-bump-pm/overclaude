@@ -141,6 +141,8 @@ assert_eq "$(printf '%s' "$distinct" | jq '[.codexActivity[] | select(.session =
 assert_eq "$(printf '%s' "$o" | jq -r '.macs[] | select(.name == "worker1") | [.answered, (.readAt != null), (.usd | round)] | join(",")')" "false,true,5" \
   "a Mac that does not answer keeps its last numbers, marked with when they were read"
 msg s5 G $((NOW - D)) claude-sonnet-5-5 1000000 0 > "$T/s5.jsonl"
+# (This Mac's own read is kept 10 minutes, as burn's is: past that, it reads again.)
+touch -t "$(date -r $(( $(date +%s) - 700 )) +%Y%m%d%H%M.%S)" "$ST/cache/insights-own.5.raw"
 assert_eq "$(PATH="$HOME/bin2:$PATH" "$SG" insights --days 5 | jq -r '[.sessions[] | select(.session == "s5")] | length')" "1" \
   "an answer with a Mac missing is not reused: the next call reads again"
 rm -f "$ST/fleet.json"

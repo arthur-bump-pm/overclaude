@@ -16,6 +16,12 @@ struct HistoryView: View {
     @State private var dailyBy = 0          // 0 = by account, 1 = by Mac
     @State private var allSwaps = false
     // --history-quota together|total: debug renders open the quota chart on that view.
+    // --history-weeks lanes|hours|days: debug renders open the Weeks card on that view.
+    @State private var weeksView: WeeksCard.View_ = {
+        let args = CommandLine.arguments
+        guard let i = args.firstIndex(of: "--history-weeks"), i + 1 < args.count else { return .lanes }
+        return ["hours": .hours, "days": .days][args[i + 1]] ?? .lanes
+    }()
     @State private var quotaView: QuotaChart.Mode = {
         let args = CommandLine.arguments
         guard let i = args.firstIndex(of: "--history-quota"), i + 1 < args.count else { return .lanes }
@@ -74,6 +80,16 @@ struct HistoryView: View {
                     DashCard(title: filter.accounts.isEmpty ? "Accounts" : "Every account, compared", sub: "Left at reset: the week still unused when it reset. Time full: hours at \(Int(model.fullAt))% or more. Per 1%: work value for each 1% of the week.") {
                         accounts(ins)
                     }.arrive(4)
+                    if !model.weekUse.isEmpty {
+                        DashCard(title: "Weeks: hours of use until full",
+                                 sub: "Each Claude account's week, reset to reset. Full = \(Int(model.weekFullAt))% or more (readings are whole percents). Hours of use = clock hours with work on any Mac (sessions at once count once).") {
+                            Segmented(options: WeeksCard.View_.allCases.map { ($0, $0.rawValue) }, selection: $weeksView, height: 26, track: DS.row)
+                        } content: {
+                            WeeksCard(weeks: model.weekUse, hours: model.weekHours, now: model.now, fullAt: model.weekFullAt, readDays: ins.days,
+                                      color: color, name: name, picked: filter.accounts,
+                                      onPick: { k, add in model.historyFilter.pick(account: k, add: add) }, view: $weeksView)
+                        }.arrive(4)
+                    }
                     DashCard(title: "Where the usage went", sub: "Sessions ranked by active hours · click one for its details") { sessions(activity) }.arrive(5)
                     Pair(width: width, lead: 0.62) {
                         DashCard(title: "When you work", sub: "Session-hours by weekday and hour") {

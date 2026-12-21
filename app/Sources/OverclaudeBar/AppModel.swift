@@ -18,7 +18,11 @@ struct UndoRecord: Equatable {
 
 @MainActor
 final class AppModel: ObservableObject {
-    @Published var status: FleetStatus?
+    @Published var status: FleetStatus? {
+        // The full point comes from the Macs' auto-swap thresholds: History's numbers built
+        // before the status arrived used the default, so build them again when it moves.
+        didSet { if insights != nil, Self.fullAt(status) != Self.fullAt(oldValue) { rebuildHistory() } }
+    }
     @Published var lastRead: Date?
     @Published var error: String?
     @Published var loading = false
@@ -58,6 +62,9 @@ final class AppModel: ObservableObject {
     @Published var now = Date()
     /// The usage history; read only while the dashboard is open, dropped when it closes.
     @Published var history: History?
+    /// History's Weeks card: each Claude account's weeks, reset to reset, and its hours with work.
+    @Published var weekUse: [WeekUse] = []
+    @Published var weekHours: [String: Set<Double>] = [:]
     var dashboardOpen = false { didSet { if !dashboardOpen { if pendingMove?.origin == .dashboard { pendingMove = nil }; renewing = nil; history = nil; insights = nil; burn = nil; burnShown = false; historyShown = false; historyFilter = HistoryFilter(); historyOpenSession = nil } } }
     /// History across every Mac, for the dashboard's History tab (read on demand).
     @Published var insights: Insights? { didSet { rebuildHistory() } }
@@ -79,15 +86,22 @@ final class AppModel: ObservableObject {
 
     /// The point where an account counts as used up: the lowest auto-swap threshold
     /// on any Mac (the kit moves off an account there), else 97%.
-    var fullAt: Double { (status?.allMacs ?? []).compactMap(\.autoThreshold).min() ?? 97 }
+    var fullAt: Double { Self.fullAt(status) }
+    /// Full for the Weeks card: the same point, but quota readings are whole percents, so
+    /// with auto-swap at 99.9% a week read at 99% is as full as a reading can show.
+    var weekFullAt: Double { min(fullAt, 99) }
+    private static func fullAt(_ s: FleetStatus?) -> Double { (s?.allMacs ?? []).compactMap(\.autoThreshold).min() ?? 97 }
 
     /// Built once per new read or filter, never while drawing (hover redraws often).
     private func rebuildHistory() {
         activityCache = [:]
         guard let ins = insights else {
-            activitySummary = nil; quotaStats = []; historyFindings = []; return
+            activitySummary = nil; quotaStats = []; historyFindings = []; weekUse = []; weekHours = [:]; return
         }
         let f = historyFilter
+        // Every account's weeks (the card dims the ones not picked, like the Accounts table).
+        weekUse = WeekUse.compute(ins, cap: weekFullAt)
+        weekHours = (ins.claudeActivity ?? []).reduce(into: [:]) { $0[$1.account, default: []].insert($1.h) }
         let end = Date(), start = QuotaStats.start(days: ins.days, before: end)
         let whole = historyActivity(HistoryFilter())
         activitySummary = historyActivity(f)
