@@ -140,4 +140,23 @@ assert_contains "$out" "END" "a nearly full disk: the read still answers"
 n=$(find "$D/.claude-swap-backup/cache" -type f \( -name '*.s' -o -name '*.f7' -o -name '*.tsv' \) ! -name index.tsv | wc -l | tr -d ' ')
 assert_eq "$n" "0" "a nearly full disk: nothing is written"
 assert_eq "$(raw "$D")" "$ref" "with room again: read as usual"
+
+# 10 · many resumed sessions, each log starting with copies of the calls before it (the
+# same times, some with more output, under each session's own id): the read over parts
+# of the logs at once gives what one pass gives, whatever the number of parts
+F="$BASE/f"; mkhome "$F"
+for s in 1 2 3 4 5 6 7 8 9; do
+  {
+    prompt "f$s" "$T0" "add a feature to the parser"
+    for c in 1 2 3 4 5 6; do call "f$s" "c$c" $((T0 + c * 10)) $((c * 10 + (s * 7 + c) % 4)); done
+    call "f$s" "own$s" $((T0 + 100 + s)) $((s + 1))
+    jq -cn --arg t "Fork $s" '{type:"custom-title", customTitle:$t}'
+  } > "$F/$P1/f$s.jsonl"
+done
+one="$(SWAP_LOGS_JOBS=1 raw "$F")"
+assert_contains "$one" "Fork 9" "forks: every session is named"
+assert_eq "$(printf '%s\n' "$one" | awk -F '\t' '$1 == "T" && NF == 3 { print $3 }')" "15" "forks: each copied call once (6 copied, 9 own)"
+for j in 2 3 4 9; do
+  assert_eq "$(SWAP_LOGS_JOBS=$j raw "$F")" "$one" "forks read in $j parts: the same answer as one pass"
+done
 finish

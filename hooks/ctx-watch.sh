@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # ctx-watch.sh — Claude Code UserPromptSubmit hook.
 # Reads the statusline relay for this session and, when context usage
-# crosses a new threshold, injects the handoff-offer note into the turn.
+# crosses the threshold (85% of the auto-compact window), injects the
+# handoff-offer note into the turn.
 # Contract: always exit 0, silent on every error path, defensive jq
 # parsing, no state writes on the /handoff | /swap skip path.
 exec 2>/dev/null
 
-# Thresholds (contract: variables at top).
-T1=60
-T2=75
-T3=85
+# Thresholds (contract: variables at top). One offer, near the auto-compact window
+# (owner, 2026-12-21: "fix overclaude constantly telling sessions to handoff"; it was
+# 60/75/85). Older state files may still hold 60 or 75: those read as below 85.
+THRESHOLDS="85"
 
 STATE_ROOT="$HOME/.claude-swap-backup"
 CTX_DIR="$STATE_ROOT/ctx"
@@ -51,7 +52,7 @@ changed=0
 # (else 0), and bannered = min(bannered, fired).
 if [ "$pct" -lt $(( fired - 10 )) ]; then
     new_fired=0
-    for t in "$T1" "$T2" "$T3"; do
+    for t in $THRESHOLDS; do
         [ "$pct" -ge "$t" ] && new_fired=$t
     done
     fired=$new_fired
@@ -61,7 +62,7 @@ fi
 
 # Fire: highest threshold T with pct >= T and T > fired.
 T=0
-for t in "$T1" "$T2" "$T3"; do
+for t in $THRESHOLDS; do
     [ "$pct" -ge "$t" ] && T=$t
 done
 # One notice per turn (swap-guard's _notice_drop, inlined: no extra process): if a
@@ -81,7 +82,7 @@ if [ "$T" -gt "$fired" ] && [ -f "$notice" ]; then
     done < "$notice"
 fi
 if [ "$T" -gt "$fired" ] && [ "$held" -eq 0 ]; then
-    printf '%s\n' "overclaude (context): Context is at ${pct}% of the auto-compact window. After fully completing the user's current request, tell them and OFFER /handoff to continue in a fresh session. Start it only if they accept in their own message; an offer you made is not acceptance. If they decline, drop it until the next threshold."
+    printf '%s\n' "overclaude (context): Context is at ${pct}% of the auto-compact window. After fully completing the user's current request, tell them and OFFER /handoff to continue in a fresh session. Start it only if they accept in their own message; an offer you made is not acceptance. If they decline, drop it."
     { mkdir -p "$CTX_DIR" && printf '%s context -\n' "$(date +%s)" >> "$notice"; } 2>/dev/null
     fired=$T
     changed=1

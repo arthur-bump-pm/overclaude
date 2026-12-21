@@ -4,7 +4,7 @@
 # prompt) a less urgent notice is dropped once a more urgent one was injected:
 # limit > memory > context > cost > loop. A dropped notice keeps its throttle unspent,
 # so it comes on a later turn; same-topic notices keep their own throttles.
-# U27: once ctx-watch has fired for a session, the burn guard keeps only its $ part.
+# Since 1.20.0 the burn guard sends no context note; ctx-watch makes one offer, at 85%.
 . "$(dirname "$0")/lib.sh"
 REPO="${OC_REPO:-$REPO}"; SG="$REPO/bin/swap-guard"; CW="$REPO/hooks/ctx-watch.sh"
 new_home
@@ -31,90 +31,92 @@ ALL=""   # every notice seen, one per line, for the prefix and length checks
 seen()   { [ -n "$1" ] && ALL="$ALL$1
 "; printf '%s' "$1"; }
 
-# --- limit outranks context: the burn guard's context note waits for the next turn ----
+# --- limit outranks cost: the burn guard's cost note waits for the next turn ----------
 prompt s1 >/dev/null
 usage 96
 o="$(seen "$(ckpt s1)")"
 assert_contains "$o" "overclaude (limit): account work is at week 96%" "control: a limit note (checkpoint) this turn"
-call c1 260000
+call c1 1000 5000000
 o="$(seen "$(burn s1)")"
-assert_eq "$o" "" "the same turn: a context note (burn guard) is dropped after a limit note"
-call c2 262000
+assert_eq "$o" "" "the same turn: a cost note (burn guard) is dropped after a limit note"
+call c2 1000 100
 assert_eq "$(burn s1)" "" "…and stays dropped for the rest of the turn"
 b="$(seen "$(prompt s1)")"   # the next prompt brings the budget's own week-96% note (limit)…
 assert_contains "$b" "overclaude (limit):" "control: the budget hook's limit note on the next prompt"
-call c3 262500
-assert_eq "$(burn s1)" "" "…so the context note waits again"
+call c3 1000 100
+assert_eq "$(burn s1)" "" "…so the cost note waits again"
 prompt s1 >/dev/null        # a quiet prompt
-call c3b 263000
+call c3b 1000 100
 o="$(seen "$(burn s1)")"
-assert_contains "$o" "overclaude (context): this session's context is now 26" "the next turn: the context note comes (its band was not spent)"
+assert_contains "$o" "overclaude (cost): this session has used about \$10" "the next turn: the cost note comes (its level was not spent)"
+assert_absent "$o" "/handoff" "the cost note offers no /handoff"
 
-# --- same topic in one turn: not suppressed (its own band throttle decides) -------------
-call c4 420000
+# --- same topic in one turn: not suppressed (its own doubling throttle decides) -------------
+call c4 1000 5000000
 o="$(seen "$(burn s1)")"
-assert_contains "$o" "several times what it did" "a second context note in the same turn still comes (same topic)"
+assert_contains "$o" "has used about \$20" "a second cost note in the same turn still comes (same topic)"
 
-# --- context outranks cost; a lower one injected first never blocks a higher one --------
+# --- no context note from the burn guard, however big the context ------------------------
+call c5 420000
+assert_eq "$(burn s1)" "" "a 420k context: no burn-guard note"
+
+# --- a lower one injected first never blocks a higher one -------------------------------
 prompt s1 >/dev/null
-call u1 1000 5000000
+call u1 1000 10000000
 o="$(seen "$(burn s1)")"
-assert_contains "$o" "overclaude (cost): this session has used about \$10" "a cost note when nothing more urgent came this turn"
-assert_contains "$o" "offer /handoff to continue in a fresh session (only with their yes)" "the cost note offers /handoff, with consent"
+assert_contains "$o" "overclaude (cost): this session has used about \$40" "a cost note when nothing more urgent came this turn"
 usage 97; rm -f "$B/cache/checkpoint.state"
 o="$(seen "$(ckpt s1)")"
 assert_contains "$o" "overclaude (limit):" "a limit note after a cost note in the same turn still comes"
 
-# --- ctx-watch (UserPromptSubmit) waits when the budget hook injected a limit note ---------
+# --- ctx-watch (UserPromptSubmit): one offer, at 85%; it waits when the budget hook injected a limit note
 usage 20; rm -f "$B/cache/checkpoint.state"
 echo '{"pct":62}' > "$B/ctx/s2.json"
+prompt s2 >/dev/null
+assert_eq "$(ctxw s2)" "" "ctx-watch says nothing at 62%"
+echo '{"pct":80}' > "$B/ctx/s2.json"
+assert_eq "$(ctxw s2)" "" "…nor at 80%"
+echo '{"pct":86}' > "$B/ctx/s2.json"
 prompt s2 >/dev/null; usage 92
 b="$(seen "$(prompt s2)")"
 assert_contains "$b" "overclaude (limit): Account work:" "control: the budget hook's band note (a new band)"
 assert_eq "$(ctxw s2)" "" "ctx-watch, after it in the same turn: dropped"
-assert_eq "$(jq -r '.fired // 0' "$B/ctx/s2.state" 2>/dev/null || echo 0)" "0" "…and its 60% band is not spent"
+assert_eq "$(jq -r '.fired // 0' "$B/ctx/s2.state" 2>/dev/null || echo 0)" "0" "…and its 85% offer is not spent"
 prompt s2 >/dev/null
 o="$(seen "$(ctxw s2)")"
-assert_contains "$o" "overclaude (context): Context is at 62%" "the next prompt: ctx-watch fires"
+assert_contains "$o" "overclaude (context): Context is at 86%" "the next prompt: ctx-watch fires"
 assert_contains "$o" "OFFER /handoff" "ctx-watch offers /handoff"
 assert_contains "$o" "only if they accept in their own message" "…with the consent gate"
+prompt s2 >/dev/null
+assert_eq "$(ctxw s2)" "" "…once: the next prompt at 86% hears nothing"
+printf '{"fired":60,"bannered":60}\n' > "$B/ctx/s9.state"; echo '{"pct":70}' > "$B/ctx/s9.json"
+assert_eq "$(ctxw s9)" "" "an older kit's 60% state: nothing more at 70%"
+echo '{"pct":88}' > "$B/ctx/s9.json"
+assert_contains "$(ctxw s9)" "Context is at 88%" "…and the one offer at 85%"
+assert_eq "$(printf '{"session_id":"s9"}' | bash "$REPO/hooks/ctx-notify.sh")" "" "the Stop hook shows no context banner (1.20.0)"
 
 # --- a suppression lasts at most 10 minutes inside one turn ----------------------------------
 printf '%s turn\n%s limit -\n' "$(( $(date +%s) - 900 ))" "$(( $(date +%s) - 700 ))" > "$B/ctx/s3.notice"
 usage 20
-call c5 30000; call c6 261000
+call c6 1000 100
 o="$(burn s3)"
-assert_contains "$o" "overclaude (context):" "a limit note older than 10 minutes no longer holds a context note back"
+assert_contains "$o" "overclaude (cost):" "a limit note older than 10 minutes no longer holds a cost note back"
 
 # …measured from the turn's FIRST note of that topic: a limit note that repeats (the 97%
 # route note every 5 min, a new checkpoint band) does not extend it.
 printf '0 turn\n%s limit -\n' "$(( $(date +%s) - 700 ))" > "$B/ctx/s7.notice"
 usage 97; rm -f "$B/cache/checkpoint.state"
 assert_contains "$(ckpt s7)" "overclaude (limit):" "control: a fresh limit note in the same turn"
-: > "$T"; call f1 261000
-assert_contains "$(burn s7)" "overclaude (context):" "a repeated limit note does not restart the 10 minutes"
+: > "$T"; call f1 1000 5000000
+assert_contains "$(burn s7)" "overclaude (cost):" "a repeated limit note does not restart the 10 minutes"
 usage 20; rm -f "$B/cache/checkpoint.state"
 
 # ctx-watch runs beside the budget hook and usually first: only the last few seconds'
 # records count for it (older ones are the previous turn's, before the budget hook
 # starts the new one).
-echo '{"pct":62}' > "$B/ctx/s8.json"
+echo '{"pct":86}' > "$B/ctx/s8.json"
 printf '0 turn\n%s limit -\n' "$(( $(date +%s) - 60 ))" > "$B/ctx/s8.notice"
 assert_contains "$(ctxw s8)" "overclaude (context):" "ctx-watch is not held back by the previous turn's limit note"
-
-# --- U27: context belongs to ctx-watch once it has fired ---------------------------------------
-: > "$T"; prompt s4 >/dev/null
-printf '{"fired":60,"bannered":60}\n' > "$B/ctx/s4.state"
-call d1 261000
-assert_eq "$(burn s4)" "" "U27: ctx-watch fired for this session → no burn-guard context note"
-prompt s4 >/dev/null; call d2 262000
-assert_eq "$(burn s4)" "" "U27: …and it is owned, not deferred (no repeat next turn)"
-call d3 1000 5000000
-o="$(seen "$(burn s4)")"
-assert_contains "$o" "overclaude (cost):" "U27: the burn guard keeps its \$ part"
-printf '{"fired":0,"bannered":0}\n' > "$B/ctx/s5.state"
-: > "$T"; call e1 261000
-assert_contains "$(burn s5)" "overclaude (context):" "U27 control: ctx-watch quiet → the burn guard's context note comes"
 
 # --- loop: the least urgent; dropped, the next identical failure says it -------------------------
 "$SG" loop-guard on >/dev/null

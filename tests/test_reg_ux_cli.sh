@@ -114,7 +114,8 @@ assert_contains "$(grep 'work' "$HOME/notes" 2>/dev/null)" "then run: cswap add"
 rm -f "$HOME/.claude-swap-backup/memwatch.off"
 unset STUB_LIST
 
-# Top-15 #13: the burn guard offers /handoff (the handoff skill needs the user's yes)
+# Top-15 #13, changed in 1.20.0: the burn guard no longer offers /handoff for a big
+# context (ctx-watch's one offer at 85% of the auto-compact window is the only one)
 P="$HOME/.claude/projects/p"; mkdir -p "$P"
 line() { jq -cn --arg id "$1" --argjson r "$2" '{type:"assistant", sessionId:"s", message:{id:$id, model:"claude-opus-5-5", usage:{input_tokens:1000, output_tokens:10, cache_read_input_tokens:$r, cache_creation_input_tokens:0}}}'; }
 line m1 1000 > "$P/s.jsonl"
@@ -122,7 +123,6 @@ hookb() { printf '{"session_id":"s","transcript_path":"%s"}' "$P/s.jsonl" | "$SG
 hookb >/dev/null
 line m2 300000 >> "$P/s.jsonl"
 o="$(hookb)"
-assert_contains "$o" "offer /handoff" "Top-15 #13: the context warning offers /handoff"
-assert_absent "$o" "write a short handoff" "and never tells the model to write one"
+assert_eq "$o" "" "Top-15 #13: a 300k context brings no burn-guard note (no /handoff offer)"
 rm -rf "$HOME"
 finish

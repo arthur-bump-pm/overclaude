@@ -1742,7 +1742,9 @@ PL
 # have kept it. burn: every fact but calls as is, then each call in range in the order
 # first seen, the copy with the most output (the first of equals). ins: each call's
 # earliest row in sorted order and, when another copy has more output, the first of
-# those; the session and name of every log to <info>.
+# those; the session and name of every log to <info>. merge.pl pick <start>: the same
+# choice over rows on stdin (what ins runs over parts of the logs gave), so the parts
+# together give what one pass gives.
 use strict; no warnings;
 my ($mode, $dir, $start, $info) = @ARGV;
 my (%o, %w, @ord);
@@ -1761,32 +1763,74 @@ if ($mode eq "burn") {
   print $w{$_} for @ord;
   exit 0;
 }
-open(my $inf, ">>", $info) or exit 3;
-my (%mt, %ml, %bt, %bl);
-while (my $k = <STDIN>) {
-  chomp $k; open(my $h, "<", "$dir/$k.tsv") or next;
-  my $sid = "";
-  while (my $l = <$h>) {
-    chomp $l;
-    my @c = split /\t/, $l, -1;
-    $sid = $c[9] // "" if $sid eq "";
-    my ($id, $ts, $out) = ($c[0], $c[1], $c[7]);
-    next unless $ts >= $start && $id ne "";
-    if (!exists $ml{$id}) { $ord[@ord] = $id; ($mt{$id}, $ml{$id}, $o{$id}, $bt{$id}, $bl{$id}) = ($ts, $l, $out, $ts, $l); next }
-    ($mt{$id}, $ml{$id}) = ($ts, $l) if $ts < $mt{$id} || ($ts == $mt{$id} && $l lt $ml{$id});
-    ($o{$id}, $bt{$id}, $bl{$id}) = ($out, $ts, $l)
-      if $out > $o{$id} || ($out == $o{$id} && ($ts < $bt{$id} || ($ts == $bt{$id} && $l lt $bl{$id})));
-  }
-  close $h;
-  if ($sid ne "" && open(my $f, "<", "$dir/$k.title")) { my $tl = <$f>; close $f; if (defined $tl) { chomp $tl; print $inf "S\t$sid\t$tl\n" } }
+# One array per call: [earliest time, its row, most output, its time, its row]. A
+# resumed or forked session's log starts with copies of the calls before it, so on a
+# busy Mac one call can sit in hundreds of logs: this loop runs for every copy.
+my %S;
+sub take {
+  my ($l, $id, $ts, $out) = @_;
+  return unless $ts >= $start && $id ne "";
+  my $r = $S{$id};
+  if (!$r) { $ord[@ord] = $id; $S{$id} = [$ts, $l, $out, $ts, $l]; return }
+  if ($ts < $r->[0] || ($ts == $r->[0] && $l lt $r->[1])) { $r->[0] = $ts; $r->[1] = $l }
+  if ($out > $r->[2] || ($out == $r->[2] && ($ts < $r->[3] || ($ts == $r->[3] && $l lt $r->[4])))) { $r->[2] = $out; $r->[3] = $ts; $r->[4] = $l }
 }
-for my $id (@ord) { print "$ml{$id}\n"; print "$bl{$id}\n" if $bl{$id} ne $ml{$id} }
-close $inf;
+if ($mode eq "pick") {
+  $start = $dir;
+  while (my $l = <STDIN>) { chomp $l; take($l, (split /\t/, $l, 9)[0, 1, 7]) }
+} else {
+  open(my $inf, ">>", $info) or exit 3;
+  while (my $k = <STDIN>) {
+    chomp $k; open(my $h, "<", "$dir/$k.tsv") or next;
+    my $sid = "";
+    while (my $l = <$h>) {
+      chomp $l;
+      my ($id, $ts, $out);
+      if ($sid eq "") { my @c = split /\t/, $l, -1; $sid = $c[9] // ""; ($id, $ts, $out) = @c[0, 1, 7] }
+      else { ($id, $ts, $out) = (split /\t/, $l, 9)[0, 1, 7] }
+      # take(), written out: this runs for every row of every log.
+      next unless $ts >= $start && $id ne "";
+      my $r = $S{$id};
+      if (!$r) { $ord[@ord] = $id; $S{$id} = [$ts, $l, $out, $ts, $l]; next }
+      if ($ts < $r->[0] || ($ts == $r->[0] && $l lt $r->[1])) { $r->[0] = $ts; $r->[1] = $l }
+      if ($out > $r->[2] || ($out == $r->[2] && ($ts < $r->[3] || ($ts == $r->[3] && $l lt $r->[4])))) { $r->[2] = $out; $r->[3] = $ts; $r->[4] = $l }
+    }
+    close $h;
+    if ($sid ne "" && open(my $f, "<", "$dir/$k.title")) { my $tl = <$f>; close $f; if (defined $tl) { chomp $tl; print $inf "S\t$sid\t$tl\n" } }
+  }
+  close $inf;
+}
+for my $id (@ord) { my $r = $S{$id}; print "$r->[1]\n"; print "$r->[4]\n" if $r->[4] ne $r->[1] }
 exit 0;
 PL
 }
 # ls_sync <todo>: brings every changed log ("C<TAB>meta<TAB>path<TAB>key" lines) up to date.
 ls_sync() { perl "$LSD/sync.pl" "$1" "$LD" "$BD" "$SD" "$LSD" "$HOME" "$$"; }
+# ls_ins <start> <info> < keys > rows: merge.pl ins over every log in range. With many
+# logs (from 200), over up to 8 parts of them at once, then pick over what the parts
+# kept: the same rows (a busy Mac, 3,200 logs and 11 M rows: 13 s to 2.3 s).
+# SWAP_LOGS_JOBS sets the number of parts.
+ls_ins() {
+  local n i p pids=""
+  cat > "$LSD/ins.keys"
+  n="${SWAP_LOGS_JOBS:-}"
+  case "$n" in
+    ''|*[!0-9]*) n=$(sysctl -n hw.ncpu 2>/dev/null); case "$n" in ''|*[!0-9]*) n=1;; esac
+      [ "$n" -gt 8 ] && n=8
+      [ "$(wc -l < "$LSD/ins.keys")" -lt 200 ] && n=1 ;;
+  esac
+  if [ "$n" -le 1 ]; then perl "$LSD/merge.pl" ins "$SD" "$1" "$2" < "$LSD/ins.keys"; return; fi
+  awk -v n="$n" -v d="$LSD" '{ print > (d "/ins.part." (NR % n)) }' "$LSD/ins.keys"
+  for p in "$LSD"/ins.part.*; do
+    [ -f "$p" ] || continue
+    i=${p##*.}; : > "$LSD/ins.info.$i"
+    perl "$LSD/merge.pl" ins "$SD" "$1" "$LSD/ins.info.$i" < "$p" > "$LSD/ins.out.$i" &
+    pids="$pids $!"
+  done
+  [ -n "$pids" ] && wait $pids
+  cat "$LSD"/ins.info.* >> "$2" 2>/dev/null
+  cat "$LSD"/ins.out.* 2>/dev/null | perl "$LSD/merge.pl" pick "$1"
+}
 EOF
 }
 
@@ -1867,7 +1911,7 @@ grep -v '^N' "$todo" >> "$todo.n"; mv "$todo.n" "$todo"
 ls_sync "$todo"
 cut -f4 "$todo" > "$keys"
 # Every log in range, in one pass: its rows (each call once), and its session with folder and title.
-perl "$LSD/merge.pl" ins "$SD" "$start" "$info" < "$keys" > "$rows"
+ls_ins "$start" "$info" < "$keys" > "$rows"
 # Sessions still open go by the name Claude Code shows for them now.
 for j in "$HOME"/.claude/sessions/*.json; do
   [ -f "$j" ] || continue
@@ -6191,22 +6235,21 @@ cmd_loop_guard() {
   exit 0
 }
 
-# --- burn-guard: tell a session when it gets big or costly (PostToolUse hook) -------
-# The two largest wastes `burn` finds are calls carrying a huge context and single
-# sessions that run for days. After each tool call this reads only the part of the
-# session's log written since last time: the context of the latest call and the
-# session's usage so far at API prices. It speaks once per step: context past
-# SWAP_CTX_WARN (default 250k) and again past 1.6x that; usage past SWAP_SESSION_USD
-# (default $100) and again at each doubling. Main sessions only. On by default.
+# --- burn-guard: tell a session when it gets costly (PostToolUse hook) -------------
+# Single sessions that run for days are among the largest wastes `burn` finds. After
+# each tool call this reads only the part of the session's log written since last
+# time and adds up the session's usage at API prices. Past SWAP_SESSION_USD (default
+# $100), and again at each doubling, it leaves a plain note (no handoff offer). Main
+# sessions only. On by default.
 BG_STATE="$STATE_ROOT/burn-guard.state"
 
 cmd_burn_guard() {
-  local input sid tp f size off=0 usd=0 lvl=0 ulvl=0 lastid="" part="" new ctx tot warn umax msg="" pp wk on=true since=""
+  local input sid tp f size off=0 usd=0 lvl=0 ulvl=0 lastid="" part="" new ctx tot umax msg="" pp wk on=true since=""
   [ "$(cat "$BG_STATE" 2>/dev/null)" = "off" ] && on=false
   case "${1:-}" in
     on|off) mkdir -p "$STATE_ROOT" && printf '%s\n' "$1" > "$BG_STATE"; jq -cn --argjson on "$([ "$1" = on ] && echo true || echo false)" '{burnGuard:$on}'; exit 0;;
-    status|"") jq -cn --argjson on "$on" --arg c "${SWAP_CTX_WARN:-250000}" --arg u "${SWAP_SESSION_USD:-100}" \
-      '{burnGuard:$on, contextWarn:($c|tonumber? // 250000), sessionUsdWarn:($u|tonumber? // 100)}'; exit 0;;
+    status|"") jq -cn --argjson on "$on" --arg u "${SWAP_SESSION_USD:-100}" \
+      '{burnGuard:$on, sessionUsdWarn:($u|tonumber? // 100)}'; exit 0;;
     --hook) :;;
     *) echo "usage: swap-guard burn-guard on|off|status" >&2; exit 1;;
   esac
@@ -6268,35 +6311,24 @@ EOF
   size=$((off + end))   # read up to here
   read -r ctx tot lastid <<< "$new"
   case "$ctx" in ''|*[!0-9]*) ctx=0;; esac
-  warn="${SWAP_CTX_WARN:-250000}"; case "$warn" in ''|*[!0-9]*) warn=250000;; esac
   umax="${SWAP_SESSION_USD:-100}"; case "$umax" in ''|*[!0-9]*|0) umax=100;; esac
   pp="$(jq -r '.week.usdPerPct // empty' "$STATE_ROOT/cache/burn.14.json" 2>/dev/null)"
   wk=""; [ -n "$pp" ] && wk="$(awk -v u="$tot" -v p="$pp" 'BEGIN { if (p > 0) printf " (about %.0f%% of one account week)", u / p }')"
-  # Context: warn past the line, again past 1.6x it; after a compaction it can warn again.
-  local plvl="$lvl" pulvl="$ulvl" cmsg="" umsg=""
-  if [ "$ctx" -gt 0 ] && [ "$ctx" -lt "$warn" ]; then lvl=0
-  elif [ "$lvl" -lt 1 ] && [ "$ctx" -ge "$warn" ] && [ "$ctx" -lt $((warn * 16 / 10)) ]; then lvl=1
-    cmsg="overclaude (context): this session's context is now $((ctx / 1000))k tokens, and every call pays to re-read all of it. If the next task is new, finish this step, then tell the user and offer /handoff to continue in a fresh session (only with their yes); otherwise /compact at the next safe point."
-  elif [ "$lvl" -lt 2 ] && [ "$ctx" -ge $((warn * 16 / 10)) ]; then lvl=2
-    cmsg="overclaude (context): this session's context is $((ctx / 1000))k tokens, so each call now costs several times what it did at the start. At the next safe point, tell the user and offer /handoff to continue in a fresh session (only with their yes), or /compact."
-  fi
-  # Usage: warn at the line, then at each doubling.
+  # No context notes and no handoff offers here (owner, 2026-12-21: "fix overclaude
+  # constantly telling sessions to handoff"): ctx-watch's one offer near the
+  # auto-compact window is the only one. The level field stays in the state file.
+  lvl=0
+  local pulvl="$ulvl" umsg=""
+  # Usage: a plain note at the line, then at each doubling.
   if awk -v t="$tot" -v s="$(( umax * (1 << ulvl) ))" 'BEGIN { exit !(t >= s) }'; then
     while awk -v t="$tot" -v s="$(( umax * (1 << (ulvl + 1)) ))" 'BEGIN { exit !(t >= s) }'; do ulvl=$((ulvl + 1)); done
     ulvl=$((ulvl + 1))
     [ "$part" = p ] && since=" since the guard started watching it"
-    umsg="overclaude (cost): this session has used about \$$(printf '%.0f' "$tot") at API prices${since}${wk}. Long sessions get dearer per call; if the work can be split, tell the user and offer /handoff to continue in a fresh session (only with their yes)."
+    umsg="overclaude (cost): this session has used about \$$(printf '%.0f' "$tot") at API prices${since}${wk}. For your information only: no action needed, and no need to suggest a handoff."
   fi
-  # U27: once ctx-watch has offered a handoff for this session (its 60/75/85% bands of
-  # the auto-compact window), context is its subject: the burn guard keeps only the $
-  # part, and its context band counts as said (owned, not deferred).
-  if [ -n "$cmsg" ] && _ctx_watch_fired "$sid"; then cmsg=""; fi
-  # One notice per turn: context outranks cost; whatever is dropped keeps its level
-  # unspent, so it comes back on a later turn.
-  if [ -n "$cmsg" ]; then
-    if _notice_ok "$sid" "" context; then msg="$cmsg"; else lvl="$plvl"; fi
-    ulvl="$pulvl"
-  elif [ -n "$umsg" ]; then
+  # One notice per turn: a dropped cost note keeps its level unspent, so it comes back
+  # on a later turn.
+  if [ -n "$umsg" ]; then
     if _notice_ok "$sid" "" cost; then msg="$umsg"; else ulvl="$pulvl"; fi
   fi
   { printf '%s %s %s %s %s %s\n' "$size" "$tot" "$lvl" "$ulvl" "${lastid:--}" "$part" > "$f"; } 2>/dev/null
@@ -6367,12 +6399,6 @@ _notice_rec() { # _notice_rec <sid> <agent id|""> <topic> — record an injected
 _notice_ok() { # _notice_ok <sid> <agent id|""> <topic> — 0: inject it (recorded); 1: drop it this turn
   _notice_drop "$@" && return 1
   _notice_rec "$@"
-}
-
-_ctx_watch_fired() { # _ctx_watch_fired <sid> — ctx-watch has fired a band for this session (no jq)
-  local line="" re='"fired":[[:space:]]*([0-9]+)'
-  { read -r line < "$CTX_DIR/$1.state"; } 2>/dev/null || return 1
-  [[ $line =~ $re ]] && [ "${BASH_REMATCH[1]}" -gt 0 ]
 }
 
 # --- checkpoint: wrap up before the account runs out (PostToolUse hook) -------------

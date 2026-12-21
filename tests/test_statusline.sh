@@ -148,6 +148,8 @@ assert_eq "$(jq -r .pct "$relay")" "22" "a window at or above the model's own is
 ctxj 47 470000 | OVERCLAUDE_AUTOCOMPACT=400000 bash "$SL" >/dev/null
 assert_eq "$(jq -r .pct "$relay")" "100.00" "past the auto-compact window the pct caps at 100"
 ctxj 25 250000 | OVERCLAUDE_AUTOCOMPACT=400000 bash "$SL" >/dev/null
+early=$(printf '{"session_id":"acw1","prompt":"go on"}' | bash "$REPO/hooks/ctx-watch.sh")
+ctxj 35 344000 | OVERCLAUDE_AUTOCOMPACT=400000 bash "$SL" >/dev/null
 offer=$(printf '{"session_id":"acw1","prompt":"go on"}' | bash "$REPO/hooks/ctx-watch.sh")
 err=$(ctxj 22 216000 | OVERCLAUDE_AUTOCOMPACT=0400k bash "$SL" 2>&1 >/dev/null)
 assert_eq "$err" "" "a leading-zero window prints nothing on stderr"
@@ -155,7 +157,8 @@ assert_eq "$(jq -r .pct "$relay")" "54.00" "a leading-zero window is read as dec
 err=$(printf '{"session_id":"acw1","model":{"id":"m"},"context_window":{"used_percentage":22,"current_usage":{"input_tokens":216000}}}' | OVERCLAUDE_AUTOCOMPACT=400000 bash "$SL" 2>&1 >/dev/null)
 assert_eq "$err" "" "a payload without the window size prints nothing on stderr"
 assert_eq "$(jq -r .pct "$relay")" "22" "and keeps the full-window percentage"
-assert_contains "$offer" "Context is at 62%" "ctx-watch offers a handoff at 62% of the auto-compact window (25% of the full window)"
+assert_eq "$early" "" "ctx-watch says nothing at 62% of the auto-compact window (one offer, at 85%)"
+assert_contains "$offer" "Context is at 86%" "ctx-watch offers a handoff at 86% of the auto-compact window (34% of the full window)"
 # --- running agents (line 1 after the session count, only while there are some) -------------------------
 TP="$HOME/tr/sess.jsonl"; AD="$HOME/tr/sess/subagents"; mkdir -p "$AD/workflows/wf_1"
 # A registry holding only dead pids: the session count is the floor of 1, whatever runs on this Mac.

@@ -148,7 +148,7 @@ If `.entrypoint == "claude-vscode"`: write the package (steps 1–3) but not the
 
 ## ctx-watch interplay
 
-- The statusline relays context % after each turn. At thresholds 60/75/85, ctx-watch (UserPromptSubmit) injects an `overclaude (context):` note telling you to OFFER /handoff after finishing the user's request, and ctx-notify (Stop) shows the passive banner `context N% — /handoff available`. These are prompts to make an offer — never consent; the GATE above governs.
-- If the user declines or ignores an offer, drop the subject; the machinery re-fires only at the next threshold, and re-arms when context falls 10+ points below the last fired threshold (e.g. after a compact).
+- The statusline relays context % after each turn. At 85% of the auto-compact window, ctx-watch (UserPromptSubmit) injects an `overclaude (context):` note telling you to OFFER /handoff after finishing the user's request. That is the only handoff nudge (since 1.20.0): no banner, and the burn guard never offers one. It is a prompt to make an offer — never consent; the GATE above governs.
+- If the user declines or ignores the offer, drop the subject; it re-arms only when context falls 10+ points below 85% (e.g. after a compact).
 - ctx-watch skips prompts starting with `/handoff` or `/swap`, so running this skill never perturbs threshold state.
 - Auto-compact at ~92% stays untouched as the last-resort backstop.

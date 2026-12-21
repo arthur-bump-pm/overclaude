@@ -1,6 +1,6 @@
 #!/bin/bash
-# swap-guard burn-guard: a session is told once when its context passes the line (and
-# again past 1.6x), and when its usage passes $100 (and each doubling).
+# swap-guard burn-guard: a session gets a plain note when its usage passes $100 (and
+# each doubling). A big context brings nothing, and no note offers /handoff (1.20.0).
 . "$(dirname "$0")/lib.sh"
 new_home
 T="$HOME/t.jsonl"; : > "$T"
@@ -13,23 +13,18 @@ hook() { jq -cn --arg t "$T" --arg a "${1:-}" '{session_id:"s", transcript_path:
 msg m1 100000 >> "$T"
 assert_eq "$(hook)" "" "a small session hears nothing"
 msg m2 260000 >> "$T"; msg m2 260000 >> "$T"   # streamed twice: one call
-assert_contains "$(hook)" "context is now 261k" "past 250k: told once"
-msg m3 270000 >> "$T"
-assert_eq "$(hook)" "" "still past the line: not told again"
+assert_eq "$(hook)" "" "past 250k of context: no note"
 msg m4 420000 >> "$T"
-assert_contains "$(hook)" "several times what it did" "past 1.6x the line: told again, more firmly"
-msg m5 30000 >> "$T"
-assert_eq "$(hook)" "" "after a compaction the context is small again"
-msg m6 300000 >> "$T"
-assert_contains "$(hook)" "context is now 301k" "and can be told again when it grows back"
+assert_eq "$(hook)" "" "past 400k of context: still no note"
 assert_eq "$(hook sub1)" "" "a subagent is never told"
 assert_eq "$(hook)" "" "nothing new in the log: silent"
-# Usage: 5M output at $20/M = $100 crosses the line, then $200. (A new prompt first: one
-# notice per turn, and this turn already had a context note.)
+# Usage: 5M output at $20/M = $100 crosses the line, then $200.
 turn() { printf '{"session_id":"s","prompt":"go on"}' | "$SG" budget --hook >/dev/null; }
 turn
 msg u1 1000 5000000 >> "$T"
-assert_contains "$(hook)" "has used about \$10" "past \$100 of usage: told with the amount"
+o="$(hook)"
+assert_contains "$o" "has used about \$10" "past \$100 of usage: told with the amount"
+assert_absent "$o" "/handoff" "the cost note offers no /handoff"
 msg u2 1000 5000000 >> "$T"
 assert_contains "$(hook)" "has used about \$20" "at \$200 (the next doubling): told again"
 msg u3 1000 100 >> "$T"
