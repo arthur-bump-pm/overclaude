@@ -75,6 +75,9 @@ final class AppModel: ObservableObject {
     /// Weekly quota per account in the filtered stretch (every account: the table that
     /// shows it marks the picked ones instead of hiding the rest).
     private(set) var quotaStats: [QuotaStats] = []
+    /// Every account's week % series for the quota chart (Claude, Codex, Grok), built
+    /// once per read: it sorts every Codex reading, too slow to redo on each redraw.
+    private(set) var weeklyAccounts: [Insights.Account] = []
     /// "What to change": from the whole range, so picking one doesn't change the list.
     private(set) var historyFindings: [HistoryFinding] = []
     private var activityCache: [HistoryFilter: ActivitySummary] = [:]
@@ -96,7 +99,7 @@ final class AppModel: ObservableObject {
     private func rebuildHistory() {
         activityCache = [:]
         guard let ins = insights else {
-            activitySummary = nil; quotaStats = []; historyFindings = []; weekUse = []; weekHours = [:]; return
+            activitySummary = nil; quotaStats = []; historyFindings = []; weekUse = []; weekHours = [:]; weeklyAccounts = []; return
         }
         let f = historyFilter
         // Every account's weeks (the card dims the ones not picked, like the Accounts table).
@@ -106,6 +109,7 @@ final class AppModel: ObservableObject {
         let whole = historyActivity(HistoryFilter())
         activitySummary = historyActivity(f)
         let weekly = ins.weeklyAccounts
+        weeklyAccounts = weekly
         let all = QuotaStats.compute(weekly, from: start, to: end, cap: fullAt,
                                      usd: { k, a, b in ins.usd(account: k, filter: HistoryFilter(from: a, to: b)) })
         historyFindings = HistoryFinding.compute(quota: all, activity: whole, days: ins.days)
@@ -152,7 +156,7 @@ final class AppModel: ObservableObject {
     func loadInsights(force: Bool = false) {
         guard !loadingInsights, !holdLoads else { return }
         insightsFailed = false
-        if !force, let i = insights, i.days == insightsDays,
+        if !force, let i = insights, i.days == insightsDays, i.partial != true,
            let g = i.generatedAt, Date().timeIntervalSince1970 - g < 600 { return }
         loadingInsights = true
         insightsSince = Date()
@@ -161,8 +165,15 @@ final class AppModel: ObservableObject {
             if insights?.days != days, let c = await SwapGuard.insights(days: days, cached: true),
                c.days == days, days == insightsDays { insights = c }
             var got = false
-            if days == insightsDays, let fresh = await SwapGuard.insights(days: days, cached: false, fresh: force),
-               days == insightsDays { insights = fresh; got = true }
+            // A slow Mac: the others show as they answer (its last numbers meanwhile).
+            let token = UUID(); insightsToken = token
+            if days == insightsDays, let fresh = await SwapGuard.insights(days: days, cached: false, fresh: force, progress: { [weak self] p in
+                Task { @MainActor in
+                    guard let self, self.insightsToken == token, self.loadingInsights, days == self.insightsDays else { return }
+                    self.insights = p
+                }
+            }), days == insightsDays { insights = fresh; got = true }
+            insightsToken = nil
             if days == insightsDays, !got, insights?.days != days { insightsFailed = true }
             loadingInsights = false
             insightsSince = nil
@@ -181,6 +192,8 @@ final class AppModel: ObservableObject {
         }
     }
     private var insightsRetries = 0
+    private var insightsToken: UUID?
+    private var burnToken: UUID?
 
     /// Where the usage went and what wasted it, for the dashboard's Burn tab; it uses
     /// the History tab's range.
@@ -191,7 +204,7 @@ final class AppModel: ObservableObject {
     func loadBurn(force: Bool = false) {
         guard !loadingBurn, !holdLoads else { return }
         burnFailed = false
-        if !force, let b = burn, b.days == insightsDays,
+        if !force, let b = burn, b.days == insightsDays, b.partial != true,
            let g = b.generatedAt, Date().timeIntervalSince1970 - g < 600 { return }
         loadingBurn = true
         burnSince = Date()
@@ -199,8 +212,14 @@ final class AppModel: ObservableObject {
         Task {
             if burn?.days != days, let c = await SwapGuard.burn(days: days, cached: true), c.days == days, days == insightsDays { burn = c }
             var got = false
-            if days == insightsDays, let fresh = await SwapGuard.burn(days: days, cached: false, fresh: force),
-               days == insightsDays { burn = fresh; got = true }
+            let token = UUID(); burnToken = token
+            if days == insightsDays, let fresh = await SwapGuard.burn(days: days, cached: false, fresh: force, progress: { [weak self] p in
+                Task { @MainActor in
+                    guard let self, self.burnToken == token, self.loadingBurn, days == self.insightsDays else { return }
+                    self.burn = p
+                }
+            }), days == insightsDays { burn = fresh; got = true }
+            burnToken = nil
             if days == insightsDays, !got, burn?.days != days { burnFailed = true }
             loadingBurn = false
             burnSince = nil
@@ -282,7 +301,21 @@ final class AppModel: ObservableObject {
         tick = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.secondTick() }
         }
+        showLastStatus()
         Task { await refresh() }
+    }
+
+    /// Opens with the last fleet status the kit saved (cache/fleet.json, the same answer
+    /// `fleet status` gives) instead of an empty panel: each Mac's age counts from when
+    /// it was read, and the read just started replaces it. Alerts are judged only on
+    /// what a read brings.
+    private func showLastStatus() {
+        guard status == nil,
+              let d = FileManager.default.contents(atPath: "\(SwapGuard.stateRoot)/cache/fleet.json"),
+              let s = try? FleetStatus.decode(d), let at = s.checkedAt?.date else { return }
+        status = s
+        lastRead = at
+        onChange?()
     }
 
     private func schedule() {

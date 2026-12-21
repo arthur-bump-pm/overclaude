@@ -65,7 +65,7 @@ struct HistoryView: View {
                         DashCard(title: "What to change", sub: filter.isEmpty ? "From the last \(ins.days) days. Click one to look at it."
                                  : "All accounts and Macs · last \(ins.days) days, not the filters. Click one to look at it.") { findings(model.historyFindings) }.arrive(1)
                     }
-                    DashCard(title: "Quota used, every account", sub: quotaView == .total ? "Weeks of quota used since the first reading: a reset adds on top, so the slope is the pace" : weekSub(ins.weeklyAccounts)) {
+                    DashCard(title: "Quota used, every account", sub: quotaView == .total ? "Weeks of quota used since the first reading: a reset adds on top, so the slope is the pace" : weekSub(model.weeklyAccounts)) {
                         Segmented(options: QuotaChart.Mode.allCases.map { ($0, $0.rawValue) }, selection: $quotaView, height: 26, track: DS.row)
                     } content: { weekChart(ins) }.arrive(2)
                     Pair(width: width, lead: 0.62) {
@@ -120,12 +120,19 @@ struct HistoryView: View {
 
     private var toolbar: some View {
         let ins = model.insights
-        let missing = (ins?.macs ?? []).filter { $0.answered == false }.map { m in
-            m.readAt.map { "\(m.name) shows numbers from \(Fmt.age(model.now.timeIntervalSince1970 - $0)) ago" }
-                ?? "\(m.name) is still reading its logs"
+        // Pending only counts while a read runs (a snapshot left from a read that
+        // stopped is just old numbers).
+        let reading = model.loadingInsights
+        let behind = (ins?.macs ?? []).filter { $0.answered == false }
+        let missing = behind.map { m in
+            let from = m.readAt.map { "numbers from \(Fmt.age(model.now.timeIntervalSince1970 - $0)) ago" }
+            // Pending: the read is still going there (the rest have answered).
+            if m.pending == true && reading { return "\(m.name) still reading" + (from.map { " (\($0))" } ?? "") }
+            return from.map { "\(m.name) shows \($0)" } ?? "\(m.name) is still reading its logs"
         }
+        let stale = behind.contains { $0.pending != true || !reading }
         let note = ins.map { i in missing.isEmpty ? "\(Fmt.count((i.macs ?? []).count, "Mac")) · \(age(i))" : "\(missing.joined(separator: " · ")) · \(age(i))" } ?? ""
-        return TabToolbar(leading: { HStack(spacing: 14) { PageTitle("History"); filterBar } }, note: note, warn: !missing.isEmpty,
+        return TabToolbar(leading: { HStack(spacing: 14) { PageTitle("History"); filterBar } }, note: note, warn: stale,
            reading: model.loadingInsights ? (ins == nil || ins?.days != model.insightsDays ? "Reading \(model.insightsDays) days" : "Refreshing") : nil,
            since: model.insightsSince)
     }
@@ -354,7 +361,7 @@ struct HistoryView: View {
         // where the week readings (kept since overclaude 1.11) start later; the part
         // before the first reading is shaded and says so.
         let end = model.now
-        return QuotaChart(accts: ins.weeklyAccounts, start: QuotaStats.start(days: ins.days, before: end), end: end,
+        return QuotaChart(accts: model.weeklyAccounts, start: QuotaStats.start(days: ins.days, before: end), end: end,
                           days: ins.days, height: width < 600 ? 180 : 240, color: color,
                           label: { a in
                               let account = a.chartAccount ?? a.alias

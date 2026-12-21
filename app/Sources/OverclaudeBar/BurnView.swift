@@ -80,10 +80,17 @@ struct BurnView: View {
 
     private var toolbar: some View {
         let b = model.burn
-        let missing = (b?.macs ?? []).filter { $0.answered == false }.map { m in
-            m.readAt.map { "\(m.name) shows numbers from \(Fmt.age(model.now.timeIntervalSince1970 - $0)) ago" }
-                ?? "\(m.name) is still reading its logs"
+        // Pending only counts while a read runs (a snapshot left from a read that
+        // stopped is just old numbers).
+        let reading = model.loadingBurn
+        let behind = (b?.macs ?? []).filter { $0.answered == false }
+        let missing = behind.map { m in
+            let from = m.readAt.map { "numbers from \(Fmt.age(model.now.timeIntervalSince1970 - $0)) ago" }
+            // Pending: the read is still going there (the rest have answered).
+            if m.pending == true && reading { return "\(m.name) still reading" + (from.map { " (\($0))" } ?? "") }
+            return from.map { "\(m.name) shows \($0)" } ?? "\(m.name) is still reading its logs"
         }
+        let stale = behind.contains { $0.pending != true || !reading }
         let age = b?.generatedAt.map { "read \(Fmt.age(model.now.timeIntervalSince1970 - $0)) ago" } ?? ""
         let note = b == nil ? "" : (missing.isEmpty ? "\(Fmt.count((b?.macs ?? []).count, "Mac")) · \(age)" : "\(missing.joined(separator: " · ")) · \(age)")
         return TabToolbar(leading: {
@@ -100,7 +107,7 @@ struct BurnView: View {
                     Segmented(options: Metric.allCases.map { ($0, $0.rawValue) }, selection: $metric, height: 28, track: DS.card)
                 }
             }
-        }, note: note, warn: !missing.isEmpty,
+        }, note: note, warn: stale,
            reading: model.loadingBurn ? (b == nil || b?.days != model.insightsDays ? "Reading \(model.insightsDays) days" : "Refreshing") : nil,
            since: model.burnSince)
     }

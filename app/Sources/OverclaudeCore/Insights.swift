@@ -7,6 +7,9 @@ public struct Insights: Decodable, Sendable {
         public var id: String { name }
         public let name: String
         @Lenient public var answered: Bool?
+        /// Still reading (a progress snapshot of `insights --stream`): its numbers are
+        /// the last ones it gave, until it answers.
+        @Lenient public var pending: Bool?
         /// When this Mac's numbers were read (older than the rest when it didn't answer).
         @Lenient public var readAt: Double?
         @Lenient public var usd: Double?
@@ -142,6 +145,8 @@ public struct Insights: Decodable, Sendable {
     @Lenient public var codexQuota: [CodexQuota]?
     @Lenient public var codexActivity: [CodexActivity]?
     public let days: Int
+    /// A progress snapshot (`--stream`): some Mac is still reading; the answer follows.
+    @Lenient public var partial: Bool?
     @Lenient public var generatedAt: Double?
     @Lenient public var totalUsd: Double?
     @Lenient public var macs: [MacSummary]?

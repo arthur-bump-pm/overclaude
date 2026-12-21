@@ -14,8 +14,10 @@ enum SwapGuard {
     /// Runs swap-guard and returns its stdout. Never hangs: stderr goes to /dev/null
     /// (nothing can fill a pipe nobody reads), stdout is read as it arrives, and on
     /// timeout the process and every process under it (ssh, cswap, jq) are stopped
-    /// by PID and the call returns what it has.
-    static func run(_ args: [String], timeout: TimeInterval = 60, started: (@Sendable (pid_t) -> Void)? = nil) async throws -> Data {
+    /// by PID and the call returns what it has. `onLine` gets each whole line of stdout
+    /// as it arrives (for the progress snapshots of `--stream`), off the main thread.
+    static func run(_ args: [String], timeout: TimeInterval = 60, started: (@Sendable (pid_t) -> Void)? = nil,
+                    onLine: (@Sendable (Data) -> Void)? = nil) async throws -> Data {
         // Debug: with actions off, anything that changes something is printed, not run.
         if dryRun && !isRead(args) { return dryRunResult(args) }
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
@@ -37,7 +39,11 @@ enum SwapGuard {
                 out.fileHandleForReading.readabilityHandler = nil
                 cont.resume(with: result)
             }
-            out.fileHandleForReading.readabilityHandler = { h in st.append(h.availableData) }
+            out.fileHandleForReading.readabilityHandler = { h in
+                let d = h.availableData
+                st.append(d)
+                if let onLine { for line in st.lines(d) { onLine(line) } }
+            }
             p.terminationHandler = { _ in
                 // Whatever is still in the pipe, then hand it over.
                 out.fileHandleForReading.readabilityHandler = nil
@@ -130,8 +136,21 @@ enum SwapGuard {
     final class RunState: @unchecked Sendable {
         private let lock = NSLock()
         private var buffer = Data()
+        private var partLine = Data()
         private var done = false
         func append(_ d: Data) { lock.lock(); buffer.append(d); lock.unlock() }
+        /// The lines `d` completes (a line cut across reads waits for its end).
+        func lines(_ d: Data) -> [Data] {
+            lock.lock(); defer { lock.unlock() }
+            partLine.append(d)
+            var out: [Data] = []
+            while let nl = partLine.firstIndex(of: 0x0A) {
+                let line = partLine[partLine.startIndex..<nl]
+                if !line.isEmpty { out.append(Data(line)) }
+                partLine = Data(partLine[partLine.index(after: nl)...])
+            }
+            return out
+        }
         var data: Data { lock.lock(); defer { lock.unlock() }; return buffer }
         var isDone: Bool { lock.lock(); defer { lock.unlock() }; return done }
         /// True the first time only.
@@ -227,19 +246,42 @@ enum SwapGuard {
     }
 
     /// History across every Mac (`insights`); `cached` returns the last result at once.
-    static func insights(days: Int, cached: Bool, fresh: Bool = false) async -> Insights? {
-        var args = ["insights", "--days", "\(days)"]
-        if cached { args.append("--cached") } else if fresh { args.append("--fresh") }
-        guard let data = try? await run(args, timeout: cached ? 20 : 420) else { return nil }
+    /// With `progress`, a read that waits on a slow Mac hands over the Macs answered so
+    /// far as they come (`--stream`), the others with their last numbers.
+    static func insights(days: Int, cached: Bool, fresh: Bool = false,
+                         progress: (@Sendable (Insights) -> Void)? = nil) async -> Insights? {
+        guard let data = await read("insights", days: days, cached: cached, fresh: fresh, progress: progress.map { p in
+            { line in if let i = try? Insights.decode(line), i.partial == true { p(i) } }
+        }) else { return nil }
         return try? Insights.decode(data)
     }
 
-    /// Where the usage went and what wasted it, on every Mac (`burn`).
-    static func burn(days: Int, cached: Bool, fresh: Bool = false) async -> Burn? {
-        var args = ["burn", "--days", "\(days)"]
-        if cached { args.append("--cached") } else if fresh { args.append("--fresh") }
-        guard let data = try? await run(args, timeout: cached ? 20 : 420) else { return nil }
+    /// Where the usage went and what wasted it, on every Mac (`burn`); `progress` as above.
+    static func burn(days: Int, cached: Bool, fresh: Bool = false,
+                     progress: (@Sendable (Burn) -> Void)? = nil) async -> Burn? {
+        guard let data = await read("burn", days: days, cached: cached, fresh: fresh, progress: progress.map { p in
+            { line in if let b = try? Burn.decode(line), b.partial == true { p(b) } }
+        }) else { return nil }
         return try? Burn.decode(data)
+    }
+
+    /// A History or Burn read: its answer (the last line; with `--stream` the lines
+    /// before it are progress snapshots, handed to `progress`).
+    private static func read(_ cmd: String, days: Int, cached: Bool, fresh: Bool,
+                             progress: (@Sendable (Data) -> Void)?) async -> Data? {
+        var args = [cmd, "--days", "\(days)"]
+        if cached { args.append("--cached") } else if fresh { args.append("--fresh") }
+        let stream = progress != nil && !cached
+        guard let data = try? await run(args + (stream ? ["--stream"] : []), timeout: cached ? 20 : 420,
+                                        onLine: stream ? progress : nil) else { return nil }
+        // A kit from before --stream refuses it (a usage line, nothing on stdout).
+        if stream && data.isEmpty { return try? await run(args, timeout: 420) }
+        return lastLine(data)
+    }
+
+    static func lastLine(_ d: Data) -> Data? {
+        let lines = d.split(separator: 0x0A, omittingEmptySubsequences: true)
+        return lines.last.map { Data($0) }
     }
 
     /// Tells keepalive the app is showing login alerts, so its own pop-ups stay off.

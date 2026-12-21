@@ -2727,11 +2727,13 @@ print(json.dumps({"byModel": [models[f] for f in FAMS if f in models], "fableLim
 PYEOF
 }
 
-# burn [--days N] [--cached|--fresh] [--text]: where the usage goes, on every Mac —
-# by project, branch, kind of work and model, the costliest sessions, and the waste
-# checks (cached for 10 min in cache/burn.N.json while every Mac answered).
+# burn [--days N] [--cached|--fresh] [--text] [--stream]: where the usage goes, on
+# every Mac — by project, branch, kind of work and model, the costliest sessions, and
+# the waste checks (cached for 10 min in cache/burn.N.json while every Mac answered).
+# --stream (JSON only): one JSON per line, a progress snapshot ("partial": true) as
+# each Mac answers when the read takes over 1.5 s, then the answer (the last line).
 cmd_burn() {
-  local days=14 cached=0 fresh=0 text=0 cache d h raw script pids=""
+  local days=14 cached=0 fresh=0 text=0 stream=0 cache d h script pids=""
   [ "${1:-}" = fix ] && { shift; cmd_burn_fix "$@"; return; }
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -2739,7 +2741,8 @@ cmd_burn() {
       --cached) cached=1;;
       --fresh) fresh=1;;
       --text) text=1;;
-      *) echo "usage: swap-guard burn [--days N] [--cached|--fresh] [--text]" >&2; return 2;;
+      --stream) stream=1;;
+      *) echo "usage: swap-guard burn [--days N] [--cached|--fresh] [--text] [--stream]" >&2; return 2;;
     esac
     shift
   done
@@ -2756,46 +2759,38 @@ cmd_burn() {
   mkdir -p "$STATE_ROOT/cache" || return 1
   d="$(mktemp -d "${TMPDIR:-/tmp}/oc-burn.XXXXXX")" || return 1
   script="$(_burn_script "$days" "$fresh")"
-  printf '%s\n' "$(_mac_name)" > "$d/0.name"
-  ( printf '%s\n' "$script" | bash -s > "$d/0.raw" 2>/dev/null ) &
+  # N.run marks a Mac still reading.
+  printf '%s\n' "$(_mac_name)" > "$d/0.name"; : > "$d/0.run"
+  ( printf '%s\n' "$script" | bash -s > "$d/0.raw" 2>/dev/null; rm -f "$d/0.run" ) &
   pids="$!"
   local n=1
   for h in $(_fleet_hosts); do
-    printf '%s\n' "$h" > "$d/$n.name"
-    ( printf '%s\n' "$script" | SWAP_FLEET_TIMEOUT=8 _fleet_ssh "$h" bash -s > "$d/$n.raw" 2>/dev/null ) &
+    printf '%s\n' "$h" > "$d/$n.name"; : > "$d/$n.run"
+    ( printf '%s\n' "$script" | SWAP_FLEET_TIMEOUT=8 _fleet_ssh "$h" bash -s > "$d/$n.raw" 2>/dev/null; rm -f "$d/$n.run" ) &
     pids="$pids $!"
     n=$((n + 1))
   done
-  local waited=0 limit="${SWAP_INSIGHTS_DEADLINE:-300}" p alive
-  while :; do
-    alive=0; for p in $pids; do kill -0 "$p" 2>/dev/null && alive=1; done
-    [ "$alive" -eq 0 ] && break
-    if [ "$waited" -ge "$limit" ]; then _self_pid; for p in $pids; do _fleet_kill_tree "$p" "$_SELF_PID"; done; break; fi
-    sleep 1; waited=$((waited + 1))
-  done
-  wait 2>/dev/null
-  raw=""
-  local f base name keep="$STATE_ROOT/cache/burn-macs"
-  mkdir -p "$keep"
-  for f in "$d"/*.raw; do
-    base="${f%.raw}"; name="$(cat "$base.name" 2>/dev/null | tr -cd 'A-Za-z0-9._-')"
-    [ -n "$name" ] || continue
-    if [ "$(tail -n 1 "$f" 2>/dev/null)" = END ]; then
-      cp "$f" "$keep/$name.$days.raw" 2>/dev/null
-    elif [ -s "$keep/$name.$days.raw" ]; then
-      cp "$keep/$name.$days.raw" "$f"; raw="${raw}${name}	X
-"
-    else
-      raw="${raw}${name}	X
-"; continue
-    fi
-    raw="$raw$(awk -F '\t' -v m="$name" '$1 != "M" && $1 != "END" { print m "\t" $0 }' "$f")
-"
-  done
+  local keep="$STATE_ROOT/cache/burn-macs"
+  [ "$stream" -eq 1 ] && text=0
+  _fleet_gather_wait "$d" "$pids" "$([ "$stream" -eq 1 ] && echo _burn_snapshot)"
+  _fleet_rows "$d" "$keep" "$days" 1 > "$d/rows"
+  _burn_json "$d/rows" "$days" 0 > "$cache.tmp.$$" 2>/dev/null
   rm -rf "${d:?}"
-  # What 1% of a week is worth in usage: each hour's usage goes to the account its Mac
-  # had active (from the week readings), then is set against how far each account's
-  # week % rose between readings in the same week (no reset, not at 100%).
+  if jq -e '.macs' "$cache.tmp.$$" >/dev/null 2>&1; then mv "$cache.tmp.$$" "$cache"; _burn_out "$cache" "$text"
+  else rm -f "${cache:?}.tmp.$$"; echo '{"error":"burn-failed"}'; return 1; fi
+}
+
+# A progress snapshot for burn --stream (see _insights_snapshot); cmd_burn's d, keep, days.
+_burn_snapshot() {
+  _fleet_rows "$d" "$keep" "$days" 0 > "$d/rows.p" && _burn_json "$d/rows.p" "$days" 1 2>/dev/null
+}
+
+# _burn_json <rows file> <days> <partial 0|1> — the burn JSON from every Mac's rows
+# (_fleet_rows). Only a whole read (every Mac answered) adds to calibration.jsonl and
+# week-series.json; a progress snapshot carries "partial": true.
+_burn_json() {
+  local raw days="$2" partial="$3"
+  raw="$(cat "$1")"
   local cal
   cal="$(printf '%s' "$raw" | awk -F '\t' '$2 == "H" { print $3 "\t" $0 } $2 == "Q" { print ($3 + 1800) "\t" $0 }' | sort -t "$(printf '\t')" -k1,1n \
     | awk -F '\t' '
@@ -2831,7 +2826,7 @@ cmd_burn() {
   fi
   [ -f "$cal_log" ] && hj="$(jq -cR -s --argjson d "$days" '[split("\n")[] | fromjson? | select(type == "object" and .days == $d)] | .[-60:]' "$cal_log" 2>/dev/null)"
   printf '%s' "$hj" | jq -e 'type == "array"' >/dev/null 2>&1 || hj='[]'
-  printf '%s' "$raw" | jq -R -s -c --argjson days "$days" --argjson now "$(date +%s)" --arg cal "$cal" --argjson pm "$pm" --argjson hist "$hj" '
+  printf '%s' "$raw" | jq -R -s -c --argjson days "$days" --argjson now "$(date +%s)" --arg cal "$cal" --argjson pm "$pm" --argjson hist "$hj" --argjson partial "$partial" '
     def num: tonumber? // 0;
     def top($k): sort_by(-.usd) | .[:$k];
     def sumrows: {usd: (map(.usd) | add // 0), calls: (map(.calls) | add // 0), ctx: (map(.ctx) | add // 0), out: (map(.out) | add // 0)}
@@ -2851,7 +2846,7 @@ cmd_burn() {
      totalUsd: ([$l[] | select(.[1] == "T") | .[2] | num] | add // 0),
      calls: ([$l[] | select(.[1] == "T") | .[3] | num] | add // 0),
      macs: ([$l[] | .[0]] | unique | map(. as $m | {name: $m,
-        answered: ([$l[] | select(.[0] == $m and .[1] == "X")] | length == 0),
+        answered: ([$l[] | select(.[0] == $m and .[1] == "X")] | length == 0), pending: ([$l[] | select(.[0] == $m and .[1] == "P")] | length > 0),
         readAt: ([$l[] | select(.[0] == $m and .[1] == "T0") | .[2] | num] | first // null),
         usd: ([$l[] | select(.[0] == $m and .[1] == "T") | .[2] | num] | add // 0),
         autoCompact: ([$g[] | select(.mac == $m and .kind == "autocompact") | .name] | first // null)})),
@@ -2912,9 +2907,8 @@ cmd_burn() {
         | ([$a[] | select(.pct >= 10 and .usd > 0)]) as $ok
         | {accounts: $a, usdPerPct: (if ($ok | length) > 0 and ([$ok[].pct] | add) > 0 then (([$ok[].usd] | add) / ([$ok[].pct] | add)) else null end)}
         # Per model (tokens = context + output, as in byModel) and the separate Fable limit.
-        | . + (if $pm then ($pm | {byModel, fableLimit, fitR2, pooledR2, pooled, windowHours, windows, series, verdict}) else {} end) + {history: $hist})}' > "$cache.tmp.$$" 2>/dev/null
-  if jq -e '.macs' "$cache.tmp.$$" >/dev/null 2>&1; then mv "$cache.tmp.$$" "$cache"; _burn_out "$cache" "$text"
-  else rm -f "${cache:?}.tmp.$$"; echo '{"error":"burn-failed"}'; return 1; fi
+        | . + (if $pm then ($pm | {byModel, fableLimit, fitR2, pooledR2, pooled, windowHours, windows, series, verdict}) else {} end) + {history: $hist})}
+      + (if $partial == 1 then {partial: true} else {} end)'
 }
 
 _burn_out() { # _burn_out <json file> <text 0|1>
@@ -2983,17 +2977,173 @@ _burn_out() { # _burn_out <json file> <text 0|1>
       (.macs[] | select(.autoCompact != null) | "", "\(.name): auto-compact window \(.autoCompact)")' "$1"
 }
 
-# insights [--days N] [--cached|--fresh]: the merged JSON (cached for 10 min in
-# cache/insights.N.json, but only while every Mac answered; --cached returns the
-# cache if there is one, however old; --fresh always reads again).
+# _fleet_rows <dir> <keep dir> <days> [final 1|0] — every Mac's rows for burn and
+# insights, each line led by the Mac's name, from the answers in <dir> (N.name, N.raw;
+# N.run while that Mac is still reading). A complete answer (ending in END) is kept in
+# <keep dir> for next time; a Mac without one is marked X (not answering) and counts
+# with its last kept answer, if any. With final 0 (a progress snapshot), a Mac still
+# reading counts the same way and is also marked P (pending).
+_fleet_rows() {
+  local d="$1" keep="$2" days="$3" final="${4:-1}" f base name src
+  mkdir -p "$keep"
+  for f in "$d"/*.raw; do
+    [ -e "$f" ] || continue
+    base="${f%.raw}"; name="$(tr -cd 'A-Za-z0-9._-' < "$base.name" 2>/dev/null)"
+    [ -n "$name" ] || continue
+    src="$f"
+    if [ "$final" != 1 ] && [ -e "$base.run" ]; then
+      printf '%s\tX\n%s\tP\n' "$name" "$name"; src="$keep/$name.$days.raw"
+    elif [ "$(tail -n 1 "$f" 2>/dev/null)" = END ]; then
+      # Keep each Mac's last good answer, so a Mac that is slow or away next time
+      # still counts (marked with when it was read) instead of dropping out.
+      cp "$f" "$keep/$name.$days.raw.$$" 2>/dev/null && mv "$keep/$name.$days.raw.$$" "$keep/$name.$days.raw"
+    else
+      printf '%s\tX\n' "$name"; src="$keep/$name.$days.raw"
+    fi
+    [ -s "$src" ] || continue
+    awk -F '\t' -v m="$name" '$1 != "M" && $1 != "END" { print m "\t" $0 }' "$src"
+  done
+}
+
+# _fleet_gather_wait <dir> <pids> [snapshot function] — waits for every Mac's read
+# (SWAP_INSIGHTS_DEADLINE seconds at most, 300 by default; then what is left is stopped
+# and counts as not answering). With a function: once the read has taken 1.5 s, each
+# time another Mac has answered while one is still reading, it makes a progress
+# snapshot (in the background, so the wait goes on) and prints it when done; a snapshot
+# not done when the last Mac answers is dropped (the answer itself comes next). A
+# quick read gets none.
+_fleet_gather_wait() {
+  local d="$1" pids="$2" snap="${3:-}" waited=0 limit p alive n shown=0 f sp=""
+  limit=$(( ${SWAP_INSIGHTS_DEADLINE:-300} * 10 ))
+  _self_pid
+  while :; do
+    alive=0; for p in $pids; do kill -0 "$p" 2>/dev/null && alive=1; done
+    [ "$alive" -eq 0 ] && break
+    if [ "$waited" -ge "$limit" ]; then for p in $pids; do _fleet_kill_tree "$p" "$_SELF_PID"; done; break; fi
+    if [ -n "$snap" ] && [ "$waited" -ge 15 ]; then
+      if [ -n "$sp" ] && ! kill -0 "$sp" 2>/dev/null; then
+        wait "$sp" 2>/dev/null; sp=""
+        [ -s "$d/snap.json" ] && cat "$d/snap.json"; rm -f "$d/snap.json"
+      fi
+      n=0; for f in "$d"/*.raw; do [ -e "${f%.raw}.run" ] || n=$((n + 1)); done
+      if [ -z "$sp" ] && [ "$n" -gt "$shown" ]; then
+        ( "$snap" > "$d/snap.tmp" 2>/dev/null && mv "$d/snap.tmp" "$d/snap.json" ) &
+        sp="$!"; shown="$n"
+      fi
+    fi
+    sleep 0.1; waited=$((waited + 1))
+  done
+  [ -n "$sp" ] && _fleet_kill_tree "$sp" "$_SELF_PID"
+  wait 2>/dev/null
+  rm -f "$d/snap.json" "$d/snap.tmp"
+}
+
+# _insights_rows <now> <days> — the combined rows (mac TAB kind TAB ...) from stdin to
+# stdout, made lighter for the insights jq, which reads the same thing from them:
+#  - Codex quota readings (Q): Codex logs one every turn, tens of thousands a week,
+#    nearly all the same as the one before; of each flat stretch only its first and
+#    last reading change the chart (Huddle drops the rest itself). They are grouped as
+#    codexQuota groups them (identity, else the profile, filled in from the account's
+#    only identity; and the window), inside the same time window, and a repeated time
+#    keeps its last reading, as there. One reading of each account and identity is
+#    always kept (with the one that wins its time), as jq names the logins and fills
+#    in missing identities from them.
+#  - Usage history rows (H): their time (ts) and reset time (resetsAt), already read
+#    as jq's ep reads them, ride along as _t and _r (jq's dates are slow).
+# Any other row, and any reading or date it can't read, passes as it is.
+_insights_rows() {
+  perl -MTime::Local=timegm -e '
+    my ($now, $days) = @ARGV;
+    my $cut = $now - $days * 86400;
+    my $hcut = int($cut / 3600) * 3600;
+    my (@lines, %ids, @q);
+    my $str = qr/"((?:[^"\\]|\\.)*)"/;
+    my $num = qr/(-?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?)/;
+    # As ep: an ISO time in UTC (Z or +00:00), any fraction of a second dropped.
+    sub ep {
+      my ($s) = @_;
+      return undef unless defined $s && $s =~ /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]+)?(?:Z|\+00:00)$/;
+      return undef if $2 < 1 || $2 > 12 || $3 < 1 || $3 > 31 || $4 > 23 || $5 > 59 || $6 > 60;
+      my $t = eval { timegm($6, $5, $4, $3, $2 - 1, $1) };
+      return $t;
+    }
+    while (my $l = <STDIN>) {
+      my @f = split /\t/, $l, 3;
+      if (@f == 3 && $f[1] eq "H" && $f[2] =~ /^\{"ts":"([^"\\]*)"/) {
+        my $t = ep($1);
+        if (defined $t) {
+          my @r = $f[2] =~ /"resetsAt":"([^"\\]*)"/g;
+          my $r = @r == 1 ? ep($r[0]) : undef;
+          substr($f[2], 0, 1) = "{\"_t\":$t," . (defined $r ? "\"_r\":$r," : "");
+          $l = join "\t", @f;
+        }
+      }
+      push @lines, $l;
+      next unless @f == 3;
+      if ($f[1] eq "Q") {
+        my $j = $f[2];
+        my ($ac, $id, $idok, $m, $t, $p);
+        # The shape the collector writes, else field by field.
+        if ($j =~ /^\{"account": "([^"\\]*)", "identity": (?:null|"([^"\\]*)"), "minutes": ([0-9]+), "t": $num, "pct": $num\}\s*$/) {
+          ($ac, $id, $m, $t, $p, $idok) = ($1, $2, $3, $4, $5, 1);
+        } else {
+          ($ac) = $j =~ /"account":\s*$str/;
+          ($m) = $j =~ /"minutes":\s*$num/;
+          ($t) = $j =~ /"t":\s*$num/;
+          ($p) = $j =~ /"pct":\s*$num/;
+          if ($j =~ /"identity":\s*$str/) { $id = $1; $idok = 1 } elsif ($j =~ /"identity":\s*null/) { $idok = 1 }
+        }
+        next unless defined $ac && defined $m && defined $t && defined $p && $idok;
+        push @q, [$#lines, $ac, $id, $m + 0, $t + 0, $p + 0];
+        $ids{$ac}{$id} = 1 if defined $id && $t >= $cut;
+      } elsif ($f[1] eq "A") {
+        my ($ac) = $f[2] =~ /"account":\s*$str/;
+        my ($h) = $f[2] =~ /"h":\s*$num/;
+        $ids{$ac}{$1} = 1 if defined $ac && defined $h && $h >= $hcut && $f[2] =~ /"identity":\s*$str/;
+      }
+    }
+    my (%grp, %drop, %pair, @named);
+    for my $r (@q) {
+      my ($i, $ac, $id, $m, $t) = @$r;
+      $drop{$i} = 1;
+      next unless $t >= $cut;
+      my $pk = $ac . "\t" . (defined $id ? "i$id" : "n");
+      if (!defined $id) { my @k = keys %{ $ids{$ac} || {} }; $id = $k[0] if @k == 1 }
+      my $g = (defined $id ? $id : "profile:$ac") . "\t$m";
+      $grp{$g}{$t} = $r;          # the same time again: the last one counts
+      push @named, [$r, $g, $t] unless $pair{$pk}++;
+    }
+    for my $n (@named) {
+      my ($r, $g, $t) = @$n;
+      delete $drop{ $r->[0] };
+      delete $drop{ $grp{$g}{$t}[0] };
+    }
+    for my $g (values %grp) {
+      my @s = map { $g->{$_} } sort { $a <=> $b } keys %$g;
+      for my $k (0 .. $#s) {
+        my $p = $s[$k][5];
+        next if $k > 0 && $k < $#s && $s[$k - 1][5] == $p && $s[$k + 1][5] == $p;
+        delete $drop{ $s[$k][0] };
+      }
+    }
+    for my $k (0 .. $#lines) { print $lines[$k] unless $drop{$k} }
+  ' "$@"
+}
+
+# insights [--days N] [--cached|--fresh] [--stream]: the merged JSON (cached for 10
+# min in cache/insights.N.json, but only while every Mac answered; --cached returns the
+# cache if there is one, however old; --fresh always reads again). --stream: one JSON
+# per line, a progress snapshot ("partial": true) as each Mac answers when the read
+# takes over 1.5 s, then the answer (the last line).
 cmd_insights() {
-  local days=14 cached=0 fresh=0 cache d h raw script pids="" alias_map
+  local days=14 cached=0 fresh=0 stream=0 cache d h script pids="" alias_map
   while [ $# -gt 0 ]; do
     case "$1" in
       --days) days="${2:-}"; shift;;
       --cached) cached=1;;
       --fresh) fresh=1;;
-      *) echo "usage: swap-guard insights [--days N] [--cached|--fresh]" >&2; return 2;;
+      --stream) stream=1;;
+      *) echo "usage: swap-guard insights [--days N] [--cached|--fresh] [--stream]" >&2; return 2;;
     esac
     shift
   done
@@ -3013,49 +3163,41 @@ cmd_insights() {
   mkdir -p "$STATE_ROOT/cache" || return 1
   d="$(mktemp -d)" || return 1
   script="$(_insights_script "$days" "$fresh")"
-  # This Mac, and every fleet Mac in parallel (each answers or is left out).
-  printf '%s\n' "$(_mac_name)" > "$d/0.name"
-  ( printf '%s\n' "$script" | bash -s > "$d/0.raw" 2>/dev/null ) &
+  # This Mac, and every fleet Mac in parallel (each answers or is left out); N.run
+  # marks a Mac still reading.
+  printf '%s\n' "$(_mac_name)" > "$d/0.name"; : > "$d/0.run"
+  ( printf '%s\n' "$script" | bash -s > "$d/0.raw" 2>/dev/null; rm -f "$d/0.run" ) &
   pids="$!"
   local n=1
   for h in $(_fleet_hosts); do
-    printf '%s\n' "$h" > "$d/$n.name"
-    ( printf '%s\n' "$script" | SWAP_FLEET_TIMEOUT=8 _fleet_ssh "$h" bash -s > "$d/$n.raw" 2>/dev/null ) &
+    printf '%s\n' "$h" > "$d/$n.name"; : > "$d/$n.run"
+    ( printf '%s\n' "$script" | SWAP_FLEET_TIMEOUT=8 _fleet_ssh "$h" bash -s > "$d/$n.raw" 2>/dev/null; rm -f "$d/$n.run" ) &
     pids="$pids $!"
     n=$((n + 1))
   done
-  local waited=0 limit="${SWAP_INSIGHTS_DEADLINE:-300}" p alive
-  while :; do
-    alive=0; for p in $pids; do kill -0 "$p" 2>/dev/null && alive=1; done
-    [ "$alive" -eq 0 ] && break
-    if [ "$waited" -ge "$limit" ]; then _self_pid; for p in $pids; do _fleet_kill_tree "$p" "$_SELF_PID"; done; break; fi
-    sleep 1; waited=$((waited + 1))
-  done
-  wait 2>/dev/null
   alias_map="$(jq -c '[.accounts // {} | to_entries[] | select(.value.email != null) | {key: (.value.email | ascii_downcase), value: (.value.alias // (.value.email | split("@")[0]))}] | from_entries' "$STATE_ROOT/sequence.json" 2>/dev/null)"
   [ -n "$alias_map" ] || alias_map="{}"
-  raw=""
-  local f base name keep="$STATE_ROOT/cache/insights-macs"
-  mkdir -p "$keep"
-  for f in "$d"/*.raw; do
-    base="${f%.raw}"; name="$(cat "$base.name" 2>/dev/null | tr -cd 'A-Za-z0-9._-')"
-    [ -n "$name" ] || continue
-    if [ "$(tail -n 1 "$f" 2>/dev/null)" = END ]; then
-      # Keep each Mac's last good answer, so a Mac that is slow or away next time
-      # still counts (marked with when it was read) instead of dropping out.
-      cp "$f" "$keep/$name.$days.raw" 2>/dev/null
-    elif [ -s "$keep/$name.$days.raw" ]; then
-      cp "$keep/$name.$days.raw" "$f"; raw="${raw}${name}	X
-"
-    else
-      raw="${raw}${name}	X
-"; continue
-    fi
-    raw="$raw$(awk -F '\t' -v m="$name" '$1 != "M" && $1 != "END" { print m "\t" $0 }' "$f")
-"
-  done
+  local keep="$STATE_ROOT/cache/insights-macs"
+  _fleet_gather_wait "$d" "$pids" "$([ "$stream" -eq 1 ] && echo _insights_snapshot)"
+  _fleet_rows "$d" "$keep" "$days" 1 > "$d/rows"
+  _insights_json "$d/rows" "$days" "$alias_map" 0 > "$cache.tmp.$$" 2>/dev/null
   rm -rf "${d:?}"
-  printf '%s' "$raw" | jq -R -s -c --argjson days "$days" --argjson now "$(date +%s)" --argjson am "$alias_map" \
+  if jq -e '.macs' "$cache.tmp.$$" >/dev/null 2>&1; then mv "$cache.tmp.$$" "$cache"; cat "$cache"
+  else rm -f "${cache:?}.tmp.$$"; echo '{"error":"insights-failed"}'; return 1; fi
+}
+
+# A progress snapshot for insights --stream: the Macs answered so far, the others from
+# their last answer (marked pending). Called from cmd_insights's wait, with its d,
+# keep, days and alias_map.
+_insights_snapshot() {
+  _fleet_rows "$d" "$keep" "$days" 0 > "$d/rows.p" && _insights_json "$d/rows.p" "$days" "$alias_map" 1 2>/dev/null
+}
+
+# _insights_json <rows file> <days> <alias map JSON> <partial 0|1> — the insights JSON
+# from every Mac's rows (_fleet_rows); a progress snapshot carries "partial": true.
+_insights_json() {
+  local now; now="$(date +%s)"
+  _insights_rows "$now" "$2" < "$1" | jq -R -s -c --argjson days "$2" --argjson now "$now" --argjson am "$3" --argjson partial "$4" \
     --argjson tz "$(date +%z | awk '{ s = substr($0, 1, 1) == "-" ? -1 : 1; print s * (substr($0, 2, 2) * 3600 + substr($0, 4, 2) * 60) }')" "$JQ_EPOCH"'
     def al: if . == "?" or . == null or . == "" then "unknown" else ($am[ascii_downcase] // split("@")[0]) end;
     def hsum: map(.usd) | add // 0;
@@ -3070,7 +3212,7 @@ cmd_insights() {
     | ($si0 | with_entries(if $live[.key] then .value.title = $live[.key] else . end)) as $si
     # A Mac names itself in its rows by its own host name; use the fleet name it was read as.
     | [$l[] | select(.[1] == "H") | {fleet: .[0], row: (.[2:] | join("\t") | fromjson?)} | select(.row | type == "object")
-        | .row + {t: (.row.ts | ep), mac: .fleet}] as $hist
+        | .row + {t: (.row._t // (.row.ts | ep)), mac: .fleet}] as $hist
     | ($r | hsum) as $tot
     | ([$l[] | select(.[1] == "Q") | (.[2] | fromjson?) | select(.t >= ($now - $days * 86400))]) as $quota
     | ([$l[] | select(.[1] == "A") | .[0] as $mac | (.[2] | fromjson?) | select(.h >= (($now - $days * 86400) / 3600 | floor * 3600)) | . + {mac:$mac}]) as $activity
@@ -3090,7 +3232,7 @@ cmd_insights() {
          folder: ($si[.[0].ses].folder // ""), title: ($si[.[0].ses].title // ""), usd: hsum,
          tokens: ([.[].tok | numbers] | if length == 0 then null else add end),
          models: (group_by(.fam) | map({key: (.[0].fam | if . == null or . == "" then "other" else . end), value: hsum}) | from_entries)})),
-       macs: ([$l[] | .[0]] | unique | map(. as $m | {name: $m, answered: ([$l[] | select(.[0] == $m and .[1] == "X")] | length == 0),
+       macs: ([$l[] | .[0]] | unique | map(. as $m | {name: $m, answered: ([$l[] | select(.[0] == $m and .[1] == "X")] | length == 0), pending: ([$l[] | select(.[0] == $m and .[1] == "P")] | length > 0),
               readAt: ([$l[] | select(.[0] == $m and .[1] == "T") | .[2] | tonumber] | first // null),
               usd: ([$r[] | select(.mac == $m)] | hsum),
               activeHours: ([$r[] | select(.mac == $m) | .h] | unique | length),
@@ -3105,7 +3247,7 @@ cmd_insights() {
                        | map(sort_by(.t) | last as $z
                          # The latest reading in each hour (a reset inside the hour then shows its low).
                          | {t: (.[0].t / 3600 | floor * 3600), w: $z.w, fable: ($z.fable | numbers? // null),
-                            r: ($z.resetsAt | ep)})),
+                            r: ($z._r // ($z.resetsAt | ep))})),
               activeOn: ([$hist[] | select(.acct == $a and .active == true and .t != null)] | group_by(.mac) | map({mac: .[0].mac, hours: (map(.t / 3600 | floor) | unique | length)}))
             }) | sort_by(-.usd)),
        daily: ($r | group_by(((.h + $tz) / 86400) | floor) | map({day: ((((.[0].h + $tz) / 86400) | floor) * 86400 | todate | .[0:10]),
@@ -3120,9 +3262,7 @@ cmd_insights() {
               | sort_by(-.usd) | .[:25]),
        folders: ($r | map(. + {folder: ($si[.ses].folder // "?")}) | group_by(.mac + "|" + .folder)
               | map({mac: .[0].mac, folder: .[0].folder, usd: hsum, sessions: (map(.ses) | unique | length)}) | sort_by(-.usd) | .[:15]),
-       swaps: ([$hist[] | select(.ev == "swap")] | sort_by(-.t) | map({t, mac, from, to, by}))}' > "$cache.tmp.$$" 2>/dev/null
-  if jq -e '.macs' "$cache.tmp.$$" >/dev/null 2>&1; then mv "$cache.tmp.$$" "$cache"; cat "$cache"
-  else rm -f "${cache:?}.tmp.$$"; echo '{"error":"insights-failed"}'; return 1; fi
+       swaps: ([$hist[] | select(.ev == "swap")] | sort_by(-.t) | map({t, mac, from, to, by}))} + (if $partial == 1 then {partial: true} else {} end)'
 }
 
 # dash [--from FILE]: everything at a glance in the terminal, in % used (like the

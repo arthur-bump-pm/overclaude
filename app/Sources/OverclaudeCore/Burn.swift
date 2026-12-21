@@ -42,6 +42,8 @@ public struct Burn: Decodable, Sendable {
         public var id: String { name }
         public let name: String
         @Lenient public var answered: Bool?
+        /// Still reading (a progress snapshot of `burn --stream`).
+        @Lenient public var pending: Bool?
         @Lenient public var readAt: Double?
         @Lenient public var usd: Double?
         @Lenient public var autoCompact: String?
@@ -99,6 +101,8 @@ public struct Burn: Decodable, Sendable {
     }
 
     public let days: Int
+    /// A progress snapshot (`--stream`): some Mac is still reading; the answer follows.
+    @Lenient public var partial: Bool?
     @Lenient public var generatedAt: Double?
     @Lenient public var totalUsd: Double?
     @Lenient public var codex: Codex?
