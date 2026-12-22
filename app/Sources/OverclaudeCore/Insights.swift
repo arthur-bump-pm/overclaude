@@ -29,20 +29,35 @@ public struct Insights: Decodable, Sendable {
         @Lenient public var fable: Double?
         /// When the week this reading belongs to resets.
         @Lenient public var r: Double?
+        /// Codex only, set by `weeklyAccounts`: this reading follows an early reset, and
+        /// the week it ended had this many seconds to go. (Codex starts a new week at an
+        /// early reset, so its date says nothing there, and it drifts while unused.)
+        public var earlyBy: Double? = nil
         public var date: Date { Date(timeIntervalSince1970: t) }
+
+        private enum CodingKeys: String, CodingKey { case t, w, fable, r }
+        public init(t: Double, w: Double? = nil, fable: Double? = nil, r: Double? = nil, earlyBy: Double? = nil) {
+            self.t = t; self.earlyBy = earlyBy
+            self.w = w; self.fable = fable; self.r = r
+        }
     }
 
     public struct Drop: Sendable {
         public let at: Date
         public let from: Double
         public let to: Double
-        /// True when the reset date stayed the same: not the week rolling over.
-        public let early: Bool
         public enum Kind: Sendable { case weekly, coupon, fable }
-        /// weekly: the reset date moved on. coupon: same reset date and the week went
-        /// back to about 0% (a weekly reset coupon). fable: same reset date but the week
-        /// kept some of its use, so only the Fable part was taken off (a Fable reset).
-        public var kind: Kind { !early ? .weekly : (to <= 2 ? .coupon : .fable) }
+        /// weekly: the week ended. coupon: a reset coupon emptied it before its date
+        /// (Claude keeps the date, Codex starts a new week; a reset Codex gave everyone
+        /// looks the same). fable: only the Fable part was taken off the week.
+        public let kind: Kind
+        /// Seconds the week had left when an early reset came (nil: its date is not known).
+        public let left: Double?
+        /// Before the week was over: a coupon or a Fable reset.
+        public var early: Bool { kind != .weekly }
+        /// Points of the week given back: all of it for a coupon (what the next reading
+        /// shows was used since), the Fable part for a Fable reset.
+        public var back: Double { kind == .fable ? from - to : from }
     }
     public struct MacHours: Decodable, Sendable {
         public let mac: String
@@ -124,6 +139,8 @@ public struct Insights: Decodable, Sendable {
         public let minutes: Int
         public let t: Double
         public let pct: Double
+        /// When that window resets (kits from 1.20.3 on send it).
+        @Lenient public var r: Double?
     }
     public struct GrokQuota: Decodable, Sendable {
         public let account: String
@@ -174,11 +191,12 @@ public struct Insights: Decodable, Sendable {
                 if minutes != 10080 { alias += " · \(minutes == 300 ? "5h" : "\(minutes) min")" }
                 while result.contains(where: { $0.alias == alias }) { alias += " (Codex)" }
                 let sorted = samples.sorted { $0.t < $1.t }
+                let early = minutes == 10080 ? Self.codexEarly(sorted) : [:]
                 // The endpoints of a plateau draw the same step as every identical sample.
                 let points = sorted.indices.compactMap { i -> Point? in
                     let p = sorted[i]
                     if i > 0 && i + 1 < sorted.count && sorted[i - 1].pct == p.pct && sorted[i + 1].pct == p.pct { return nil }
-                    return Point(t: p.t, w: p.pct)
+                    return Point(t: p.t, w: p.pct, earlyBy: early[i])
                 }
                 var row = Account(alias: alias, series: points)
                 row.shortWindow = minutes != 10080
@@ -205,16 +223,42 @@ public struct Insights: Decodable, Sendable {
         return result
     }
 
+    /// Which readings of a Codex week follow an early reset, with the seconds the week had
+    /// left: its date was over an hour away, or (no date sent) the fall came sooner after
+    /// the last one than a week takes.
+    static func codexEarly(_ s: [CodexQuota]) -> [Int: Double] {
+        var out: [Int: Double] = [:], last: Double? = nil
+        var date: Double? = nil   // the running week's, from its latest reading that had one
+        for i in s.indices.dropFirst() {
+            if let r = s[i - 1].r, s[i - 1].pct > 0 { date = r }
+            guard s[i - 1].pct - s[i].pct >= 10 else { continue }
+            if let ends = date ?? last.map({ $0 + 7 * 86_400 }), ends - s[i].t > (date == nil ? 2 : 1) * 3_600 { out[i] = ends - s[i].t }
+            last = s[i].t; date = nil
+        }
+        return out
+    }
+
+    /// The early reset between two readings of one account, nil when there was none: the
+    /// week % fell by 10 points or more and its week was not over. All of it gone (about
+    /// 0%, or more than its Fable use can account for: a full Fable limit is half a week)
+    /// is a reset coupon; less is a Fable reset, which takes off only the Fable part.
+    public static func earlyReset(from q: Point, to p: Point) -> Drop? {
+        guard let a = q.w, let b = p.w, a - b >= 10 else { return nil }
+        if let left = p.earlyBy { return Drop(at: p.date, from: a, to: b, kind: .coupon, left: left) }
+        // Same day boundary as `weekRolled`; a date moved back a day or more is not one.
+        guard let qr = q.r, let pr = p.r, abs(qr - pr) < 86_400 else { return nil }
+        let coupon = b <= 2 || a - b > (q.fable ?? 100) / 2 + 5
+        return Drop(at: p.date, from: a, to: b, kind: coupon ? .coupon : .fable, left: max(0, pr - p.t))
+    }
+
     /// Points where an account's week % fell by 10 points or more: a weekly reset
-    /// (the reset date moved on), or a coupon or Fable reset (same reset date; see Kind).
+    /// (the reset date moved on), or an early one (a coupon or a Fable reset).
     public static func drops(_ series: [Point]) -> [Drop] {
         var out: [Drop] = []
         var prev: Point?
         for p in series {
             if let q = prev, let a = q.w, let b = p.w, a - b >= 10 {
-                // Same day boundary as `weekRolled`; a date moved back a day or more counts too.
-                let early = q.r != nil && p.r != nil && abs((q.r ?? 0) - (p.r ?? 0)) < 86_400
-                out.append(Drop(at: p.date, from: a, to: b, early: early))
+                out.append(earlyReset(from: q, to: p) ?? Drop(at: p.date, from: a, to: b, kind: .weekly, left: nil))
             }
             if p.w != nil { prev = p }
         }

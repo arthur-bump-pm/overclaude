@@ -177,6 +177,42 @@ public struct UsageEntry: Decodable, Sendable, Identifiable {
     @Lenient public var best: Bool?
     @Lenient public var windows: [CodexWindow]?
     @Lenient public var limitReached: Bool?
+    /// The last reset coupon or Fable reset of the running week (Claude), read off its
+    /// week %: Claude does not say how many coupons are left.
+    @Lenient public var earlyReset: EarlyReset?
+    /// Reset coupons not used yet (Codex says how many).
+    @Lenient public var resetCoupons: ResetCoupons?
+
+    public struct EarlyReset: Decodable, Sendable {
+        @Lenient public var at: FlexDate?
+        /// The week % before it, and the points it gave back.
+        @Lenient public var from: Double?
+        @Lenient public var back: Double?
+        /// "coupon" (the whole week) or "fable" (its Fable part).
+        @Lenient public var kind: String?
+        public var isCoupon: Bool { kind == "coupon" }
+    }
+    public struct ResetCoupons: Decodable, Sendable {
+        @Lenient public var left: Int?
+        /// The first one to expire.
+        @Lenient public var expiresAt: FlexDate?
+    }
+
+    /// When a coupon emptied the running week: its even pace starts over there.
+    public var couponAt: Date? { earlyReset?.isCoupon == true ? earlyReset?.at?.date : nil }
+
+    /// "Reset coupon used today 10:53 (+100%)", nil when there was none this week.
+    public func earlyResetText(now: Date) -> String? {
+        guard let e = earlyReset, let at = e.at?.date else { return nil }
+        let back = e.back.map { " (+\(Fmt.int($0.rounded()))%)" } ?? ""
+        return (e.isCoupon ? "Reset coupon used " : "Fable reset ") + Fmt.when(at, now: now) + back
+    }
+
+    /// "1 reset coupon left, until Sat 14:07", nil when none is left or it is not known.
+    public func couponsLeftText(now: Date) -> String? {
+        guard let c = resetCoupons, let n = c.left, n > 0, (c.expiresAt?.date ?? .distantFuture) > now else { return nil }
+        return "\(Fmt.count(n, "reset coupon")) left" + (c.expiresAt.map { ", until \(Fmt.when($0.date, now: now))" } ?? "")
+    }
 
     public var displayName: String {
         guard isCodex else { return alias }

@@ -65,7 +65,7 @@ struct HistoryView: View {
                         DashCard(title: "What to change", sub: filter.isEmpty ? "From the last \(ins.days) days. Click one to look at it."
                                  : "All accounts and Macs · last \(ins.days) days, not the filters. Click one to look at it.") { findings(model.historyFindings) }.arrive(1)
                     }
-                    DashCard(title: "Quota used, every account", sub: quotaView == .total ? "Weeks of quota used since the first reading: a reset adds on top, so the slope is the pace" : weekSub(model.weeklyAccounts)) {
+                    DashCard(title: "Quota used, every account", sub: quotaView == .total ? "Weeks of quota used since the first reading: a reset or a coupon adds on top, so the slope is the pace" : weekSub(model.weeklyAccounts)) {
                         Segmented(options: QuotaChart.Mode.allCases.map { ($0, $0.rawValue) }, selection: $quotaView, height: 26, track: DS.row)
                     } content: { weekChart(ins) }.arrive(2)
                     Pair(width: width, lead: 0.62) {
@@ -82,7 +82,7 @@ struct HistoryView: View {
                     }.arrive(4)
                     if !model.weekUse.isEmpty {
                         DashCard(title: "Weeks: hours of use until full",
-                                 sub: "Each Claude account's week, reset to reset. Full = \(Int(model.weekFullAt))% or more (readings are whole percents). Hours of use = clock hours with work on any Mac (sessions at once count once).") {
+                                 sub: "Each Claude account's week, reset to reset. Full = \(Int(model.weekFullAt))% or more (readings are whole percents). Hours of use = clock hours with work on any Mac (sessions at once count once). A reset coupon empties the week, so a week with one is two rounds.") {
                             Segmented(options: WeeksCard.View_.allCases.map { ($0, $0.rawValue) }, selection: $weeksView, height: 26, track: DS.row)
                         } content: {
                             WeeksCard(weeks: model.weekUse, hours: model.weekHours, now: model.now, fullAt: model.weekFullAt, readDays: ins.days,
@@ -307,7 +307,7 @@ struct HistoryView: View {
 
     private func finding(_ f: HistoryFinding) -> some View {
         let on = focused(f.focus)
-        let icon = ["full": "gauge.with.dots.needle.100percent", "unused": "hourglass.bottomhalf.filled",
+        let icon = ["full": "gauge.with.dots.needle.100percent", "coupon": "ticket", "unused": "hourglass.bottomhalf.filled",
                     "value": "dollarsign.circle", "hours": "clock"][f.id] ?? "lightbulb"
         let tint = f.id == "full" || f.id == "unused" ? DS.warn : DS.muted
         return Button {
@@ -498,12 +498,16 @@ struct HistoryView: View {
             let s = stats[k]
             let left = s?.lastLeft
             let capped = (s?.cappedSeconds ?? 0) / 3600
-            let resets = (s?.resets ?? []).map { "\(Fmt.day($0.at)): \(Int($0.left.rounded()))% unused" }
+            let resets = (s?.resets ?? []).map { "\(Fmt.day($0.at)): \(Int($0.left.rounded()))% unused" + ($0.coupon == nil ? "" : " (after an early reset)") }
             var help = [String]()
             if !resets.isEmpty { help.append("Resets in this view:\n" + resets.joined(separator: "\n")) }
+            for e in s?.early ?? [] {
+                let what = e.kind == .fable ? "Fable reset" : k.hasPrefix("codex") ? "Early reset (a coupon, or one given to everyone)" : "Reset coupon"
+                help.append("\(what), +\(Int(e.back.rounded()))%: \(e.story(now: model.now))")
+            }
             if let s, s.cappedDays > 0 { help.append("Full (\(Int(full))% or more) on \(Fmt.count(s.cappedDays, "day"))") }
             if let s, s.usedPct > 0 { help.append("\(Int(s.usedPct.rounded()))% of a week used in this view") }
-            return RankRow(id: k, title: name(k), tint: color(k),
+            return RankRow(id: k, title: name(k), detail: couponDetail(s), tint: color(k),
                            values: [hours[k].map { "\($0) h" } ?? "–",
                                     a.accountUsd[k].map { Fmt.money($0) } ?? "–",
                                     left.map { "\(Int($0.rounded()))%" } ?? "–",
@@ -521,6 +525,14 @@ struct HistoryView: View {
                           tap: { k, add in model.historyFilter.pick(account: k, add: add) }, active: filter.accounts)
             }
         }
+    }
+
+    /// Under an account's name: the coupons it used in this view and how much of them it used.
+    private func couponDetail(_ s: QuotaStats?) -> String {
+        let used = (s?.early ?? []).filter { $0.kind == .coupon }
+        guard let last = used.last else { return "" }
+        let what = s?.account.hasPrefix("codex") == true ? "early reset" : "reset coupon"
+        return (used.count == 1 ? what : "\(used.count) \(what)s, last") + " \(Fmt.day(last.at)): \(last.usedText)"
     }
 
     // MARK: sessions

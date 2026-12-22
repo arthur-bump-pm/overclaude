@@ -84,6 +84,58 @@ public struct QuotaStats: Identifiable, Sendable {
         public let at: Date
         /// Percent of the week still unused when it reset (100 - the last reading).
         public let left: Double
+        /// The reset coupon used in that week: what was left is then the coupon's (nil: none).
+        public var coupon: Date? = nil
+    }
+    /// An early reset in the stretch and what came of it: a coupon used (the whole week
+    /// back) or a Fable reset (its Fable part back).
+    public struct Early: Sendable {
+        public let at: Date
+        public let kind: Insights.Drop.Kind
+        public let from: Double
+        public let to: Double
+        /// Seconds the week still had to run (nil: not known).
+        public let left: Double?
+        /// Seconds it had sat full when the reset came.
+        public let fullFor: Double
+        /// Points used from then to the week's own reset (to the next coupon, or to now).
+        public var usedAfter = 0.0
+        /// Work value over the same time (nil: no prices).
+        public var usdAfter: Double? = nil
+        /// When that ended; nil while it still runs.
+        public var ended: Date? = nil
+
+        /// Points given back (`Drop.back`).
+        public var back: Double { kind == .fable ? from - to : from }
+        /// Of those, the ones used: use past what the week had left anyway.
+        public var used: Double { min(back, max(0, usedAfter - (100 - from))) }
+        /// What that use was worth; nil when too little was used to say.
+        public var usd: Double? {
+            guard let u = usdAfter, u > 0, usedAfter >= 5 else { return nil }
+            return u * used / usedAfter
+        }
+        /// When the week it came in resets: what is left of it goes then.
+        public var expires: Date? { left.map { at.addingTimeInterval($0) } }
+
+        /// How much of it was used, in points: "26 of 100% used so far", "84 of 96% used".
+        public var usedText: String {
+            "\(Fmt.int(used.rounded())) of \(Fmt.int(back.rounded()))% used" + (ended == nil ? " so far" : "")
+        }
+        /// When it came, what of it was used and what that was worth, in one or two sentences.
+        public func story(now: Date, calendar: Calendar = .current) -> String {
+            func span(_ s: Double) -> String { s < 48 * 3_600 ? Fmt.useLeft(s / 3_600) : String(format: "%.1f days", s / 86_400) }
+            // The day only: the readings are by the hour.
+            var when = Fmt.day(at)
+            if fullFor >= 1_800 { when += ", after sitting full for \(span(fullFor))" }
+            else if from < 95 { when += ", with \(Fmt.int((100 - from).rounded()))% of the week still left" }
+            if let left, left >= 3_600 { when += ", \(span(left)) before the week's reset" }
+            var out = "\(when). \(usedText)"
+            if let usd, used >= 1 { out += " (\(Fmt.money(usd)) of work)" }
+            let lost = back - used
+            if ended == nil, lost >= 1 { out += expires.map { "; the rest goes \(Fmt.when($0, now: now, calendar: calendar))" } ?? "" }
+            else if ended != nil, lost >= 1 { out += "; \(Fmt.int(lost.rounded()))% went unused" }
+            return out + "."
+        }
     }
     /// The chart line's alias (unique per line).
     public let id: String
@@ -92,13 +144,15 @@ public struct QuotaStats: Identifiable, Sendable {
     /// The name shown for it (the chart's).
     public let name: String
     public var resets: [Reset] = []
+    /// Coupons used and Fable resets, oldest first.
+    public var early: [Early] = []
     /// Time spent at or above the cap.
     public var cappedSeconds = 0.0
     /// Local days on which it was full at some point.
     public var cappedDays = 0
     /// Local days the readings cover (from the first reading in the stretch).
     public var daysCovered = 0
-    /// Percent points of quota used (rises only; each reset starts from 0).
+    /// Percent points of quota used (rises only; each reset, a coupon too, starts from 0).
     public var usedPct = 0.0
     /// The account's work value over the part of the stretch its readings cover
     /// (nil: no prices, e.g. Grok), so value and quota cover the same hours.
@@ -123,7 +177,8 @@ public struct QuotaStats: Identifiable, Sendable {
 
     /// One row per weekly line on the quota chart (5-hour windows left out). A Claude
     /// week resets when its reset date moves on (so a week left at 6% still counts);
-    /// Codex and Grok send no reset date, so a fall of 10 points or more stands in.
+    /// for Codex and Grok a fall of 10 points or more stands in. A coupon or a Fable reset
+    /// comes before that and is no weekly reset: it goes in `early`, with what was used of it.
     /// Time full: from each reading at or above `cap` to the next one, for as long as
     /// the next is full too (up to a day), else at most an hour (gaps in the readings
     /// are the Mac being off, not the account being full).
@@ -146,23 +201,46 @@ public struct QuotaStats: Identifiable, Sendable {
                 while d.timeIntervalSince1970 < hi { s.daysCovered += 1; d = calendar.date(byAdding: .day, value: 1, to: d) ?? to }
             }
             var cappedDays = Set<Date>()
+            var coupon: Date? = nil        // the coupon used in the running week
+            var fullSince: Double? = nil   // when the running stretch at the cap began
+            // What an early reset gave back is used up to the end of its week, or the next coupon.
+            func close(_ t: Double) {
+                for j in s.early.indices where s.early[j].ended == nil { s.early[j].ended = Date(timeIntervalSince1970: t) }
+            }
             for (i, p) in pts.enumerated() {
                 let w = p.w ?? 0
                 if p.t >= lo && p.t <= hi { s.latest = w }
                 if i > 0 {
                     let q = pts[i - 1], qw = q.w ?? 0
+                    let early = Insights.earlyReset(from: q, to: p)
                     let reset: Bool
-                    if let moved = Insights.weekRolled(from: q, to: p) { reset = moved }
+                    if early != nil { reset = false }
+                    else if let moved = Insights.weekRolled(from: q, to: p) { reset = moved }
                     else { reset = qw - w >= 10 }
                     if p.t >= lo && p.t <= hi {
-                        if reset {
-                            s.resets.append(Reset(at: p.date, left: max(0, 100 - qw)))
-                            s.usedPct += w
-                        } else if w > qw {
-                            s.usedPct += w - qw
+                        // Codex runs on past the date the week had: what the reset gave
+                        // back counts up to there, the next week would have come anyway.
+                        for j in s.early.indices where s.early[j].ended == nil {
+                            if let e = s.early[j].expires?.timeIntervalSince1970, p.t > e { s.early[j].ended = Date(timeIntervalSince1970: e) }
                         }
+                        var rose = 0.0
+                        if reset {
+                            s.resets.append(Reset(at: p.date, left: max(0, 100 - qw), coupon: coupon))
+                            close(p.t)
+                            s.usedPct += w
+                        } else if let e = early {
+                            if e.kind == .coupon { close(p.t); rose = w; s.usedPct += w }   // the week starts at 0% again
+                            s.early.append(Early(at: e.at, kind: e.kind, from: e.from, to: e.to, left: e.left,
+                                                 fullFor: fullSince.map { p.t - $0 } ?? 0))
+                        } else if w > qw {
+                            rose = w - qw
+                            s.usedPct += rose
+                        }
+                        for j in s.early.indices where s.early[j].ended == nil { s.early[j].usedAfter += rose }
                     }
+                    if reset { coupon = nil } else if early?.kind == .coupon { coupon = p.date }
                 }
+                if w < cap { fullSince = nil } else if fullSince == nil { fullSince = p.t }
                 if w >= cap {
                     let next = i + 1 < pts.count ? pts[i + 1] : nil
                     let stays = (next?.w ?? 0) >= cap
@@ -182,6 +260,11 @@ public struct QuotaStats: Identifiable, Sendable {
                 }
             }
             s.cappedDays = cappedDays.count
+            for j in s.early.indices {
+                let e = s.early[j]
+                if e.ended == nil, let x = e.expires, x < to { s.early[j].ended = x }
+                s.early[j].usdAfter = usd(key, e.at, s.early[j].ended ?? to)
+            }
             return s
         }
     }
@@ -198,10 +281,12 @@ public struct HistoryFinding: Identifiable, Sendable, Equatable {
     public let detail: String
     public let focus: Focus?
 
-    /// 2–4 findings about how the accounts are used, most pressing first: an account
-    /// that keeps running out, one that leaves much of its week unused, where each 1%
-    /// buys the most work, and the hours most work falls in.
-    public static func compute(quota: [QuotaStats], activity: ActivitySummary, days: Int) -> [HistoryFinding] {
+    /// Up to 5 findings about how the accounts are used, most pressing first: an account
+    /// that keeps running out, what the reset coupons used gave back, an account that
+    /// leaves much of its week unused, where each 1% buys the most work, and the hours
+    /// most work falls in.
+    public static func compute(quota: [QuotaStats], activity: ActivitySummary, days: Int,
+                               now: Date = Date(), calendar: Calendar = .current) -> [HistoryFinding] {
         var out: [HistoryFinding] = []
         // Somewhere to move work to: the emptiest account of the same kind (Claude work
         // can't move to a Codex account).
@@ -227,11 +312,40 @@ public struct HistoryFinding: Identifiable, Sendable, Equatable {
                              detail: detail, focus: .account(f.account)))
         }
 
+        // Reset coupons used: what each gave back, and how much of that was used. Codex can
+        // also reset everyone's week early, which reads the same, so it is told apart.
+        let early = quota.flatMap { q in q.early.filter { $0.kind == .coupon }.map { (q: q, e: $0) } }.sorted { $0.e.at > $1.e.at }
+        let coupons = early.filter { kind($0.q) != "codex" }, codex = early.filter { kind($0.q) == "codex" }
+        func weeks(_ l: [(q: QuotaStats, e: QuotaStats.Early)]) -> String { String(format: "%.1f", l.reduce(0) { $0 + $1.e.back } / 100) }
+        func list(_ l: [(q: QuotaStats, e: QuotaStats.Early)]) -> String {
+            l.prefix(3).map { "\($0.q.name) \(Fmt.day($0.e.at)): \($0.e.usedText)" }.joined(separator: " · ") + (l.count > 3 ? " · and \(l.count - 3) more." : ".")
+        }
+        if let first = coupons.first ?? codex.first {
+            var title: String, detail: String
+            if coupons.count == 1 {
+                title = "A reset coupon gave \(first.q.name) \(Fmt.int(first.e.back.rounded()))% of a week back"
+                detail = "Used \(first.e.story(now: now, calendar: calendar))"
+            } else if coupons.count > 1 {
+                title = "\(coupons.count) reset coupons gave back \(weeks(coupons)) weeks of quota"
+                detail = list(coupons) + " What is not used by the reset is lost."
+            } else {
+                title = "Codex reset early \(codex.count == 1 ? "once" : "\(codex.count) times"), \(weeks(codex)) weeks of quota back"
+                detail = list(codex) + " A coupon, or a reset given to everyone: the readings can't tell."
+            }
+            if !coupons.isEmpty, !codex.isEmpty {
+                detail += " Codex also reset early \(codex.count == 1 ? "once" : "\(codex.count) times") (\(weeks(codex)) weeks back): coupons, or resets given to everyone."
+            }
+            out.append(.init(id: "coupon", title: title, detail: detail, focus: .account(first.q.account)))
+        }
+
         // Left on the table.
         if let u = quota.filter({ ($0.lastLeft ?? 0) >= 25 }).max(by: { ($0.lastLeft ?? 0) < ($1.lastLeft ?? 0) }), let left = u.lastLeft {
             var detail = "Its week reset with that much still unused."
+            if let c = u.resets.last?.coupon {
+                detail = "A reset coupon had emptied that week on \(Fmt.day(c)): what was left of it went at the reset."
+            }
             if u.resets.count > 1, let avg = u.averageLeft {
-                detail = "Across \(u.resets.count) resets it left \(Fmt.int(avg.rounded()))% on average."
+                detail = (u.resets.last?.coupon == nil ? "" : detail + " ") + "Across \(u.resets.count) resets it left \(Fmt.int(avg.rounded()))% on average."
             }
             detail += " Use it first when its reset is close."
             out.append(.init(id: "unused", title: "\(u.name) left \(Fmt.int(left.rounded()))% unused at its last reset",
@@ -265,7 +379,7 @@ public struct HistoryFinding: Identifiable, Sendable, Equatable {
                                  focus: .hours(best..<(best + span))))
             }
         }
-        return Array(out.prefix(4))
+        return Array(out.prefix(5))
     }
 }
 

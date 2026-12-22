@@ -106,6 +106,18 @@ assert_eq "$(j '.week.series[1].fable.measured')" "false" "week 2: Fable too lig
 assert_eq "$(near "$(j '.week.series[1].opus.usdPerPct')" 20)" "yes" "week 2: Opus still \$20 per 1%"
 assert_eq "$(j '.week.verdict.state')" "same" "a light Fable week is not a change"
 logs "$oo" "$fo"
+# An early reset inside a window (a Fable reset takes 12 points off, a coupon all of it)
+# sets the whole window's dollars against a small rise, which made 1% look dearer: the fit
+# starts over after the fall. Twelve weeks at $20 per 1%, $100 an hour, a reading an hour.
+raw="$HOME/fit.raw"
+awk 'BEGIN { for (wk = 0; wk < 12; wk++) { t0 = 1790000000 - 1790000000 % 3600 + wk * 604800; w = 0
+    for (h = 0; h <= 17; h++) { t = t0 + h * 3600
+      if (h > 0) { w += 5; if (h == 7) w -= 12; if (h == 13 && wk % 2) w = 4 }
+      printf "x\tH\t%d\twork\ttrue\t%s\tweek-%02d-----\t0\n", t, w, wk
+      printf "x\tY\t%d\topus\twork\t100\t1000\t100\n", t } } }' > "$raw"
+f="$(python3 -I -c "$( . "$SG"; _burn_fit_py )" "$raw" 3 "" 0)"
+assert_eq "$(near "$(printf '%s' "$f" | jq -r '.byModel[] | select(.model == "opus") | .usdPerPct')" 20)" "yes" "early resets in the readings: 1% of a week is still \$20 of Opus"
+assert_eq "$(near "$(printf '%s' "$f" | jq -r .pooled.usdPerPct)" 20)" "yes" "and so is the pooled rate"
 # Without a working python3 the read still works, with the pooled figure only.
 mkdir -p "$HOME/nopy"; printf '#!/bin/sh\nexit 1\n' > "$HOME/nopy/python3"; chmod +x "$HOME/nopy/python3"
 readings 20 20

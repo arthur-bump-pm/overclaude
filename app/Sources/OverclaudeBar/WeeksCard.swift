@@ -53,6 +53,13 @@ struct WeeksCard: View {
                         .overlay(Hatch(color: DS.muted).clipShape(RoundedRectangle(cornerRadius: 2)))
                     Text("full until it reset").font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
                 }
+                if weeks.contains(where: \.afterCoupon) {
+                    HStack(spacing: 5) {
+                        Circle().strokeBorder(DS.muted, lineWidth: 1.6).frame(width: 8, height: 8)
+                        Text("reset coupon").font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
+                    }
+                    .help("A reset coupon emptied the week before its date: a new round starts there, up to the week's own reset.")
+                }
             } else if view == .hours {
                 HStack(spacing: 5) {
                     Circle().strokeBorder(DS.muted, lineWidth: 1.5).frame(width: 8, height: 8)
@@ -66,7 +73,9 @@ struct WeeksCard: View {
         let ordered = accounts.flatMap { k in weeks.filter { $0.account == k }.sorted { $0.end > $1.end } }
         let rows: [RankRow] = ordered.map { w in
             let full = w.daysFull(now: now)
-            var detail = "week to \(Self.weekEnd(w.end))"
+            var detail = "week to \(Self.weekEnd(w.resetsAt))"
+            if w.endedByCoupon { detail += " · before coupon" } else if w.afterCoupon { detail += " · after coupon" }
+            if w.fableBack > 0 { detail += " · Fable reset" }
             if w.inProgress { detail += " · so far" }
             if w.partial { detail += " · logs cover part of it" } else if w.doubtful { detail += " · most use not in these logs" }
             let toFull: String = w.hoursToFull.map { "\($0) h" } ?? (w.inProgress ? "\(Int(w.peak))% so far" : "never (\(Int(w.peak))%)")
@@ -81,7 +90,10 @@ struct WeeksCard: View {
                            sortKeys: [Double(w.hoursToFull ?? -1), w.fullAt?.timeIntervalSince1970 ?? -1, full ?? -1,
                                       Double(w.hours), Double(w.sessionHours), w.usd],
                            help: w.partial ? "The logs read start after this week began, or the readings start with the week already used: its hours undercount."
-                               : w.doubtful ? "Full, but far less work is recorded than a usual full week: most of its use is not in these logs."
+                               : w.doubtful ? "Far less work is recorded than its week % stands for: most of its use is not in these logs."
+                               : w.fableBack > 0 ? "A Fable reset gave \(Int(w.fableBack.rounded()))% of the week back before it was full, so it took more use than a whole week: left out of the trend."
+                               : w.endedByCoupon ? "A reset coupon emptied this week on \(Fmt.day(w.end)), before its date: its use up to then."
+                               : w.afterCoupon ? "The same week after its reset coupon of \(Fmt.day(w.start)): its use from 0% again, up to the week's own reset."
                                : "")
         }
         return RankTable(first: "Account · week", columns: [("To full", 74), ("Became full", 104), ("Full for", 56),
@@ -90,6 +102,10 @@ struct WeeksCard: View {
                              if let w = weeks.first(where: { $0.id == k }) { onPick(w.account, add) }
                          }, active: Set(weeks.filter { picked.contains($0.account) }.map(\.id)))
     }
+
+    /// "to Fri 25 Dec", or "to its coupon, Tue 22 Dec" for a round a coupon ended.
+    static func until(_ w: WeekUse) -> String { (w.endedByCoupon ? "to its coupon, " : "to ") + weekEnd(w.end) }
+    static func fullName(_ w: WeekUse) -> String { w.endedByCoupon ? "full before its coupon" : "full before it reset" }
 
     static func weekEnd(_ d: Date) -> String {
         let f = DateFormatter(); f.locale = Locale(identifier: "en_GB"); f.dateFormat = "EEE d MMM"
@@ -189,9 +205,9 @@ struct WeekLanes: View {
                 var g = ctx
                 g.opacity = (w.unsure ? 0.5 : 1) * (off(k) ? 0.3 : 1)
                 g.fill(Path(roundedRect: track, cornerRadius: 5), with: .color(DS.row))
-                // The stretch it sat full, hatched.
-                if let f = w.fullAt?.timeIntervalSince1970 {
-                    let fx = x(f, plotW), ex = x(min(b, nowT), plotW)
+                // The stretches it sat full, hatched (a Fable reset can end one early).
+                for s in w.fullSpans {
+                    let fx = x(s.lowerBound.timeIntervalSince1970, plotW), ex = x(min(s.upperBound.timeIntervalSince1970, nowT), plotW)
                     let r = CGRect(x: fx, y: y + 16, width: max(0, ex - fx), height: laneH - 16)
                     var h = g
                     h.clip(to: Path(roundedRect: r, cornerRadius: 3))
@@ -203,19 +219,25 @@ struct WeekLanes: View {
                 // Each hour with work: a tick.
                 let hw = max(1.5, x(a + 3600, plotW) - x(a, plotW))
                 for t in hours[k] ?? [] where t >= a && t < b {
-                    let after = w.fullAt.map { t > $0.timeIntervalSince1970 } ?? false
+                    let after = w.fullSpans.contains { t > $0.lowerBound.timeIntervalSince1970 && t < $0.upperBound.timeIntervalSince1970 }
                     g.fill(Path(CGRect(x: x(t, plotW), y: y + 18, width: hw, height: laneH - 22)), with: .color(c.opacity(after ? 0.35 : 1)))
                 }
-                // The label: hours it took, or how far it got.
-                let label: String
-                if let n = w.hoursToFull {
-                    label = "\(n) h to full" + (w.daysFull(now: now).map { String(format: " · full %.1f d", $0) } ?? "") + (w.unsure ? " ?" : "")
-                } else {
-                    label = "\(Int(w.peak))%" + (w.inProgress ? " so far" : "") + " · \(w.hours) h" + (w.unsure ? " ?" : "")
+                // The label, clear of a coupon's ring at either end: the longest that fits.
+                let left: CGFloat = w.afterCoupon ? 9 : 5, right: CGFloat = w.endedByCoupon ? 8 : 3
+                for l in labels(w) {
+                    let text = g.resolve(Text(l).font(DS.font(10, .bold)).foregroundColor(DS.ink))
+                    guard text.measure(in: CGSize(width: 1_000, height: 14)).width <= track.width - left - right else { continue }
+                    g.draw(text, at: CGPoint(x: x0 + left, y: y + 3), anchor: .topLeading)
+                    break
                 }
-                let text = g.resolve(Text(label).font(DS.font(10, .bold)).foregroundColor(DS.ink))
-                let sz = text.measure(in: CGSize(width: track.width - 8, height: 14))
-                if sz.width <= track.width - 8 { g.draw(text, at: CGPoint(x: x0 + 5, y: y + 3), anchor: .topLeading) }
+            }
+            // A ring where a reset coupon emptied the week, on top of both rounds.
+            for w in weeks where w.account == k && w.afterCoupon {
+                let r = CGRect(x: x(w.start.timeIntervalSince1970, plotW) - 4.5, y: y + 4, width: 9, height: 9)
+                var g = ctx
+                g.opacity = off(k) ? 0.3 : 1
+                g.fill(Path(ellipseIn: r), with: .color(DS.card))
+                g.stroke(Path(ellipseIn: r.insetBy(dx: 1, dy: 1)), with: .color(c), lineWidth: 2)
             }
         }
         // Now, and the day marks.
@@ -236,6 +258,17 @@ struct WeekLanes: View {
         }
     }
 
+    /// The hours it took to fill, or how far it got; longest first.
+    private func labels(_ w: WeekUse) -> [String] {
+        let q = w.unsure ? " ?" : ""
+        if let n = w.hoursToFull {
+            let full = w.daysFull(now: now).map { String(format: " · full %.1f d", $0) } ?? ""
+            return ["\(n) h to full\(full)\(q)", "\(n) h to full\(q)", "\(n) h\(q)"]
+        }
+        let peak = "\(Int(w.peak))%", far = w.inProgress ? " so far" : ""
+        return ["\(peak)\(far) · \(w.hours) h\(q)", "\(peak)\(far)\(q)", peak + q]
+    }
+
     private func tip(_ w: WeekUse) -> some View {
         var lines: [ChartTip.Line] = [
             .init(id: "p", color: color(w.account), name: w.inProgress ? "used so far" : "highest", value: "\(Int(w.peak))%"),
@@ -244,15 +277,16 @@ struct WeekLanes: View {
         ]
         if let n = w.hoursToFull, let f = w.fullAt {
             lines.insert(.init(id: "f", color: color(w.account), name: "to full, \(HistoryText.moment(f, now: now))", value: "\(n) h"), at: 0)
-            if let d = w.daysFull(now: now) { lines.insert(.init(id: "d", color: color(w.account), name: "full before it reset", value: String(format: "%.1f d", d)), at: 1) }
+            if let d = w.daysFull(now: now) { lines.insert(.init(id: "d", color: color(w.account), name: WeeksCard.fullName(w), value: String(format: "%.1f d", d)), at: 1) }
         }
-        return ChartTip(title: name(w.account), sub: "to \(WeeksCard.weekEnd(w.end))", lines: lines, width: 218)
+        return ChartTip(title: name(w.account), sub: WeeksCard.until(w), lines: lines, width: 218)
     }
 }
 
 /// Week by week, per account: the hours of use it took to become full, or the days it
 /// then sat full. Weeks that never got full show as an open ring at their hours of use;
-/// uncertain weeks and the week still running stay out of the line.
+/// uncertain weeks, weeks a Fable reset made longer to fill and the week still running
+/// stay out of the line. A reset coupon ends a round, so a week with one has two points.
 struct WeekTrend: View {
     let weeks: [WeekUse]
     let accounts: [String]
@@ -266,7 +300,7 @@ struct WeekTrend: View {
     private struct Pt: Identifiable { let id: String; let account: String; let date: Date; let y: Double; let full: Bool; let label: String }
 
     private var points: [Pt] {
-        weeks.filter { !$0.unsure && !$0.inProgress }.compactMap { w in
+        weeks.filter { !$0.unsure && !$0.inProgress && (days || $0.fableBack == 0) }.compactMap { w in
             if days {
                 guard let d = w.daysFull(now: now) else { return nil }
                 return Pt(id: w.id, account: w.account, date: w.end, y: d, full: true, label: String(format: "%.1f d", d))
@@ -334,10 +368,10 @@ struct WeekTrend: View {
         var lines: [ChartTip.Line] = []
         if let n = w.hoursToFull { lines.append(.init(id: "f", color: color(w.account), name: "hours of use to full", value: "\(n) h")) }
         else { lines.append(.init(id: "p", color: color(w.account), name: "highest, never full", value: "\(Int(w.peak))%")) }
-        if let d = w.daysFull(now: now) { lines.append(.init(id: "d", color: color(w.account), name: "full before it reset", value: String(format: "%.1f d", d))) }
+        if let d = w.daysFull(now: now) { lines.append(.init(id: "d", color: color(w.account), name: WeeksCard.fullName(w), value: String(format: "%.1f d", d))) }
         lines.append(.init(id: "h", color: color(w.account), name: "hours of use on \(w.days) d", value: "\(w.hours) h"))
         lines.append(.init(id: "s", color: color(w.account), name: "session-hours · \(Fmt.money(w.usd))", value: "\(w.sessionHours)"))
-        return ChartTip(title: name(w.account), sub: "to \(WeeksCard.weekEnd(w.end))", lines: lines, width: 210)
+        return ChartTip(title: name(w.account), sub: WeeksCard.until(w), lines: lines, width: 210)
     }
 
     @ChartContentBuilder private func line(_ p: Pt) -> some ChartContent {

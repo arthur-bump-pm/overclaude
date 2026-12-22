@@ -184,7 +184,7 @@ struct QuotaChart: View {
         for a in accts {
             let w = Insights.quotaLine(a.series ?? [])
             l.week[a.alias] = w
-            l.total[a.alias] = Insights.quotaTotal(w)
+            l.total[a.alias] = Insights.quotaTotal(w, drops: Insights.drops(a.series ?? []))
         }
         return l
     }
@@ -454,7 +454,7 @@ struct QuotaChart: View {
             if mode != .lanes {
                 HStack(spacing: 5) { Circle().fill(DS.muted).frame(width: 8, height: 8); Text("weekly reset") }
                 HStack(spacing: 5) { Circle().strokeBorder(DS.muted, lineWidth: 1.6).frame(width: 8, height: 8); Text("reset coupon") }
-                    .help("The week went back to 0% before its reset date: a weekly reset coupon was used.")
+                    .help("The week went back to about 0% before its reset date: a reset coupon was used. On Codex a reset given to everyone looks the same.")
                 HStack(spacing: 5) { ResetDot(color: DS.muted, kind: .fable).scaleEffect(0.9); Text("Fable reset") }
                     .help("The week dropped before its reset date but not to 0%: the Fable usage was reset and taken off the week.")
             }

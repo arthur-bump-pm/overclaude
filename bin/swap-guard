@@ -1063,6 +1063,8 @@ try:
                     rl["historyIdentity"] = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
             except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
                 pass
+            # Reset coupons not used yet (Codex calls them rate limit reset credits).
+            rl["resetCoupons"] = result.get("rateLimitResetCredits")
             print(json.dumps(rl))
 except BaseException:
     pass
@@ -1079,14 +1081,16 @@ _codex_usage_one() {
   live="$(_codex_live_one "$home")"
   if [ -n "$live" ]; then
     printf '%s' "$live" | jq -c --arg n "$name" --arg h "$home" --argjson now "$(date +%s)" \
-      --arg active "$(_codex_active_home)" '
+      --arg active "$(_codex_active_home)" "$JQ_EPOCH"'
       def win($w; $id): if $w == null then null
         else {id:$id, pct: ($w.usedPercent // null), windowMinutes: ($w.windowDurationMins // null), resetsAt: ($w.resetsAt // null),
               label: (($w.windowDurationMins // 0) as $m | if $m == 300 then "5h" elif $m == 10080 then "week"
                       elif $m >= 1440 then "\($m / 1440 | floor)d" elif $m > 0 then "\($m / 60 | floor)h" else "?" end)} end;
       {name: $n, home: $h, active: ($h == $active), plan: (.planType // null), asOf: $now, source: "live", identity: .historyIdentity,
        limitReached: (.rateLimitReachedType // null),
-       windows: ([win(.primary; "primary"), win(.secondary; "secondary")] | map(select(. != null)))}' 2>/dev/null && return 0
+       windows: ([win(.primary; "primary"), win(.secondary; "secondary")] | map(select(. != null)))}
+      + (.resetCoupons | if type == "object" and (.availableCount | type) == "number" then
+           {resetCoupons: {left: .availableCount, expiresAt: ([.credits[]? | select((.status // "available") == "available") | .expiresAt | numbers // ep | numbers] | min)}} else {} end)' 2>/dev/null && return 0
   fi
   [ -d "$home/sessions" ] || return 0
   # Newest session log that actually carries rate limits: a just-started session has
@@ -3188,14 +3192,18 @@ home = pathlib.Path.home()
 homes = [("primary", home / ".codex")]
 homes.extend((p.name, p) for p in (home / ".codex-accounts").glob("*") if p.is_dir() and not p.name.startswith("."))
 
-def record(account, identity, t, minutes, pct):
+def record(account, identity, t, minutes, pct, reset=None):
+    # reset: when that window resets. A fall well before it was an early reset (a
+    # reset coupon), which starts Codex's week over.
     if not isinstance(t, (int, float)) or not cut <= t <= end:
         return
     if not isinstance(minutes, int) or minutes <= 0 or type(pct) not in (int, float) or not 0 <= pct <= 100:
         return
     if minutes in (10079, 10081):
         minutes = 10080
-    readings[(account, identity, minutes, t)] = pct
+    key = (account, identity, minutes, t)
+    reset = int(reset) if type(reset) in (int, float) and reset > 0 else readings.get(key, (0, None))[1]
+    readings[key] = (pct, reset)
 
 # API list prices per 1M tokens (input, cached input, output), standard tier, up to
 # 272K of context (developers.openai.com/api/docs/pricing, 2026-12-03). A model not
@@ -3277,7 +3285,7 @@ for account, root in homes:
                                 continue
                             for slot in ("primary", "secondary"):
                                 window = limits.get(slot) or {}
-                                record(account, identity, t, window.get("window_minutes"), window.get("used_percent"))
+                                record(account, identity, t, window.get("window_minutes"), window.get("used_percent"), window.get("resets_at"))
                         except (ValueError, KeyError, TypeError, AttributeError):
                             continue
                 cwd = os.path.normpath(cwd) if cwd else ""
@@ -3300,15 +3308,18 @@ for path in (home / ".claude-swap-backup/cache/codex-history").glob("*.jsonl"):
         for line in f:
             try:
                 p = json.loads(line)
-                record(p["account"], p.get("identity"), p["t"], p["minutes"], p["pct"])
+                record(p["account"], p.get("identity"), p["t"], p["minutes"], p["pct"], p.get("r"))
             except (ValueError, KeyError, TypeError):
                 continue
 
 for row in activity:
     print("A", json.dumps(row), sep="\t")
 
-for (account, identity, minutes, t), pct in readings.items():
-    print("Q", json.dumps(dict(account=account, identity=identity, minutes=minutes, t=t, pct=pct)), sep="\t")
+for (account, identity, minutes, t), (pct, reset) in readings.items():
+    row = dict(account=account, identity=identity, minutes=minutes, t=t, pct=pct)
+    if reset is not None:
+        row["r"] = reset
+    print("Q", json.dumps(row), sep="\t")
 PYQUOTA
 echo 'END'
 } > "$OWN.tmp.$$" && mv "$OWN.tmp.$$" "$OWN" && cat "$OWN"
@@ -3771,13 +3782,19 @@ def usage(a, t0, t1):
     return v
 def windows(idx):
     # From each reading to the first one at least H hours on, in the same week, the
-    # reading not falling, under 100%, at most 2H apart; windows do not overlap.
+    # reading not falling, under 100%, at most 2H apart; windows do not overlap. A fall
+    # on the way (a reset coupon or a Fable reset: the week's date stays) starts over
+    # after it: the ends alone would set all that use against a small rise, or none.
     W = []
     for a in sorted(rd):
         rs = sorted(r for r in rd[a].values() if r[idx] is not None); i = 0
         while i < len(rs) - 1:
             t0, r0 = rs[i][0], rs[i]; j = i + 1
             while j < len(rs) and rs[j][0] - t0 < H * 3600 and rs[j][3] == r0[3]: j += 1
+            fell = next((k for k in range(i + 1, min(j + 1, len(rs))) if rs[k][3] == r0[3] and rs[k - 1][idx] - rs[k][idx] >= 3), None)
+            if fell is not None:
+                i = fell
+                continue
             if j >= len(rs): break
             r1 = rs[j]
             if r1[3] == r0[3] and r1[idx] >= r0[idx] and r1[idx] < 100 and r1[0] - t0 <= 2 * H * 3600:
@@ -4324,7 +4341,7 @@ _insights_rows() {
         my $j = $f[2];
         my ($ac, $id, $idok, $m, $t, $p);
         # The shape the collector writes, else field by field.
-        if ($j =~ /^\{"account": "([^"\\]*)", "identity": (?:null|"([^"\\]*)"), "minutes": ([0-9]+), "t": $num, "pct": $num\}\s*$/) {
+        if ($j =~ /^\{"account": "([^"\\]*)", "identity": (?:null|"([^"\\]*)"), "minutes": ([0-9]+), "t": $num, "pct": $num(?:, "r": [0-9]+)?\}\s*$/) {
           ($ac, $id, $m, $t, $p, $idok) = ($1, $2, $3, $4, $5, 1);
         } else {
           ($ac) = $j =~ /"account":\s*$str/;
@@ -4555,12 +4572,14 @@ cmd_dash() {
         | "  \(.alias | pad(13)) \(bar($p)) \(pct($p))"
           + (if .fable.pct != null then "  Fable \(pct(.fable.pct))" else "            " end)
           + "  \($note)"
+          + (.earlyReset | if . == null then "" else " · \(if .kind == "coupon" then "reset coupon" else "Fable reset" end) \(.at | strflocaltime("%a %H:%M")) (+\(.back | round)%)" end)
           + (if .kind == "grok" and (.usageAgeSeconds | type) == "number" and .usageAgeSeconds > 3600 then "  (" + ((.usageAgeSeconds / 60 | floor) | tostring) + "m old)" else "" end)
           + (if (.activeOn // []) | length > 0 then "  ← " + (.activeOn | join(", ")) else "" end)
           + (if ($dead | length) > 0 then "  ⚠ sign in again on " + ($dead | join(", ")) else "" end)),
       ( ($o.usage // [])[] | select(.kind == "codex")
         | ((.windows // []) | max_by(.pct // 0)) as $c
-        | "  \(cxname("codex") | pad(13)) \(bar($c.pct)) \(pct($c.pct))            resets \(when($c.resetsAt | num)) (\($c.label // "window"))"),
+        | "  \(cxname("codex") | pad(13)) \(bar($c.pct)) \(pct($c.pct))            resets \(when($c.resetsAt | num)) (\($c.label // "window"))"
+          + (.resetCoupons | if (.left // 0) > 0 then " · \(.left) reset coupon\(if .left == 1 then "" else "s" end) left" + (if .expiresAt then ", until \(when(.expiresAt))" else "" end) else "" end)),
       "",
       "MACS",
       ( $o.macs[]
@@ -4753,15 +4772,38 @@ cmd_logins() {
   exit 0
 }
 
+# --- early resets: a reset coupon, or a Fable reset -------------------------------
+# A reset coupon takes the week back to 0% (Fable with it) and keeps the weekly reset
+# date; a Fable reset takes off only what Fable had added to the week. Claude's usage
+# answer says nothing about either, so they are read off the usage history: a fall of
+# 10 points or more inside one week. A full Fable limit is half of the week (that much
+# the answer does say), so a fall of more than half the Fable % was a coupon.
+#   early_kind(row before; row after): "coupon", "fable", or null (no early reset)
+#   falls(one account's rows {w, f, t, r}; the week's reset; true for the Fable %):
+#     [{at, from, back, kind}] inside that week, oldest first; back = points given back
+FALLS_JQ='
+def early_kind($p; $c): ($p.w - $c.w) as $d
+  | if $d < 10 then null elif $c.w <= 2 or $d > (($p.f // 100) * 0.5 + 5) then "coupon" else "fable" end;
+def falls($rows; $reset; $fable):
+  [$rows[] | select((.r - $reset) | fabs < 86400)] | sort_by(.t) | . as $x
+  | [range(1; length) as $i | $x[$i - 1] as $p | $x[$i] as $c
+     | (if $fable then [$p.f, $c.f] else [$p.w, $c.w] end) as [$a, $b]
+     | select($a != null and $b != null and $a - $b >= 10)
+     | (early_kind($p; $c) // "fable") as $kind
+     | {at: $c.t, from: $a, back: (if $fable or $kind == "coupon" then $a else $a - $b end), kind: $kind}];
+'
+
 # --- forecast: when you run out, and which account to use first -----------------
 # Reads cswap's usage cache (no network, no token). Pace = everything used across
 # your accounts in the last week, spread over the longest elapsed weekly window, in
-# "% of one account-week per hour". The next 7 days are simulated in 15-minute
+# "% of one account-week per hour". What an early reset gave back this week was used
+# too, so it counts (`back`, from the usage history): else the pace would drop the
+# moment a coupon is used. The next 7 days are simulated in 15-minute
 # steps, always drawing on the account with room whose week resets soonest (room
 # that resets unused is gone), each account refilling at its reset. Dead, disabled
 # and ending logins don't count. An estimate: it assumes the last week's pace.
 FORECAST_CACHE="$STATE_ROOT/cache/forecast.json"
-FORECAST_JQ='
+FORECAST_JQ="$FALLS_JQ"'
 def W: 604800;
 def ep: if type == "string" and test("(Z|\\+00:00)$")
         then (sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | try fromdateiso8601 catch null)
@@ -4779,12 +4821,15 @@ def pool($s; $acc; $skip; $active; $order; $now; $sel):
     | (if $r0 == null then {p: $p0, r: ($now + W)}
        elif $r0 <= $now then {p: 0, r: ($r0 + (((($now - $r0) / W) | floor) + 1) * W)}
        else {p: $p0, r: $r0} end) as $x
-    | {slot: $n, label: acct_label($s; $n), active: ($n == $active), pct: $x.p, resetKnown: ($r0 != null),
+    | acct_label($s; $n) as $lbl
+    | (if $r0 == null or $r0 <= $now then [] else falls([$hist[] | select(.acct == $lbl)]; $r0; $sel != "week") end) as $falls
+    | {slot: $n, label: $lbl, active: ($n == $active), pct: $x.p, resetKnown: ($r0 != null),
+       back: ([$falls[].back] | add // 0), earlyReset: ($falls | last),
        room: ([100 - $x.p, 0] | max), resetsAt: ($x.r | floor), unusedAtReset: 0,
        ageHours: (if ($a.fetchedAt | type) == "number" then (($now - $a.fetchedAt) / 3600 | floor) else null end)} ];
 def rate($a; $now):
-  ([$a[] | select(.pct > 0 and .resetKnown) | (W - (.resetsAt - $now)) / 3600] | max // 0) as $el
-  | ([$a[] | select(.resetKnown) | .pct] | add // 0) as $known
+  ([$a[] | select(.pct + .back > 0 and .resetKnown) | (W - (.resetsAt - $now)) / 3600] | max // 0) as $el
+  | ([$a[] | select(.resetKnown) | .pct + .back] | add // 0) as $known
   | ([$a[] | select(.resetKnown | not) | .pct] | add // 0) as $unknown
   # Usage without a known window start (no reset time) counts over a full week.
   | (if $known > 0 and $el > 0 then $known / ([$el, 6] | max) else 0 end) + $unknown / 168;
@@ -4824,7 +4869,7 @@ _forecast_json() { # compute from the caches, write the forecast cache, print it
   # The cache format is cswap's; read only the version this was written against.
   jq -e '.schemaVersion == 2' "$usage" >/dev/null 2>&1 || return 1
   out="$(jq -cn --argjson now "$(date +%s)" --slurpfile seq "$seq" --slurpfile u "$usage" --slurpfile lg "$lg" \
-    "$FORECAST_JQ" 2>/dev/null)" || return 1
+    --slurpfile hist <(_outlook_history) "$FORECAST_JQ" 2>/dev/null)" || return 1
   [ -n "$out" ] || return 1
   mkdir -p "$STATE_ROOT/cache" 2>/dev/null
   printf '%s\n' "$out" > "$FORECAST_CACHE.tmp.$$" && mv "$FORECAST_CACHE.tmp.$$" "$FORECAST_CACHE"
@@ -4832,7 +4877,7 @@ _forecast_json() { # compute from the caches, write the forecast cache, print it
 }
 
 _forecast_text_pool() { # _forecast_text_pool <json> <pool key> <title>
-  local j="$1" k="$2" title="$3" now rows out lf n label act pct room r un age
+  local j="$1" k="$2" title="$3" now rows out lf n label act pct room r un age back eat ekind
   now="$(date +%s)"
   [ "$(printf '%s' "$j" | jq -r --arg k "$k" '.[$k].accounts')" -gt 0 ] 2>/dev/null || return 0
   printf '%s: ' "$title"
@@ -4854,11 +4899,15 @@ EOF
       else printf '  %s — %s%% left, resets in %s\n' "$label" "$room" "$(_logins_left $(( r - now )))"; fi ;;
     esac
   fi
-  rows="$(printf '%s' "$j" | jq -r --arg k "$k" '.[$k].detail[] | [.slot, .label, (.active | tostring), (.pct | floor | tostring), (.resetsAt | tostring), (.unusedAtReset | tostring), (.ageHours // "" | tostring)] | join("\u001f")')"
-  while IFS=$'\x1f' read -r n label act pct r un age; do
+  rows="$(printf '%s' "$j" | jq -r --arg k "$k" '.[$k].detail[] | [.slot, .label, (.active | tostring), (.pct | floor | tostring), (.resetsAt | tostring), (.unusedAtReset | tostring), (.ageHours // "" | tostring), (.back // 0 | round | tostring), (.earlyReset.at // "" | tostring), (.earlyReset.kind // "")] | join("\u001f")')"
+  while IFS=$'\x1f' read -r n label act pct r un age back eat ekind; do
     case "$n$pct$r$un" in ''|*[!0-9]*) continue;; esac
     [ "$act" = true ] && label="$label, active"
     printf '  %s (%s): %s%% used, resets %s' "$n" "$label" "$pct" "$(date -r "$r" '+%a %b %-d %H:%M')"
+    case "$back$eat" in *[!0-9]*) ;; *)
+      [ "${back:-0}" -gt 0 ] && [ -n "$eat" ] && printf ', and %s%% before the %s on %s' "$back" \
+        "$([ "$ekind" = coupon ] && echo "reset coupon" || echo "Fable reset")" "$(date -r "$eat" '+%a %b %-d %H:%M')" ;;
+    esac
     [ "$un" -ge 5 ] && printf ' — about %s%% will go unused at this pace' "$un"
     case "$age" in ''|*[!0-9]*) ;; *) [ "$age" -ge 6 ] && printf ' (numbers %sh old)' "$age";; esac
     printf '\n'
@@ -5650,8 +5699,11 @@ EOF
 # "runs out" when it is used up before its current reset; the fleet runs dry when a
 # Mac has nowhere left to go. hoursLeft = room / inUse. Under 12 h of history (or
 # 5 hours in use) it keeps cswap's numbers (outlook.method "linear").
+# A reset coupon used in the running week shows as `earlyReset` on the account, and the
+# even pace (expectedPct) then runs from the coupon to the reset: a whole week's quota
+# is left to spread over the days that remain.
 OUTLOOK_HOURS=72
-OUTLOOK_JQ='
+OUTLOOK_JQ="$FALLS_JQ"'
 def ol_W: 604800;
 def ol_claude: (.kind // "claude") == "claude" and ((.sevenDay.pct // null) | type) == "number";
 def ol_rates($h; $now):
@@ -5661,9 +5713,10 @@ def ol_rates($h; $now):
       | select($c.t > $from)
       # A row read after its own reset is a stale (last good) reading: no use. Same
       # week (its reset, read to the hour, unchanged and not yet passed): the rise
-      # since the last row. A new week starts from 0.
+      # since the last row. A new week starts from 0, and so does one a coupon reset.
       | {k: "\($c.acct)|\(($c.t / 3600) | floor)",
          rise: (if $c.r <= $c.t then 0
+                elif early_kind($p; $c) == "coupon" then $c.w
                 elif (($c.r - $p.r) | fabs) < 3600 and $p.r > $c.t then ([$c.w - $p.w, 0] | max) else $c.w end)}] as $x
   | ((([$h[] | .t] | min) // $now) as $t0 | ([$now - ([$t0, $from] | max), 0] | max) / 3600) as $span
   | ([$x[] | .rise] | add // 0) as $tot
@@ -5685,8 +5738,22 @@ def ol_sim($acc; $streams; $rate; $now):
             | ([.acc | to_entries[] | select(.value.p < 99)] | min_by(.value.p) | .key) as $nx
             | if $nx == null then (if .dry == null then .dry = $t else . end) else .s[$k] = $nx end
           end));
+def ol_early($h; $now):
+  map(if ol_claude then
+      .alias as $a | (.sevenDay.resetsAt | ep) as $r
+      | (if $r == null or $r <= $now then [] else falls([$h[] | select(.acct == $a)]; $r; false) end) as $f
+      | (([$f[] | select(.kind == "coupon")] | last) // ($f | last)) as $e
+      | if $e == null then . else
+          .earlyReset = $e
+          | if $e.kind != "coupon" or .sevenDay.expectedPct == null then .
+            # As cswap: no even pace in the first day.
+            elif $now - $e.at < 86400 then .sevenDay |= del(.expectedPct, .aheadOfPace)
+            else .sevenDay.expectedPct = (($now - $e.at) / ($r - $e.at) * 1000 | round / 10)
+              | .sevenDay.aheadOfPace = (.sevenDay.pct - .sevenDay.expectedPct >= 15) end
+        end
+    else . end);
 def ol_apply($h; $now):
-  . as $u
+  ol_early($h; $now) | . as $u
   | ol_rates($h; $now) as $rt
   | [$u[] | select(ol_claude)] as $cl
   | if ($cl | length) == 0 or $rt.fleet == null then {usage: $u, outlook: {method: "linear", historyHours: ($rt.span | floor)}}
@@ -5715,14 +5782,16 @@ def ol_apply($h; $now):
                   | with_entries(select(.value != null))}
     end;'
 
-# _outlook_history — the last 76 h of usage-history as {acct, w, t, r} rows, one per line.
+# _outlook_history — the last 8 days of usage-history (a whole running week, for its
+# early resets; the pace takes the last OUTLOOK_HOURS) as {acct, w, f, t, r} rows, one
+# per line; f = Fable %.
 _outlook_history() {
   local cut
-  cut="$(date -u -r $(( $(date +%s) - (OUTLOOK_HOURS + 4) * 3600 )) +%Y-%m-%dT%H:%M:%SZ)"
+  cut="$(date -u -r $(( $(date +%s) - 192 * 3600 )) +%Y-%m-%dT%H:%M:%SZ)"
   # Line by line: one broken line (a crash mid-write) must not hide the rest.
   tail -n 20000 "$USAGE_HISTORY" 2>/dev/null | jq -cR --arg c "$cut" "$JQ_EPOCH"'
     fromjson? | select(type == "object" and (.acct | type) == "string" and (.w | type) == "number" and (.ts | type) == "string" and .ts >= $c)
-    | {acct, w, t: (.ts | ep), r: (.resetsAt | ep)} | select(.t != null and .r != null)' 2>/dev/null
+    | {acct, w, f: (.fable | numbers? // null), t: (.ts | ep), r: (.resetsAt | ep)} | select(.t != null and .r != null)' 2>/dev/null
 }
 
 # fleet outlook (internal, for tests): {usage:[...]} on stdin -> {usage, outlook}.
@@ -5809,7 +5878,8 @@ _fleet_usage() {
         | {alias: (if (.name // "primary") == "primary" then "codex" else "codex-" + .name end), kind: "codex", plan: (.plan // null),
            windows: [(.windows // [])[] | {pct, resetsAt, label}], asOf: (.asOf // null), limitReached: .limitReached,
            usageAgeSeconds: (if (.asOf | type) == "number" then ([$now - .asOf, 0] | max) else null end),
-           room: ([(.windows // [])[] | .pct | numbers] | if length == 0 then null else 100 - max end)}]
+           room: ([(.windows // [])[] | .pct | numbers] | if length == 0 then null else 100 - max end)}
+          + (if (.resetCoupons.left // 0) > 0 then {resetCoupons} else {} end)]
       + [$grok[] | select(type == "object") | . as $g
         | {alias: (if (.name // "primary") == "primary" then "grok" else "grok-" + .name end), kind: "grok", plan: (.plan // null),
            windows: (.windows // []), sevenDay: (first((.windows // [])[] | select(.id == "weekly")) // null),
@@ -6521,8 +6591,7 @@ _fleet_swap() {
   printf '%s' "$list" | jq -e '.accounts' >/dev/null 2>&1 || { echo '{"error":"cswap-list-failed"}'; return 1; }
   st="$(_fleet_status 2>/dev/null)"
   printf '%s' "$st" | jq -e '.macs' >/dev/null 2>&1 || { echo '{"error":"fleet-status-failed"}'; return 1; }
-  local capped; capped="$(jq -c 'if type == "array" then . else [] end' "$RL_CAPPED" 2>/dev/null)" || capped="[]"
-  [ -n "$capped" ] || capped="[]"
+  local capped; capped="$(_rl_capped "$list" "$(date +%s)")"
   plan="$(jq -cn --argjson hub "$list" --argjson st "$st" --arg from "$from" --arg model "$model" --argjson dry "$dry" \
       --argjson capped "$capped" \
       --argjson now "$(date +%s)" "$JQ_EPOCH"'
@@ -7080,11 +7149,26 @@ _rl_model() { # the model a cap message names ("reached your Fable limit" -> Fab
 # Room = every relevant window under 100% (a window whose reset passed counts as 0).
 # Skips disabled accounts, dead tokens, API-key accounts (those bill per use) and
 # logins within hours of their end date (_logins_blocked).
-RL_CAPPED="$STATE_ROOT/ratelimit-capped.json"   # [{slot, model, until}] — accounts that hit a cap
+RL_CAPPED="$STATE_ROOT/ratelimit-capped.json"   # [{slot, model, until, at?, pct?}] — accounts that hit a cap
+# _rl_capped <cswap-list-json> <now> — the ones that still stand, as a JSON array. A
+# reset coupon empties the week but keeps its reset date, so `until` alone would keep
+# an account with a whole week of room out of reach: a reading taken after the cap was
+# seen (`at`), 10 points or more under what it was then (`pct`), lifts it.
+_rl_capped() {
+  local out
+  out="$(jq -c --argjson now "$2" --slurpfile l <(printf '%s' "$1") "$JQ_EPOCH"'
+    def lc: ascii_downcase;
+    [(if type == "array" then .[] else empty end) | . as $m | select(.until > $now)
+     | (first($l[0].accounts[]? | select((.number | tostring) == $m.slot)) // {}) as $a | ($a.usage // {}) as $u
+     | ((if $m.model == "" then [$u.fiveHour.pct, $u.sevenDay.pct]
+         else [$u.scoped[]? | select((.name // "" | lc) == ($m.model | lc)) | .pct] end) | map(numbers) | max) as $p
+     | select((($m.at | type) == "number" and ($m.pct | type) == "number" and $p != null
+               and (($a.usageFetchedAt | ep) // 0) > $m.at and $m.pct - $p >= 10) | not)]' "$RL_CAPPED" 2>/dev/null)" || out=""
+  printf '%s' "${out:-[]}"
+}
 _rl_pick() { _rl_ranked "$@" | jq -c '.[0] // empty' 2>/dev/null; }   # the first of them, without the preflight
 _rl_ranked() {
-  local capped; capped="$(jq -c 'if type == "array" then . else [] end' "$RL_CAPPED" 2>/dev/null)" || capped="[]"
-  [ -n "$capped" ] || capped="[]"
+  local capped; capped="$(_rl_capped "$1" "$3")"
   local blocked; blocked="$(_logins_blocked)"
   printf '%s' "$1" | jq -c --arg model "$2" --argjson now "$3" --argjson capped "$capped" --argjson blocked "$blocked" "$JQ_EPOCH"'
     def pct($w): if $w == null then 0
@@ -7263,7 +7347,7 @@ cmd_ratelimit() {
        else ([$u.scoped[]? | select((.name | ascii_downcase) == ($m | ascii_downcase))] | first) end) as $w
     | ((($w // {}).resetsAt // "") | ep) as $r
     | [$prev[] | select(.until > $now and (.slot != $f or .model != $m))]
-      + [{slot: $f, model: $m, until: (if $r != null and $r > $now then $r else $now + 18000 end)}]' \
+      + [{slot: $f, model: $m, until: (if $r != null and $r > $now then $r else $now + 18000 end), at: $now, pct: ($w.pct // null)}]' \
     > "$RL_CAPPED.tmp.$$" 2>/dev/null && mv "$RL_CAPPED.tmp.$$" "$RL_CAPPED"
   # The switch is recorded like every other one (last switch, log row, notification).
   local row
@@ -8520,7 +8604,8 @@ EOF
   if mkdir -p "$journal"; then
     printf '%s' "$out" | jq -c '.[] | select(.source == "live") as $a | .windows[] |
       select((.pct | type) == "number" and (.windowMinutes | type) == "number") |
-      {account:$a.name,identity:$a.identity,t:$a.asOf,minutes:.windowMinutes,pct:.pct}' >> "$journal/$(date -u +%Y-%m-%d).jsonl"
+      {account:$a.name,identity:$a.identity,t:$a.asOf,minutes:.windowMinutes,pct:.pct}
+      + (if (.resetsAt | type) == "number" then {r:.resetsAt} else {} end)' >> "$journal/$(date -u +%Y-%m-%d).jsonl"
     find "$journal" -name '*.jsonl' -mtime +60 -delete
   fi
   printf '%s\n' "$out"

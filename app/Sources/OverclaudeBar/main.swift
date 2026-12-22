@@ -413,7 +413,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// `--shots <fleet.json> <dir>`: light.png, dark.png, confirm-light.png, confirm-dark.png
     /// (the panel's confirm-in-place, with a busy check), plus a refused confirm, the undo
-    /// banner and the dashboard's Now page, each in both appearances.
+    /// banner and the dashboard's Now and Accounts pages, each in both appearances. With an
+    /// insights.json (`swap-guard insights`) beside the fixture the History page too, and
+    /// a usage-history.json (`swap-guard usage-history`) fills in the swaps on Now.
     static func renderShots(fixture: String, dir: String) {
         guard let d = FileManager.default.contents(atPath: fixture), let s = try? FleetStatus.decode(d) else {
             FileHandle.standardError.write(Data("can't read \(fixture)\n".utf8)); return
@@ -457,7 +459,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.undo = nil
         }
         model.page = .now
+        let beside = URL(fileURLWithPath: fixture).deletingLastPathComponent()
+        model.history = (try? Data(contentsOf: beside.appendingPathComponent("usage-history.json"))).flatMap { try? History.decode($0) }
         png(DashboardView(model: model, scrolls: false, fixedWidth: 1000), "dashboard-now")
+        model.page = .accounts
+        png(DashboardView(model: model, scrolls: false, fixedWidth: 1000), "dashboard-accounts")
+        if let i = (try? Data(contentsOf: beside.appendingPathComponent("insights.json"))).flatMap({ try? Insights.decode($0) }) {
+            model.insightsDays = i.days
+            model.insights = i
+            model.page = .history
+            png(DashboardView(model: model, scrolls: false, fixedWidth: 1000), "dashboard-history")
+        }
     }
 
     func showPreview(path: String) {

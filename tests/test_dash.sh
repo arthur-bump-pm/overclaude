@@ -46,6 +46,15 @@ assert_contains "$out" "ctx 42%" "and its context"
 assert_contains "$out" "data 15 min old" "old data is marked"
 assert_contains "$out" "mini       not answering" "an offline Mac"
 
+# Early resets this week, and Codex's reset coupons not used yet.
+jq '.usage[0].earlyReset = {at: 1893000000, from: 100, back: 100, kind: "coupon"} | .usage[2].earlyReset = {at: 1893000000, from: 86, back: 43, kind: "fable"}
+  | (.usage[] | select(.alias == "codex")).resetCoupons = {left: 1, expiresAt: 1893456000}' "$F" > "$HOME/coupon.json"
+full="$out"; out="$("$SG" dash --from "$HOME/coupon.json")"
+assert_contains "$(line work)" " · reset coupon $(date -r 1893000000 "+%a %H:%M") (+100%)" "a reset coupon used this week, and what it gave back"
+assert_contains "$(line extra)" " · Fable reset $(date -r 1893000000 "+%a %H:%M") (+43%)" "a Fable reset by its own name"
+assert_contains "$(line codex)" " · 1 reset coupon left, until " "the Codex coupon left and its date"
+assert_absent "$full" "coupon" "nothing about coupons when there are none"
+
 # The primary Codex account is shown under the name set in the Huddle app, and a
 # named profile without its doubled prefix (codex-codex-team → codex-team).
 jq '.usage += [{"alias":"codex-codex-team","kind":"codex","windows":[{"pct":10,"resetsAt":1893456000,"label":"week"}]}]' "$F" > "$HOME/named.json"

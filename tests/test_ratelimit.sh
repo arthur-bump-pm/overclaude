@@ -114,6 +114,24 @@ echo '[{"slot":"1","model":"Fable","until":9999999999}]' > "$HOME/.claude-swap-b
 hit s3 "$CAP"
 assert_eq "$(switches)" "" "an account still capped on that model is never a target, whatever the cache says"
 
+# A reset coupon on the capped account: its reset date stays, so the mark alone would keep
+# it out for the rest of the week. A reading taken after the cap, well under it, lifts it.
+reset_state
+mark() { printf '[{"slot":"1","model":"Fable","until":9999999999,"at":%s,"pct":%s}]' "$1" "$2" > "$HOME/.claude-swap-backup/ratelimit-capped.json"; }
+at="$(date +%s)"; later="$(date -u -r $((at + 60)) +%Y-%m-%dT%H:%M:%SZ)"; earlier="$(date -u -r $((at - 60)) +%Y-%m-%dT%H:%M:%SZ)"
+mark "$at" 100
+STUB_LIST="$(list_of "$(acct 1 work ok 10 0 0 "$FUT" ",\"usageFetchedAt\":\"$later\"")" "$(acct 2 personal ok 40 60 100)")" hit s1 "$CAP"
+assert_eq "$(switches)" "switch 1;" "an account a coupon emptied is a target again"
+reset_state; mark "$at" 100
+STUB_LIST="$(list_of "$(acct 1 work ok 10 0 0 "$FUT" ",\"usageFetchedAt\":\"$earlier\"")" "$(acct 2 personal ok 40 60 100)")" hit s1 "$CAP"
+assert_eq "$(switches)" "" "not on a reading from before the cap"
+reset_state; mark "$at" 98
+STUB_LIST="$(list_of "$(acct 1 work ok 10 20 95 "$FUT" ",\"usageFetchedAt\":\"$later\"")" "$(acct 2 personal ok 40 60 100)")" hit s1 "$CAP"
+assert_eq "$(switches)" "" "nor when it has hardly moved"
+reset_state
+hit s1 "$CAP"
+assert_eq "$(jq -c '.[0] | [.pct, (.at | type)]' "$HOME/.claude-swap-backup/ratelimit-capped.json")" '[100,"number"]' "the mark keeps what the limit read when it was hit"
+
 reset_state
 out=$(printf '{"session_id":"s1","error":"rate_limit","last_assistant_message":"%s"}' "$CAP" | "$SG" ratelimit --dry-run --print --no-notify)
 assert_eq "$(printf '%s' "$out" | jq -r .action)" "would-switch" "dry run reports the decision"

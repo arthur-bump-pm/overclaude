@@ -121,7 +121,7 @@ struct PanelView: View {
                 let headlineSaysReset = Rules.advice(s, now: model.now).map { $0.kind != .stuck && $0.alias == a.alias } ?? false
                 let pace = (a.sevenDay?.expectedPct).map { "Even pace would be \(Int($0))% by now" }
                 let reset = headlineSaysReset ? nil : "Resets \(Fmt.when(a.sevenDay?.resetsAt?.date, now: model.now))"
-                if let line = [reset, pace].compactMap({ $0 }).joined(separator: " · ").nilIfEmpty {
+                if let line = [reset, pace, a.earlyResetText(now: model.now)].compactMap({ $0 }).joined(separator: " · ").nilIfEmpty {
                     Text(line).font(DS.font(10.5, .medium)).foregroundStyle(DS.muted)
                 }
             }

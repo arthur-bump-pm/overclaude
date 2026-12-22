@@ -47,12 +47,15 @@ for line in sys.stdin:
     m = json.loads(line)
     if m.get('id') == 1: print(json.dumps({'id': 1, 'result': {'userAgent': 'x'}}), flush=True)
     if m.get('id') == 2:
-        print(json.dumps({'id': 2, 'result': {'rateLimits': {'primary': {'usedPercent': 93, 'windowDurationMins': 10080, 'resetsAt': $((NOW + 90000))}, 'secondary': None, 'planType': 'plus', 'rateLimitReachedType': None}}}), flush=True)
+        print(json.dumps({'id': 2, 'result': {'rateLimits': {'primary': {'usedPercent': 93, 'windowDurationMins': 10080, 'resetsAt': $((NOW + 90000))}, 'secondary': None, 'planType': 'plus', 'rateLimitReachedType': None},
+            'rateLimitResetCredits': {'availableCount': 2, 'credits': [{'status': 'redeemed', 'expiresAt': $((NOW + 10))}, {'status': 'available', 'expiresAt': $((NOW + 200000))}, {'status': 'available', 'expiresAt': $((NOW + 100000))}]}}}), flush=True)
 PY
 chmod +x "$LIVE/codex"
 u="$(PATH="$LIVE:$PATH" OVERCLAUDE_CODEX_LIVE=on "$SG" codex-usage --refresh)"
 assert_eq "$(jq -sc '[.[] | select(.account == "primary" and .minutes == 10080 and .pct == 93)] | length' "$HOME/.claude-swap-backup/cache/codex-history/"*.jsonl)" "1" "live quota is retained for History"
 assert_eq "$(printf '%s' "$u" | jq -r '.[] | select(.name=="primary") | "\(.source) \(.windows[0].label) \(.windows[0].pct)"')" "live week 93" "live figures from Codex's server win over the logs"
+assert_eq "$(printf '%s' "$u" | jq -r '.[] | select(.name=="primary") | .resetCoupons | "\(.left) \(.expiresAt)"')" "2 $((NOW + 100000))" "the reset coupons left, and when the first of them expires"
+assert_eq "$(jq -sr '[.[] | select(.pct == 93)][0].r' "$HOME/.claude-swap-backup/cache/codex-history/"*.jsonl)" "$((NOW + 90000))" "the reading keeps its week's reset, to tell an early one"
 out="$(echo '{"model":{"display_name":"M"}}' | SWAP_NO_REFRESH=1 bash "$SL" | strip_ansi)"
 assert_contains "$out" "↳ codex week 93%" "the statusline shows the live figure"
 assert_absent "$(printf '%s\n' "$out" | grep '↳ codex week')" " old)" "a live figure is never marked old"
@@ -71,6 +74,7 @@ for line in sys.stdin:
 PY
 u="$(PATH="$LIVE:$PATH" OVERCLAUDE_CODEX_LIVE=on "$SG" codex-usage --refresh)"
 assert_eq "$(printf '%s' "$u" | jq -r '.[] | select(.name=="primary") | "\(.source) \(.windows[0].pct)"')" "live 41" "a notification sharing the reply's write does not hide it"
+assert_eq "$(printf '%s' "$u" | jq -r '.[] | select(.name=="primary") | has("resetCoupons")')" "false" "a server that says nothing about coupons: nothing said"
 # Not signed in: an error reply -> the logs.
 cat > "$LIVE/codex" <<'PY'
 #!/usr/bin/env python3

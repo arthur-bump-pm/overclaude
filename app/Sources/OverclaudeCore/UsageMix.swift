@@ -195,12 +195,15 @@ extension Insights {
     }
 
     /// The same line as a running total that never resets: weeks of quota used since
-    /// the first reading (1.0 = one whole week). Each reset adds the week it ended on top.
-    public static func quotaTotal(_ line: [(t: Double, w: Double, seg: Int)]) -> [(t: Double, weeks: Double)] {
+    /// the first reading (1.0 = one whole week). Each reset, a coupon too, adds the week it
+    /// ended on top. After a Fable reset (`drops`) the week still holds the use it kept,
+    /// which is counted already.
+    public static func quotaTotal(_ line: [(t: Double, w: Double, seg: Int)], drops: [Drop] = []) -> [(t: Double, weeks: Double)] {
+        let kept = Set(drops.filter { $0.kind == .fable }.map(\.at.timeIntervalSince1970))
         guard let first = line.first else { return [] }
         var offset = -first.w, seg = first.seg, lastW = first.w
         return line.map { p in
-            if p.seg != seg { offset += lastW; seg = p.seg }
+            if p.seg != seg { offset += kept.contains(p.t) ? lastW - p.w : lastW; seg = p.seg }
             lastW = p.w
             return (p.t, (offset + p.w) / 100)
         }

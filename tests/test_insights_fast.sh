@@ -29,6 +29,7 @@ w1="$HOME/w1.raw"; w2="$HOME/w2.raw"
   q primary idA 10080 "$((NOW - 9 * D))" 12.0
   q primary idA 10080 "$((NOW - 8 * D))" 12.0
   awk -v t0="$t0" 'BEGIN { for (i = 0; i < 500; i++) printf "Q\t{\"account\": \"primary\", \"identity\": \"idA\", \"minutes\": 300, \"t\": %d, \"pct\": %d}\n", t0 + i * 120, int(i / 100) * 10 }'
+  for i in 0 1 2; do printf 'Q\t{"account": "dated", "identity": "idD", "minutes": 10080, "t": %s, "pct": 96.0, "r": %s}\n' "$((NOW - 2 * D + i * 300))" "$((NOW + D))"; done
   for i in 0 1 2 3 4 5; do q work null 10080 "$((NOW - 2 * D + i * 300))" 7.0; done
   printf 'A\t{"account": "work", "identity": "idB", "session": "cx1", "folder": "~", "h": %s, "tokens": 10}\n' "$(( (NOW - D) / 3600 * 3600 ))"
   printf 'H\t{"ts":"%s","mac":"w1","acct":"work","active":true,"w":30.0,"fable":10.0,"resetsAt":"%s"}\n' "$(iso $((NOW - 7200)))" "$(date -u -r $((NOW + 3 * D)) '+%Y-%m-%dT%H:%M:%S.642511+00:00')"
@@ -80,6 +81,7 @@ rows2="$HOME/rows2"
 want2="$(plain "$rows2" | jq -S "del(.generatedAt) | $thin")"
 assert_eq "$(fast "$rows2" | jq -S "del(.generatedAt) | $thin")" "$want2" "a login seen only inside a flat stretch keeps its name"
 assert_eq "$(printf '%s' "$want2" | jq -r '[.codexQuota[] | select(.identity == "idA") | .account] | unique | join(",")')" "side" "(the name there is the other Mac's)"
+assert_eq "$(fast | jq -c '[.codexQuota[] | select(.account == "dated") | .r]')" "[$((NOW + D)),$((NOW + D))]" "readings with their week's reset are thinned too, and keep it"
 n="$(fast | jq '.codexQuota | length')"
 assert_le "$n" 40 "3,000 readings of two flat stretches come down to their ends"
 assert_eq "$(fast | jq '[.codexQuota[] | select(.minutes == 10080 and .identity == "idA" and .pct == 39)] | length')" "1" "a different reading from the other Mac stays"

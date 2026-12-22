@@ -247,6 +247,9 @@ struct DashboardView: View {
             t += d > 0 ? ", \(d) over an even pace of \(Int(e.rounded()))" : d < 0 ? ", \(-d) under an even pace of \(Int(e.rounded()))" : ", right on pace"
         }
         t += "."
+        if let e = a.earlyReset, let at = e.at?.date, let b = e.back {
+            t += " \(e.isCoupon ? "A reset coupon" : "A Fable reset") gave \(Int(b.rounded()))% of the week back \(Fmt.when(at, now: now))."
+        }
         let reset = a.sevenDay?.resetsAt?.date
         if a.sevenDay?.willLastToReset == false, let o = a.sevenDay?.projectedExhaustionAt?.date, let r = reset, o < r {
             t += " At the pace all your Macs use accounts, it runs out \(Fmt.roughly(o, now: now)), before its \(Fmt.when(r, now: now)) reset."
@@ -447,12 +450,13 @@ struct DashboardView: View {
 
     private func laneNote(_ u: UsageEntry, out: Date?, reset: Date?, capped: Bool) -> String {
         let now = model.now
-        if capped { return "Used up · back \(Fmt.when(reset, now: now))" }
+        let coupon = (u.earlyResetText(now: now) ?? u.couponsLeftText(now: now)).map { " · \($0)" } ?? ""
+        if capped { return "Used up · back \(Fmt.when(reset, now: now))" + coupon }
         if let out, let reset, out < reset {
             return "Runs out \(Fmt.roughly(out, now: now)) · resets \(Fmt.when(reset, now: now))"
-            + (u.sevenDay?.hoursLeft.map { " · \(Fmt.useLeft($0)) of use left" } ?? "")
+            + (u.sevenDay?.hoursLeft.map { " · \(Fmt.useLeft($0)) of use left" } ?? "") + coupon
         }
-        return "\(Fmt.pct(u.usesWindows ? u.codexWindow?.pct : u.sevenDay?.pct)) · " + (reset.map { "resets \(Fmt.when($0, now: now))" } ?? "reset unknown")
+        return "\(Fmt.pct(u.usesWindows ? u.codexWindow?.pct : u.sevenDay?.pct)) · " + (reset.map { "resets \(Fmt.when($0, now: now))" } ?? "reset unknown") + coupon
     }
 
     // MARK: devices on each account
@@ -824,6 +828,9 @@ struct DashboardView: View {
         for u in s.windowAccounts {
             if let w = u.codexWindow, let r = w.resetsAt?.date, r > now, r.timeIntervalSince(now) < 3 * 86400 {
                 items.append((r, "\(u.displayName) resets", "\(w.label ?? "limit") back to 0%", true))
+            }
+            if u.couponsLeftText(now: now) != nil, let e = u.resetCoupons?.expiresAt?.date, e.timeIntervalSince(now) < 14 * 86400 {
+                items.append((e, "\(u.displayName) reset coupon expires", "\(Fmt.count(u.resetCoupons?.left ?? 1, "coupon")) not used yet", true))
             }
         }
         let ahead = items.filter(\.3).sorted { $0.0 < $1.0 }

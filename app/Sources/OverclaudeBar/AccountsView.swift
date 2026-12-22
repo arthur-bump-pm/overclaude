@@ -473,10 +473,25 @@ struct AccountsView: View {
                         Capsule().fill(DS.ink.opacity(0.55)).frame(width: 2, height: 8)
                         Text("= even pace").font(DS.font(10, .medium)).foregroundStyle(DS.faint)
                     }
-                    .help("The tick marks where an even pace through the week would be by now. It is not the auto-swap point.")
+                    .help(u.couponAt == nil ? "The tick marks where an even pace through the week would be by now. It is not the auto-swap point."
+                          : "The tick marks where an even pace from the reset coupon to the reset would be by now. It is not the auto-swap point.")
                 }
             }
+            if let t = u.earlyResetText(now: now) ?? u.couponsLeftText(now: now) {
+                HStack(spacing: 5) {
+                    Image(systemName: "ticket").font(.system(size: 9, weight: .bold)).foregroundStyle(DS.muted)
+                    Text(t).font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted).lineLimit(1)
+                }
+                .help(couponHelp(u))
+            }
         }
+    }
+
+    /// What a coupon does to the week, for the line under the meters.
+    private func couponHelp(_ u: UsageEntry) -> String {
+        if u.usesWindows { return "A reset coupon empties the week and starts a new one. An unused one is gone at its date." }
+        if u.couponAt != nil { return "The week went back to 0% but still ends at its own reset: what is not used by then is lost. Claude does not say how many coupons are left." }
+        return "The Fable use was reset and taken off the week; the rest of the week's use stays."
     }
 
     private func status(_ u: UsageEntry, _ s: FleetStatus) -> (String, Color) {

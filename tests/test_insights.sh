@@ -40,7 +40,7 @@ echo 'not json' >> "$ST/grok-usage-history.jsonl"
 for account in "$HOME/.codex" "$HOME/.codex-accounts/work"; do
   mkdir -p "$account/sessions"
   jq -cn --arg ts "$(iso $((NOW - D)))" '{timestamp:$ts, type:"event_msg", payload:{type:"token_count",
-    rate_limits:{primary:{window_minutes:10081,used_percent:0},secondary:{window_minutes:300,used_percent:42}}}}' > "$account/sessions/rollout-test.jsonl"
+    rate_limits:{primary:{window_minutes:10081,used_percent:0,resets_at:1893456000},secondary:{window_minutes:300,used_percent:42}}}}' > "$account/sessions/rollout-test.jsonl"
 done
 # The same login recorded under another profile on another Mac.
 for name in primary work; do
@@ -65,6 +65,7 @@ assert_eq "$(printf '%s' "$o" | jq -r '[.codexActivity[] | select(.session == "c
 assert_eq "$(printf '%s' "$o" | jq -r '.codexActivity[] | select(.session == "cx-session") | [.account,.mac,.folder] | join("|")' | sort -u)" "work|test-mac|~/project" "Codex activity keeps account, fleet Mac and folder"
 assert_eq "$(printf '%s' "$o" | jq -c '[.grokQuota[] | [.account,.pct]]')" '[["primary",63]]' "Grok weekly readings collected and out-of-range and short windows ignored"
 assert_eq "$(printf '%s' "$o" | jq -c '[.codexQuota[] | [.account,.minutes,.pct]] | sort')" '[["primary",300,42],["primary",10080,0],["work",300,42],["work",10080,0]]' "both quota windows for each Codex home"
+assert_eq "$(printf '%s' "$o" | jq -c '[.codexQuota[] | [.minutes, .r]] | unique')" '[[300,null],[10080,1893456000]]' "a reading keeps when its week resets, where the log says it"
 assert_eq "$(printf '%s' "$o" | jq '[.claudeActivity[] | select(.session == "s1") | .usd] | add | round')" "34" "Claude session-hour records preserve dollar estimates"
 assert_eq "$(printf '%s' "$o" | jq '[.claudeActivity[] | select(.session == "s1")] | length')" "2" "Claude session-hour records group streamed messages and account hours"
 assert_eq "$(printf '%s' "$o" | jq -c '[.claudeActivity[] | select(.session == "s1") | .models | map_values(round)] | sort_by(keys[0])')" '[{"fable":10},{"opus":24}]' "Claude session-hour records split value by model family"
