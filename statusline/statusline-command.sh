@@ -52,7 +52,7 @@ case "$ctx_used" in
   *) relay_pct="$ctx_used" ;;
 esac
 # Auto-compact window: a session started with `claude --autocompact N` compacts at N tokens,
-# not at the model's full window, so the handoff offer (ctx-watch) measures against
+# not at the model's full window, so the opt-in handoff offer (ctx-watch) measures against
 # N. Claude Code gives the statusline only the full window, so N comes from the claude
 # process's own arguments (the statusline runs under it). OVERCLAUDE_AUTOCOMPACT overrides (tests).
 relay_acw=""

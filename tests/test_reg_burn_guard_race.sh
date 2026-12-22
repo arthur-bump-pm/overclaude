@@ -14,10 +14,10 @@ usd() { awk '{print $2}' "$B/ctx/$1.burn" 2>/dev/null; }
 # The exact total: every message read in one go by a fresh session.
 R="$HOME/ref.jsonl"; { msg a 1000; msg b 20000; msg c 300000; msg d 4000; } > "$R"
 hook ref "$R"; REF="$(usd ref)"
-# A tail that, once, runs $HOME/inject first (between the hook's size check and its read).
+# A perl (what the hook reads the log with) that, once, runs $HOME/inject first (between the hook's size check and its read).
 STUB="$HOME/stubbin"; mkdir -p "$STUB"
-printf '#!/bin/bash\nif [ -e "$HOME/inject" ]; then mv "$HOME/inject" "$HOME/inject.run"; bash "$HOME/inject.run"; fi\nexec /usr/bin/tail "$@"\n' > "$STUB/tail"
-chmod +x "$STUB/tail"
+printf '#!/bin/bash\nif [ -e "$HOME/inject" ]; then mv "$HOME/inject" "$HOME/inject.run"; bash "$HOME/inject.run"; fi\nexec /usr/bin/perl "$@"\n' > "$STUB/perl"
+chmod +x "$STUB/perl"
 
 # (a) the hook runs while the last line is half written.
 T="$HOME/a.jsonl"; msg a 1000 > "$T"; full="$(msg b 20000)"

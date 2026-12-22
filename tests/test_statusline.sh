@@ -147,6 +147,7 @@ ctxj 22 216000 | OVERCLAUDE_AUTOCOMPACT=2000000 bash "$SL" >/dev/null
 assert_eq "$(jq -r .pct "$relay")" "22" "a window at or above the model's own is ignored"
 ctxj 47 470000 | OVERCLAUDE_AUTOCOMPACT=400000 bash "$SL" >/dev/null
 assert_eq "$(jq -r .pct "$relay")" "100.00" "past the auto-compact window the pct caps at 100"
+"$SG" handoff-offer on >/dev/null
 ctxj 25 250000 | OVERCLAUDE_AUTOCOMPACT=400000 bash "$SL" >/dev/null
 early=$(printf '{"session_id":"acw1","prompt":"go on"}' | bash "$REPO/hooks/ctx-watch.sh")
 ctxj 35 344000 | OVERCLAUDE_AUTOCOMPACT=400000 bash "$SL" >/dev/null

@@ -39,7 +39,7 @@ Example: `/swap work handoff` ≡ `/swap handoff work`.
 | `/swap auto checkpoint [on\|off]` | tell a running session once to wrap up and save progress when the account nears its limit (default on) | once per agent per window |
 | `/swap auto loop [on\|off]` | tell Claude to rethink when the same tool call fails the same way 3 times in a row (opt-in) | silent otherwise |
 | `/swap auto instant [on\|off]` | instant swap the moment a usage cap stops a session (default on) | dead/disabled/API-key accounts never targeted |
-| `/swap auto burn [on\|off]` | the burn guard: tell a session when its context passes 250k tokens or its usage passes $100 (and each doubling) (default on) | it offers /handoff or /compact, never does either |
+| `/swap auto burn [on\|off]` | the burn guard: a plain note when a session's usage passes $100 at API prices (and each doubling) (default on) | for information only; it never suggests a handoff |
 | `/swap codex` | continue this work in the Codex CLI (delegates to `/handoff codex`) | Codex CLI + overcodex installed, Codex account has room |
 | `/swap forecast` | when your accounts run out at this pace, and which account to use first so its week doesn't reset unused | — |
 | `/swap mem [clean]` | this Mac's memory: in use, swap, the biggest apps, each session with its child processes, orphaned helpers, what to close; `clean` stops orphaned helpers | never closes an app or a live session |
@@ -168,7 +168,7 @@ Run `swap-guard spend --days N` (default 7; the first run reads up to a week of 
 
 - `/swap burn` → run `swap-guard burn --text` (add `--days N` when the user gives a span; up to 90) and relay it: where the usage goes on every Mac (project, branch, kind of work, model, the costliest sessions), what wastes it, and what 1% of a week is per model.
 - `/swap burn fix` → run `swap-guard burn fix list` and show each fix with its id and its before/after number. Apply one only when the user picks it: `swap-guard burn fix apply <id>`; each can be undone with `swap-guard burn fix undo <id>`.
-- `/swap auto burn on|off` → `swap-guard burn-guard on|off`; `auto burn` alone → `swap-guard burn-guard status`. The burn guard tells a session when its context passes 250k tokens (again past 1.6×) or its usage passes $100 (and each doubling); it suggests /compact or offers /handoff, never does either.
+- `/swap auto burn on|off` → `swap-guard burn-guard on|off`; `auto burn` alone → `swap-guard burn-guard status`. The burn guard leaves a plain note when a session's usage passes $100 at API prices (and each doubling); no action is needed on it.
 
 ## `/swap fleet [swap]`
 

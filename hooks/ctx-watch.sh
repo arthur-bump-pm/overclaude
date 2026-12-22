@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# ctx-watch.sh — Claude Code UserPromptSubmit hook.
+# ctx-watch.sh — Claude Code UserPromptSubmit hook. Off by default since 1.20.1 (sessions
+# auto-compact and go on); `swap-guard handoff-offer on` turns it on for this Mac.
 # Reads the statusline relay for this session and, when context usage
 # crosses the threshold (85% of the auto-compact window), injects the
 # handoff-offer note into the turn.
@@ -16,6 +17,7 @@ STATE_ROOT="$HOME/.claude-swap-backup"
 CTX_DIR="$STATE_ROOT/ctx"
 
 INPUT="$(cat)" || INPUT=""
+[ -f "$STATE_ROOT/handoff-offer.on" ] || exit 0
 command -v jq >/dev/null 2>&1 || exit 0
 
 # Skip path FIRST — before any state read/write.

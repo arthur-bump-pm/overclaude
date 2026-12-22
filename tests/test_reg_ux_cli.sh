@@ -115,7 +115,7 @@ rm -f "$HOME/.claude-swap-backup/memwatch.off"
 unset STUB_LIST
 
 # Top-15 #13, changed in 1.20.0: the burn guard no longer offers /handoff for a big
-# context (ctx-watch's one offer at 85% of the auto-compact window is the only one)
+# context (ctx-watch's opt-in offer at 85% of the auto-compact window is the only one)
 P="$HOME/.claude/projects/p"; mkdir -p "$P"
 line() { jq -cn --arg id "$1" --argjson r "$2" '{type:"assistant", sessionId:"s", message:{id:$id, model:"claude-opus-5-5", usage:{input_tokens:1000, output_tokens:10, cache_read_input_tokens:$r, cache_creation_input_tokens:0}}}'; }
 line m1 1000 > "$P/s.jsonl"

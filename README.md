@@ -23,6 +23,7 @@ bars and percentages turn yellow at 50% · red at 80%
 
 | Version | Status | Highlights |
 |---|---|---|
+| **1.20.1** | ✅ 2026-12-22 | No handoff offers unless you ask for them: the last one, at 85% of the auto-compact window, is off by default, since a session compacts and goes on (`swap-guard handoff-offer on` brings it back on a Mac; `/handoff` itself is unchanged). Lighter hooks and a faster price step. What the hooks on every tool call and prompt use now stands at the top of `swap-guard`, and a hook call ends there, so bash no longer reads the other 80% of the file (about 20 ms a call). They also start far fewer programs: the checkpoint and route checks keep what they worked out until the usage or the active account changes. With no account near its limit, `checkpoint` went from about 105 ms to 30 ms a tool call, `burn-guard` from 109 to 69 ms, `budget` from 144 to 59 ms a prompt and the agent gate from 40 to 16 ms, with the same notes. `insights` prices its rows in perl instead of awk (same prices table, same rows): on a Mac with 229,000 rows in 30 days, 2.8 s to 1.1 s |
 | **1.20.0** | ✅ 2026-12-21 | Far fewer handoff nudges: one offer per session, at 85% of the auto-compact window (`ctx-watch`; it was 60, 75 and 85%). The burn guard no longer sends context notes at 250k and 400k tokens, its cost note (past $100 and each doubling) is a plain note with no handoff offer, and the `context N% — /handoff available` banner is gone (`SWAP_CTX_WARN` is no more). Faster forced History reads on a Mac with many forked or resumed sessions, whose logs repeat the calls before them (one call can sit in hundreds of logs): `insights` reads the per-log summaries in up to 8 parts at once (`SWAP_LOGS_JOBS`) and picks each call once from what the parts kept, the same rows as one pass. On a Mac with 3,200 logs and 11 M rows that step went from 13.5 s to 2.2 s, and a forced 30-day fleet read from about 20 s to about 14 s |
 | **1.19.0** | ✅ 2026-12-21 | Faster History and Burn reads, and Huddle shows something at once. `swap-guard insights` no longer sends every Codex quota reading (Codex logs one each turn, tens of thousands a week, nearly all repeats): only the first and last of each flat stretch, which is all the chart draws, plus one per login so its name stays. The history dates are read once instead of in jq, and the wait for the Macs checks every 0.1 s instead of every second. On the fleet, a 14-day History read went from 5.2 s to 2.4 s and from 9.7 MB to under 1 MB; 30 days from 7 s to about 3 s. `insights` and `burn` take `--stream`: when a read takes over 1.5 s, a snapshot comes as each Mac answers, with the Macs still reading shown with their last numbers and marked `pending`; then the whole answer. Huddle uses it, so a slow Mac no longer holds up the others ("still reading" in the toolbar), and opens with the last saved fleet status instead of an empty panel. The release gate gets a speed test (`tests/test_insights_fast.sh`): same answer as before, flat stretches cut to their ends, at least twice as fast as jq alone on the same rows |
 | **1.18.0** | ✅ 2026-12-21 | Huddle's History gets a **Weeks** card: each Claude account's week from reset to reset, the clock hours of use it took to get full (sessions running at the same time count once), when it got full and how long it stayed full before it reset. It has three views: a timeline lane per account (one tick per hour of work, and hatching for the time it sat full), the hours-to-full trend and the days-full trend, plus a table. Weeks the logs only partly cover are faded, marked "?" and left out of the trends. Faster log reads: `swap-guard burn` and `insights` keep a summary of each Claude Code log and re-read only the logs that changed (on a warm read a changed log costs about 70 ms instead of a full re-read), and `insights`, like `burn`, answers from each Mac's last read while it is under 10 minutes old, which the background tick keeps fresh while Huddle uses it. Nothing is written to that store when the disk has under 2 GB free (`SWAP_LOGS_MIN_FREE_MB`) |
@@ -328,23 +329,22 @@ Every switch goes through one command, `swap-guard switch <account> [--force] [-
 
 ```mermaid
 flowchart LR
-    A[Context fills up] --> B[Hook offers handoff at 85%]
-    B --> C[You accept]
-    C --> D[Claude packages goals, state, next steps, artifacts]
+    A[Context fills up] --> B["You run /handoff (or accept the opt-in offer at 85%)"]
+    B --> D[Claude packages goals, state, next steps, artifacts]
     D --> E[Session exits, shell wrapper relaunches]
     E --> F[SessionStart hook auto-injects the package]
     F --> G[Fresh session, ctx near zero]
     G --> A
 ```
 
-You lose the token bloat, not the thread. Works same-account (`/handoff`) or combined with a switch (`/swap work handoff`).
+You lose the token bloat, not the thread. Nothing offers it unless you want that: `swap-guard handoff-offer on` makes a session offer it once at 85% of its auto-compact window (off by default since 1.20.1). Works same-account (`/handoff`) or combined with a switch (`/swap work handoff`).
 
 **Artifacts travel too.** Before switching accounts, handoff runs `swap-guard artifacts`: it reads the session transcript (subagents and workflows included), finds every claude.ai artifact the session published or touched, copies each source out of the session's temporary scratchpad into `~/.claude-swap-backup/handoff-artifacts/<session>/`, and lists them in the package with their URLs and owner account. Artifacts belong server-side to the account that published them, so the next session updates them in place on the same account, and on a different account republishes from the saved source as a new artifact (or updates in place if you shared the original with edit access). Artifact database rows can be exported before the switch on request.
 
 ### Statusline
 The display at the top. Line 1 is the model, the folder, the number of open Claude sessions on this Mac (`💬 3`, with `(5)` after it, not bold, while this session has subagents or workflow agents running; `SWAP_HIDE_AGENTS=1` hides that), then the active account and when its **weekly limit resets** (local time + countdown). Line 2 is the live meters. Below that, each **other account** gets a compact line with its 5h / week / Fable usage and weekly reset, so you can see where to swap before you hit a wall — `⚠ needs login` flags a dead token, a window the account doesn't have (5h on some plans, Fable on accounts without it) is left out, a dim `(2h old)` flags stale numbers, and `SWAP_HIDE_OTHERS=1` hides these lines. When every account runs out within a day at this pace, line 2 says `⚠ all accounts run out ~Sat 14:00`.
 
-Usage numbers come from cswap's per-account cache, kept ≤ ~5 min fresh by a debounced background refresh (the render itself never waits on the network). It is also the kit's data spine: it publishes each session's context % to a relay the threshold hooks read. **Skip the kit's statusline and handoff offers never fire.**
+Usage numbers come from cswap's per-account cache, kept ≤ ~5 min fresh by a debounced background refresh (the render itself never waits on the network). It is also the kit's data spine: it publishes each session's context % to a relay the threshold hooks read. **Skip the kit's statusline and the opt-in handoff offer never fires.**
 
 ### Memory guard — many sessions, one Mac *(1.7)*
 Several sessions, each with its own test runs, builds and MCP servers, can push a Mac into heavy swapping, and then every session stops responding at once. A small background agent checks memory every minute (`swap-guard mem watch on|off`, on by default; it reads `sysctl`, `memory_pressure` and `vm_stat`, which takes milliseconds):
@@ -384,7 +384,7 @@ It never quits an app or ends a live session: those stay suggestions. Orphans it
 | `/swap auto on\|off\|status` | Busy-aware background auto-swap (`threshold N`, `model Fable`) |
 | `/swap auto instant on\|off` | Instant swap the moment a usage cap stops a session (default on) |
 | `/swap burn [fix]` | Where the usage goes on every Mac and what wastes it; `fix` lists the fixes, each with undo |
-| `/swap auto burn on\|off` | The burn guard: a note when a session's context passes 250k or its usage $100 (default on) |
+| `/swap auto burn on\|off` | The burn guard: a note when a session's usage passes $100 at API prices and each doubling (default on) |
 | `swap-guard help` | Every `swap-guard` command (an unknown one says so in one line). `swap-guard auto on\|off` is the same as `auto install\|uninstall` |
 | `overclaude` | What you can do (`overclaude --help` lists every command) |
 | `/swap artifacts [words]` | Search every artifact you published, with its owning account |
@@ -462,7 +462,7 @@ The heavy lifting — credential storage, keychain switching, OAuth refresh, usa
 <summary>Caveats worth knowing</summary>
 
 - A swap flips **all** live Claude Code sessions on the machine — it's the shared keychain credential, not per-terminal.
-- Hooks load at session start; sessions already open at install time won't offer handoffs until restarted (hot-swap works everywhere immediately).
+- Hooks load at session start; sessions already open at install time run without them until restarted (hot-swap works everywhere immediately).
 - Usage meters read cswap's cache for the active account (correct the moment a swap lands) and are refreshed in the background every ~5 min while any statusline renders; past 10 min a dim `(usage Nm old)` marker appears. The ctx meter is real-time.
 - An inactive account whose reset time has passed is shown at 0% — nothing on this machine has used it since. Usage from elsewhere (claude.ai web, another machine) appears on the next refresh.
 - claude.ai artifacts are owned by the account that published them. After a cross-account handoff the old URLs stay viewable from the owner account but aren't editable from the new one — the next session re-homes them from the saved source (new URL), unless you share the original with edit access.
@@ -487,7 +487,7 @@ The heavy lifting — credential storage, keychain switching, OAuth refresh, usa
 | `bin/overclaude-checkpoint` | `~/.local/bin/` | Saves, lists and shows those snapshots |
 | `bin/overclaude-codex-continue`, `-codex-probe`, `-codex-pool`, `-grok-usage` (+ `overclaude_runtime/`) | `~/.local/bin/` | Codex continuation runner, Codex readiness and account-pool checks, the Grok weekly quota record |
 | `hooks/handoff-inject.sh` | `~/.claude/hooks/` | SessionStart: auto-loads a pending handoff package (10-min TTL, per-directory) |
-| `hooks/ctx-watch.sh` | `~/.claude/hooks/` | UserPromptSubmit: the one handoff offer, at 85% of the auto-compact window, with re-arm hysteresis |
+| `hooks/ctx-watch.sh` | `~/.claude/hooks/` | UserPromptSubmit: the opt-in handoff offer (`swap-guard handoff-offer on`), once at 85% of the auto-compact window, with re-arm hysteresis |
 | `hooks/ctx-notify.sh` | `~/.claude/hooks/` | Stop: silent since 1.20.0 (it showed the context banners); kept so installed hooks still find it |
 | `statusline/statusline-command.sh` | `~/.claude/statusline-command.sh` | Renders the statusline; publishes the ctx relay |
 | `settings/settings-fragment.json` | merged into `~/.claude/settings.json` | hooks (SessionStart handoff inject; UserPromptSubmit ctx-watch + usage bands; Stop banners; StopFailure `rate_limit` instant swap and `server_error\|overloaded` retry; PostToolUse `Artifact` registry, checkpoint and burn guard; PostToolUseFailure loop guard; PreToolUse memory gate for subagents), statusLine, 4 permission allows (`cswap`, `swap-guard`, `overclaude-codex-continue`, `overclaude-checkpoint`) |

@@ -34,6 +34,7 @@
 #   ratelimit [--dry-run]           StopFailure hook (rate_limit): instant swap on a usage cap
 #   server-retry on|off|status|--hook  StopFailure hook (server_error|overloaded): capped auto-resume, opt-in
 #   loop-guard on|off|status|--hook    PostToolUseFailure hook: same call failing the same way, opt-in
+#   handoff-offer on|off|status     ctx-watch's one /handoff offer at 85% of the auto-compact window, opt-in
 #   checkpoint on|off|status|--hook    PostToolUse hook: wrap up once when the account nears its limit
 #   budget [--hook]                 usage bands the model should know about (UserPromptSubmit hook)
 #   mem [--text] | clean | watch | autoclean | nudge | gate | --gate
@@ -112,8 +113,9 @@ usage: swap-guard <subcommand> [args]   (swap-guard help: this list)
   auto instant on|off|status      enable/disable that instant swap (default: on)
   server-retry on|off|status      resume a session after a temporary server error (opt-in; max 3 tries/hour)
   loop-guard on|off|status        tell Claude to rethink when one call keeps failing the same way (opt-in)
+  handoff-offer on|off|status     offer /handoff once when a session nears its auto-compact window (opt-in)
   burn fix [list|apply <id>|undo <id>]  park unused skills, lower the auto-compact window; each with undo and a before/after number
-  burn-guard on|off|status        tell a session when its context passes 250k or its usage passes $100 (and each doubling)
+  burn-guard on|off|status        leave a note when a session's usage passes $100 (and each doubling)
   checkpoint on|off|status        tell a running session to wrap up once when the account nears its limit (on)
   budget [--hook]                 usage bands the model should know about (hook: inject on change)
   mem [--text] [--footprint]      this Mac's memory: in use, swap, biggest apps, sessions, orphans, suggestions
@@ -150,6 +152,1205 @@ usage() { usage_text >&2; exit 2; }
 
 # HASH(cwd) per shared constants: first 12 hex of sha256
 hash_cwd() { printf '%s' "$1" | /usr/bin/shasum -a 256 | awk '{print $1}' | cut -c1-12; }
+
+# ==== what the hooks need =========================================================
+# Claude Code runs checkpoint and burn-guard after every tool call and budget on every
+# prompt. bash reads a script while it runs it, so whatever those hooks use stands
+# here, and a hook call ends right after this part: the rest of the file (over 80% of
+# it, about 20 ms) is not even read. A function or setting a hook uses must be above
+# the "hook calls end here" line; tests/test_hook_fast.sh checks it.
+
+# --- the switch log, and the auto-swap agent's name --------------------------------
+AUTO_LABEL="com.overclaude.autoswap"
+AUTO_LOG="$STATE_ROOT/auto.log"
+auto_plist() { printf '%s/Library/LaunchAgents/%s.plist\n' "$HOME" "$AUTO_LABEL"; }
+
+_auto_on() { # the auto-swap LaunchAgent is installed (and, outside tests, loaded)
+  [ -f "$(auto_plist)" ] || return 1
+  [ -n "${SWAP_GUARD_NO_LAUNCHCTL:-}" ] && return 0
+  launchctl print "gui/$(id -u)/$AUTO_LABEL" >/dev/null 2>&1
+}
+
+_auto_log() { # _auto_log <json> — append + keep the last 500 lines
+  mkdir -p "$STATE_ROOT" 2>/dev/null || return 0
+  printf '%s\n' "$1" >> "$AUTO_LOG"
+  _usage_history_event "$1"
+  if [ "$(wc -l < "$AUTO_LOG" 2>/dev/null || echo 0)" -gt 600 ]; then
+    tail -n 500 "$AUTO_LOG" > "$AUTO_LOG.tmp.$$" && mv "$AUTO_LOG.tmp.$$" "$AUTO_LOG"
+  fi
+}
+
+# --- usage history: the file, this Mac's name in it, its lock and the switch rows ---
+USAGE_HISTORY="$STATE_ROOT/usage-history.jsonl"
+
+# _mac_name — this Mac's name in the fleet: OVERCLAUDE_MAC_NAME, else the file
+# $STATE_ROOT/mac-name, else its Tailscale name (cached a day), else LocalHostName.
+_mac_name() {
+  local n f="$STATE_ROOT/cache/mac-name"
+  n="$(printf '%s' "${OVERCLAUDE_MAC_NAME:-}" | tr -cd 'A-Za-z0-9._-')"
+  [ -n "$n" ] || n="$(head -n 1 "$STATE_ROOT/mac-name" 2>/dev/null | tr -cd 'A-Za-z0-9._-')"
+  if [ -z "$n" ] && [ -s "$f" ] && [ -z "$(find "$f" -mtime +0 2>/dev/null)" ]; then n="$(head -n 1 "$f" | tr -cd 'A-Za-z0-9._-')"; fi
+  if [ -z "$n" ] && command -v tailscale >/dev/null 2>&1; then
+    # At most 2 s: a stuck Tailscale daemon must never hold a tick or a hook.
+    local tf tp i=0
+    tf="$(mktemp "${TMPDIR:-/tmp}/oc-tsname.XXXXXX")" || tf=""
+    if [ -n "$tf" ]; then
+      tailscale status --self --json > "$tf" 2>/dev/null & tp=$!
+      while kill -0 "$tp" 2>/dev/null && [ "$i" -lt 20 ]; do sleep 0.1; i=$((i + 1)); done
+      kill "$tp" 2>/dev/null; wait "$tp" 2>/dev/null
+      n="$(jq -r '.Self.HostName // empty' "$tf" 2>/dev/null | tr -cd 'A-Za-z0-9._-')"; rm -f "$tf"
+    fi
+    [ -n "$n" ] && mkdir -p "$STATE_ROOT/cache" 2>/dev/null && printf '%s\n' "$n" > "$f.tmp.$$" 2>/dev/null && mv "$f.tmp.$$" "$f"
+  fi
+  [ -n "$n" ] || n="$(scutil --get LocalHostName 2>/dev/null || hostname -s)"
+  printf '%s\n' "$n"
+}
+
+# _dir_lock <dir> <wait-tenths> <var> — take a lock held as a directory with one owner
+# file in it (a unique name, kept in <var>), waiting up to that long. A lock older
+# than 2 minutes is a crash leftover and is taken over, but only by removing the very
+# owner file seen before judging it old: one that someone else took over in the
+# meantime has another owner and is left alone. An empty one (an older kit's, or a
+# crash right after mkdir) is removed as it is. _dir_unlock <dir> <owner> lets go only
+# of a lock it still owns, so a holder that lost a stale lock cannot free the new one.
+_dir_lock() {
+  local l="$1" w="${2:-0}" i=0 seen t e ok
+  printf -v "$3" '%s' ""
+  [ -d "${l%/*}" ] || mkdir -p "${l%/*}" 2>/dev/null || return 1
+  while :; do
+    if mkdir "$l" 2>/dev/null; then
+      t="$(mktemp "$l/owner.XXXXXX" 2>/dev/null)"; t="${t##*/}"
+      # Ours only if our owner file is the one thing in it (two takers that raced
+      # into one directory both let go and wait).
+      if [ -n "$t" ] && [ "$(ls -A "$l" 2>/dev/null)" = "$t" ]; then printf -v "$3" '%s' "$t"; return 0; fi
+      [ -n "$t" ] && rm -f "$l/$t" 2>/dev/null
+    else
+      seen="$(ls -A "$l" 2>/dev/null)"
+      if [ -n "$(find "$l" -maxdepth 0 -mmin +2 2>/dev/null)" ]; then
+        ok=1; for e in $seen; do rm "$l/$e" 2>/dev/null || ok=0; done
+        [ "$ok" -eq 1 ] && rmdir "$l" 2>/dev/null && continue
+      fi
+    fi
+    [ "$i" -lt "$w" ] || return 1
+    sleep 0.1; i=$((i + 1))
+  done
+}
+_dir_unlock() { [ -n "${2:-}" ] && rm "$1/$2" 2>/dev/null && rmdir "$1" 2>/dev/null; return 0; }
+
+# The history lock: every writer (rows, events, the monthly trim's copy + mv) holds it.
+# _uh_lock [wait-tenths] — take it, waiting up to that long (default: not at all).
+# A row that cannot wait for it goes to a spool file of its own, which the next
+# writer that holds the lock adds (_uh_fold), so the trim's copy + mv never drops it.
+_UH_OWNER=""
+_uh_lock() { _dir_lock "$STATE_ROOT/cache/usage-history.lock" "${1:-0}" _UH_OWNER; }
+_uh_unlock() { _dir_unlock "$STATE_ROOT/cache/usage-history.lock" "$_UH_OWNER"; _UH_OWNER=""; return 0; }
+_uh_fold() { # under the lock: spooled rows into the history, each file once
+  local f
+  for f in "$STATE_ROOT"/cache/usage-history.spool.*; do
+    [ -f "$f" ] || continue
+    case "$f" in *.tmp) continue;; esac
+    cat "$f" >> "$USAGE_HISTORY" 2>/dev/null && rm -f "$f"
+  done
+  return 0
+}
+_uh_spool() { # <row> — a whole file appears at once (mv), so a fold never reads half
+  local f
+  f="$(mktemp "$STATE_ROOT/cache/usage-history.spool.XXXXXX" 2>/dev/null)" || return 1
+  printf '%s\n' "$1" > "$f.tmp" 2>/dev/null && mv "$f.tmp" "$f" 2>/dev/null && return 0
+  rm -f "$f" "$f.tmp"; return 1
+}
+
+# _usage_history_event <auto.log-json> — a switch becomes an event row
+# ({"ev":"swap","from","to","by"}: by = auto / ratelimit / fleet); anything else is ignored.
+_usage_history_event() {
+  [ -n "${SWAP_NO_USAGE_HISTORY:-}" ] && return 0
+  case "$1" in *'"switched"'*) ;; *) return 0;; esac
+  local row seq
+  seq="$(jq -c '.accounts // {}' "$STATE_ROOT/sequence.json" 2>/dev/null)"; [ -n "$seq" ] || seq="{}"
+  row="$(printf '%s' "$1" | jq -c --arg mac "$(_mac_name)" --argjson now "$(date +%s)" --argjson seq "$seq" '
+    def nm($n): if $n == null then null else ($n | tostring) as $k
+      | ($seq[$k].alias // (($seq[$k].email // "") | split("@")[0]) | if . == "" then $k else . end) end;
+    select(.action == "switched")
+    | {ts: (if (.ts | type) == "string" then .ts else ($now | todate) end), mac: $mac, ev: "swap",
+       from: nm(.from), to: nm(.to), by: (.source // "auto")}
+      + (if .trigger then {trigger} else {} end) + (if (.model // "") != "" then {model} else {} end)' 2>/dev/null)"
+  [ -n "$row" ] || return 0
+  # Under the lock, so the monthly trim (copy + mv) can never drop it. A swap row is
+  # worth a short wait (3 s); past that it is spooled, and the next writer adds it.
+  if _uh_lock 30; then _uh_fold; printf '%s\n' "$row" >> "$USAGE_HISTORY" 2>/dev/null; _uh_unlock
+  else _uh_spool "$row" || printf '%s\n' "$row" >> "$USAGE_HISTORY" 2>/dev/null; fi
+  return 0
+}
+
+# --- shared: usage windows --------------------------------------------------------
+# jq helpers over cswap's ISO timestamps ("...+00:00" with microseconds).
+JQ_EPOCH='def ep: if type == "string" and test("(Z|\\+00:00)$")
+  then (sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | try (fromdateiso8601 | floor) catch null)
+  else null end;'
+
+# _usage_stamp — sets USAGE_STAMP: "<usage.json's> <sequence.json's>" time and inode, once
+# per hook call. What the checks on every tool call work out from those two files is
+# kept with it, and worked out again only when one of them changed. Sub-second time +
+# inode: cswap rewrites usage.json (atomic replace) several times within a second.
+USAGE_STAMP=""
+_usage_stamp() {
+  [ -z "$USAGE_STAMP" ] || return 0
+  local u="$STATE_ROOT/cache/usage.json" q="$STATE_ROOT/sequence.json" t
+  t="$(stat -f '%Fm:%i' "$u" "$q" 2>/dev/null)"
+  case "$t" in
+    *$'\n'*) USAGE_STAMP="${t%%$'\n'*} ${t#*$'\n'}";;
+    *) USAGE_STAMP="$(stat -f '%Fm:%i' "$u" 2>/dev/null || echo 0) $(stat -f '%Fm:%i' "$q" 2>/dev/null || echo 0)";;
+  esac
+}
+
+_label_for() { # _label_for <slot> — alias, else the email's local part, else "account N"
+  local l
+  l="$(jq -r --arg n "$1" '.accounts[$n] | (.alias // ((.email // "") | split("@")[0])) // empty' \
+    "$STATE_ROOT/sequence.json" 2>/dev/null)"
+  printf '%s\n' "${l:-account $1}"
+}
+
+# --- prices -----------------------------------------------------------------------
+# USD per million tokens as "in out cw5 cw1h cr" for a model (awk function; shared by
+# spend and insights, and sent to other Macs inside the insights collector).
+SPEND_PRICE_AWK='
+    function price(m, sp, tot,   r) {
+      # returns "in out cw5 cw1h cr" USD per MTok
+      if (m ~ /(fable|mythos)-5-2([^0-9]|$)/) r = (sp == "fast") ? "16 80 20 32 0.40" : "8 40 10 16 0.20"
+      else if (m ~ /(fable|mythos)-5-1/)   r = "10 50 12.5 20 0.25"
+      else if (m ~ /(fable|mythos)-5/)     r = "10 50 12.5 20 1.00"
+      else if (m ~ /opus-5-5/)             r = (sp == "fast") ? "8 40 10 16 0.40" : "4 20 5 8 0.20"
+      else if (m ~ /opus-5/)               r = (sp == "fast") ? "10 50 12.5 20 1.00" : "5 25 6.25 10 0.50"
+      else if (m ~ /opus-4-(5|6|7|8)/)     r = (sp == "fast") ? "10 50 12.5 20 1.00" : "5 25 6.25 10 0.50"
+      else if (m ~ /opus-4/)               r = "15 75 18.75 30 1.50"
+      else if (m ~ /sonnet-5-5/)           r = "2 10 2.5 4 0.10"
+      else if (m ~ /sonnet-5/)             r = "2 10 2.5 4 0.20"
+      else if (m ~ /sonnet-4/)             r = "3 15 3.75 6 0.30"
+      else if (m ~ /haiku-5-5/)            r = (tot > 100000) ? "0.50 2.50 0.625 1.00 0.05" : "0.10 0.50 0.125 0.20 0.01"
+      else if (m ~ /haiku-4-5/)            r = "1 5 1.25 2 0.10"
+      else if (m ~ /haiku-3-5|3-5-haiku/)  r = "0.80 4 1 1.6 0.08"
+      else r = ""
+      return r
+    }
+'
+
+# --- loop-guard: notice the same tool call failing the same way (opt-in) ----------
+# Wired as a PostToolUseFailure hook (all tools). A failure's signature is the tool
+# name, its input (minus the free-text description) and the error with digits and
+# whitespace folded, so timings and line numbers don't hide a repeat. Successes in
+# between don't reset the count (edit → same test fails again is the classic loop);
+# a different failure does. At SWAP_LOOP_MAX repeats (default 3) Claude is told to rethink; at twice
+# that, to stop and tell the user. Silent otherwise. Off by default.
+LG_ON="$STATE_ROOT/loop-guard.on"
+
+cmd_loop_guard() {
+  local input sid aid f raw sig tool prev="" n=0 ts=0 max now
+  case "${1:-}" in
+    on)  mkdir -p "$STATE_ROOT" && touch "$LG_ON"; jq -cn '{loopGuard:true}'; exit 0;;
+    off) rm -f "$LG_ON"; jq -cn '{loopGuard:false}'; exit 0;;
+    status|"") jq -cn --argjson on "$([ -f "$LG_ON" ] && echo true || echo false)" '{loopGuard:$on}'; exit 0;;
+    --hook) :;;
+    *) echo "usage: swap-guard loop-guard on|off|status" >&2; exit 1;;
+  esac
+  input="$(cat 2>/dev/null)" || input=""
+  [ -f "$LG_ON" ] || exit 0
+  command -v jq >/dev/null 2>&1 || exit 0
+  [ "$(printf '%s' "$input" | jq -r '.is_interrupt // false' 2>/dev/null)" = "true" ] && exit 0
+  sid="$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null | tr -cd 'A-Za-z0-9_-')"
+  [ -n "$sid" ] || exit 0
+  # Hooks inside a subagent carry agent_id (session_id appears to be the parent's,
+  # per the docs' SubagentStop example), so key on both: each agent keeps its own
+  # count, and parallel agents neither reset nor trip each other's.
+  aid="$(printf '%s' "$input" | jq -r '.agent_id // empty' 2>/dev/null | tr -cd 'A-Za-z0-9_-' | cut -c1-64)"
+  tool="$(printf '%s' "$input" | jq -r '.tool_name // empty' 2>/dev/null | tr -cd 'A-Za-z0-9_.:-' | cut -c1-80)"
+  [ -n "$tool" ] || exit 0
+  raw="$(printf '%s' "$input" | jq -r '
+    [ .tool_name,
+      ((.tool_input // {}) | if type == "object" then del(.description) | to_entries | sort_by(.key) | from_entries else . end | tojson),
+      ((.error // "") | tostring | gsub("[0-9]+"; "0") | gsub("\\s+"; " ") | .[0:2000]) ] | join("\u001f")' 2>/dev/null)" || exit 0
+  [ -n "$raw" ] || exit 0
+  sig="$(printf '%s' "$raw" | cksum | tr -s ' ' '-')"
+  mkdir -p "$CTX_DIR" 2>/dev/null || exit 0
+  f="$CTX_DIR/$sid${aid:+.$aid}.loop"; now="$(date +%s)"
+  { read -r prev n ts < "$f"; } 2>/dev/null
+  case "$n" in ''|*[!0-9]*) n=0;; esac
+  case "$ts" in ''|*[!0-9]*) ts=0;; esac
+  # A repeat counts only within 30 min of the last one: the same failure coming
+  # back much later is not a loop.
+  if [ "$prev" = "$sig" ] && [ $(( now - ts )) -lt 1800 ]; then n=$((n + 1)); else n=1; fi
+  # Concurrent failures in one agent can lose an update (no lock): the count can
+  # only come out low, so the guard stays quiet rather than nagging.
+  { printf '%s %s %s\n' "$sig" "$n" "$now" > "$f"; } 2>/dev/null || exit 0
+  max="${SWAP_LOOP_MAX:-3}"; case "$max" in ''|*[!0-9]*|0*|1) max=3;; esac
+  # One notice per turn: loop is the least urgent. Dropped, the count steps back one,
+  # so the next identical failure says it instead.
+  if { [ "$n" -eq "$max" ] || [ "$n" -eq $((max * 2)) ]; } && ! _notice_ok "$sid" "$aid" loop; then
+    { printf '%s %s %s\n' "$sig" "$((n - 1))" "$now" > "$f"; } 2>/dev/null
+    exit 0
+  fi
+  if [ "$n" -eq "$max" ]; then
+    _auto_log "$(jq -cn --argjson ts "$now" --arg t "$tool" --arg s "$sid" --argjson n "$n" '{ts:($ts|todate), source:"loop-guard", action:"rethink", tool:$t, repeats:$n, session:$s}')"
+    printf 'overclaude (loop): this exact %s call has now failed the same way %s times in a row. Do not run it again unchanged: reread the error, question the assumption behind the call, and try a different approach (or ask the user if you are stuck).\n' "$tool" "$n" >&2
+    exit 2
+  elif [ "$n" -eq $((max * 2)) ]; then
+    _auto_log "$(jq -cn --argjson ts "$now" --arg t "$tool" --arg s "$sid" --argjson n "$n" '{ts:($ts|todate), source:"loop-guard", action:"stop", tool:$t, repeats:$n, session:$s}')"
+    printf 'overclaude (loop): this exact %s call has failed the same way %s times in a row. Stop retrying it and tell the user what is failing and what you have tried.\n' "$tool" "$n" >&2
+    exit 2
+  fi
+  exit 0
+}
+
+# --- burn-guard: tell a session when it gets costly (PostToolUse hook) -------------
+# Single sessions that run for days are among the largest wastes `burn` finds. After
+# each tool call this reads only the part of the session's log written since last
+# time and adds up the session's usage at API prices. Past SWAP_SESSION_USD (default
+# $100), and again at each doubling, it leaves a plain note (no handoff offer). Main
+# sessions only. On by default.
+BG_STATE="$STATE_ROOT/burn-guard.state"
+
+cmd_burn_guard() {
+  local input sid tp f size off=0 usd=0 lvl=0 ulvl=0 lastid="" part="" new ctx tot umax msg="" pp wk on=true since=""
+  [ "$(cat "$BG_STATE" 2>/dev/null)" = "off" ] && on=false
+  case "${1:-}" in
+    on|off) mkdir -p "$STATE_ROOT" && printf '%s\n' "$1" > "$BG_STATE"; jq -cn --argjson on "$([ "$1" = on ] && echo true || echo false)" '{burnGuard:$on}'; exit 0;;
+    status|"") jq -cn --argjson on "$on" --arg u "${SWAP_SESSION_USD:-100}" \
+      '{burnGuard:$on, sessionUsdWarn:($u|tonumber? // 100)}'; exit 0;;
+    --hook) :;;
+    *) echo "usage: swap-guard burn-guard on|off|status" >&2; exit 1;;
+  esac
+  [ "$on" = true ] || { cat >/dev/null 2>&1; exit 0; }
+  command -v jq >/dev/null 2>&1 || { cat >/dev/null 2>&1; exit 0; }
+  # Runs on every tool call: one jq pass straight off stdin (the input carries the
+  # tool's whole output, so reading it into bash and parsing it again costs more).
+  local aid=""
+  IFS=$'\x1f' read -r aid sid tp <<EOF
+$(jq -r '[(.agent_id // ""), (.session_id // ""), (.transcript_path // "")] | map(tostring | gsub("[\u001f\n\r]"; "")) | join("\u001f")' 2>/dev/null)
+EOF
+  [ -n "$aid" ] && exit 0
+  case "$sid" in *[!A-Za-z0-9_-]*) sid="$(printf '%s' "$sid" | tr -cd 'A-Za-z0-9_-')";; esac
+  [ -n "$sid" ] && [ -f "$tp" ] || exit 0
+  [ -d "$CTX_DIR" ] || mkdir -p "$CTX_DIR" 2>/dev/null || exit 0
+  f="$CTX_DIR/$sid.burn"
+  # One hook per session at a time (two at once would both count the same lines);
+  # one that cannot get in within 2 s leaves the lines to the next call.
+  _dir_lock "$f.lock" 20 _BG_OWN || exit 0
+  _BG_LOCK="$f.lock"; trap '_dir_unlock "$_BG_LOCK" "$_BG_OWN"' EXIT
+  { read -r off usd lvl ulvl lastid part < "$f"; } 2>/dev/null
+  [ "$lastid" = "-" ] && lastid=""
+  case "$off" in ''|*[!0-9]*) off=0;; esac
+  case "$lvl" in ''|*[!0-9]*) lvl=0;; esac
+  case "$ulvl" in ''|*[!0-9]*) ulvl=0;; esac
+  case "$usd" in ''|*[!0-9.]*) usd=0;; esac
+  size="$(stat -f %z "$tp" 2>/dev/null || echo 0)"
+  [ "$size" -lt "$off" ] && { off=0; usd=0; lvl=0; ulvl=0; lastid=""; }   # a rewritten log: start again (warnings too)
+  # A log first seen already huge (an old session resumed): reading it all would outrun
+  # the hook's timeout, so count from here on and say so.
+  if [ ! -f "$f" ] && [ "$size" -gt "${SWAP_BG_MAXREAD:-40000000}" ]; then
+    { printf '%s 0 0 0 - p\n' "$size" > "$f"; } 2>/dev/null; exit 0
+  fi
+  [ "$size" -gt "$off" ] || exit 0
+  # Only whole lines, and only the bytes there were when the size was read: a line
+  # still being written, and lines written since, are read by the next call. The first
+  # line out is how many bytes that is. Then the new calls since last time (a streamed
+  # message repeats its id: count it once), as "<bytes read> <context of the latest
+  # call> <usage so far> <last id>".
+  local end=""
+  new="$(perl -e '
+    my ($f, $off, $n) = @ARGV; open(my $h, "<", $f) or exit; binmode $h; seek($h, $off, 0); read($h, my $s, $n);
+    my $e = rindex($s, "\n") + 1; print "$e\n";
+    for (my $p = 0; $p < $e; ) { my $q = index($s, "\n", $p); my $l = substr($s, $p, $q + 1 - $p); $p = $q + 1; print $l if index($l, q("type":"assistant")) >= 0 }
+    ' "$tp" "$off" "$((size - off))" 2>/dev/null | {
+    IFS= read -r end; [ "${end:-0}" -gt 0 ] 2>/dev/null || exit 0
+    printf '%s ' "$end"
+    jq -R -r 'fromjson? | select(.isSidechain != true and (.message.usage | type) == "object") | .message as $m | $m.usage as $u
+      | ($u.cache_creation // null) as $cc
+      | [($m.id // ""), ($m.model // ""), ($u.input_tokens // 0),
+         (if $cc != null then ($cc.ephemeral_5m_input_tokens // 0) else ($u.cache_creation_input_tokens // 0) end),
+         ($u.cache_read_input_tokens // 0), ($u.output_tokens // 0), ($u.speed // "standard"),
+         (if $cc != null then ($cc.ephemeral_1h_input_tokens // 0) else 0 end)] | @tsv' 2>/dev/null \
+    | awk -F '\t' -v prev="$lastid" -v usd0="$usd" "$SPEND_PRICE_AWK"'
+      function flush(   q, x, pr) { if (!pend) return; split(last, q, "\t"); x = price(q[2], (q[7] == "fast") ? "fast" : "standard", q[3] + q[4] + q[5] + q[8])
+        if (x != "") { split(x, pr, " "); usd0 += (q[3] * pr[1] + q[6] * pr[2] + q[4] * pr[3] + q[8] * pr[4] + q[5] * pr[5]) / 1e6 }
+        ctx = q[3] + q[4] + q[5] + q[8]; pend = 0 }
+      # Lines that continue a message already counted last time are skipped too.
+      BEGIN { cur = prev; pend = 0 }
+      { if ($1 != "" && $1 == cur) { last = $0; next } flush(); cur = $1; last = $0; pend = 1 }
+      END { flush(); printf "%d %.4f %s\n", ctx, usd0, (cur != "" ? cur : prev) }'; })"
+  read -r end ctx tot lastid <<< "$new"
+  [ -n "${tot:-}" ] || exit 0
+  size=$((off + end))   # read up to here
+  case "$ctx" in ''|*[!0-9]*) ctx=0;; esac
+  umax="${SWAP_SESSION_USD:-100}"; case "$umax" in ''|*[!0-9]*|0) umax=100;; esac
+  # No context notes and no handoff offers here (owner, 2026-12-21: "fix overclaude
+  # constantly telling sessions to handoff"): ctx-watch's one offer near the
+  # auto-compact window (opt-in) is the only one. The level field stays in the state file.
+  lvl=0
+  local pulvl="$ulvl" umsg=""
+  # Usage: a plain note at the line, then at each doubling.
+  if awk -v t="$tot" -v s="$(( umax * (1 << ulvl) ))" 'BEGIN { exit !(t >= s) }'; then
+    while awk -v t="$tot" -v s="$(( umax * (1 << (ulvl + 1)) ))" 'BEGIN { exit !(t >= s) }'; do ulvl=$((ulvl + 1)); done
+    ulvl=$((ulvl + 1))
+    [ "$part" = p ] && since=" since the guard started watching it"
+    pp="$(jq -r '.week.usdPerPct // empty' "$STATE_ROOT/cache/burn.14.json" 2>/dev/null)"
+    wk=""; [ -n "$pp" ] && wk="$(awk -v u="$tot" -v p="$pp" 'BEGIN { if (p > 0) printf " (about %.0f%% of one account week)", u / p }')"
+    umsg="overclaude (cost): this session has used about \$$(printf '%.0f' "$tot") at API prices${since}${wk}. For your information only: no action needed, and no need to suggest a handoff."
+  fi
+  # One notice per turn: a dropped cost note keeps its level unspent, so it comes back
+  # on a later turn.
+  if [ -n "$umsg" ]; then
+    if _notice_ok "$sid" "" cost; then msg="$umsg"; else ulvl="$pulvl"; fi
+  fi
+  { printf '%s %s %s %s %s %s\n' "$size" "$tot" "$lvl" "$ulvl" "${lastid:--}" "$part" > "$f"; } 2>/dev/null
+  [ -n "$msg" ] || exit 0
+  _auto_log "$(jq -cn --arg s "$sid" --argjson c "$ctx" --arg u "$tot" '{ts:(now|todate), source:"burn-guard", session:$s, context:$c, usd:($u|tonumber? // 0)}')"
+  jq -cn --arg m "$msg" '{hookSpecificOutput:{hookEventName:"PostToolUse", additionalContext:$m}}'
+}
+
+# --- notices: one per turn, most urgent first -------------------------------------
+# Every note a hook injects for the model starts "overclaude (<topic>):" (topics:
+# limit, memory, context, cost, loop, handoff). Within one turn a less urgent notice
+# is dropped once a more urgent one was injected — limit > memory > context > cost >
+# loop — and its own throttle is left unspent, so it comes back on a later turn.
+# Same-topic repeats keep their own throttles (bands, once per window, ...).
+# The turn: the budget hook (UserPromptSubmit, every prompt) starts ctx/<sid>.notice
+# afresh with a "turn" line; every notice injected after that appends
+# "<epoch> <topic> <agent id or ->". Bash builtins only, and only when a hook already
+# has something to say (the quiet path costs one small write per prompt). Hooks of
+# one event run in parallel (ctx-watch with the budget hook, checkpoint with the burn
+# guard), so between those two the order is best effort; across the events of a turn
+# it holds. A suppression lasts at most NOTICE_MAX_AGE seconds, so one limit note
+# cannot mute a memory warning for the rest of an hours-long autonomous turn.
+# Never dropped: the memory gate's refusal, the instant swap's and the server retry's
+# wake-up texts, and the handoff package itself (they still count as injected).
+NOTICE_MAX_AGE=600
+
+_notice_rank() { # sets NOTICE_RANK for a topic (lower = more urgent)
+  case "$1" in limit) NOTICE_RANK=1;; memory) NOTICE_RANK=2;; context) NOTICE_RANK=3;; cost) NOTICE_RANK=4;; loop) NOTICE_RANK=5;; *) NOTICE_RANK=9;; esac
+}
+
+_notice_turn() { # _notice_turn <sid> — a prompt starts a new turn
+  [ -n "${1:-}" ] || return 0
+  [ -d "$CTX_DIR" ] || mkdir -p "$CTX_DIR" 2>/dev/null || return 0
+  { printf '0 turn\n' > "$CTX_DIR/$1.notice"; } 2>/dev/null   # no clock read: the quiet path stays fork-free
+  return 0
+}
+
+_notice_drop() { # _notice_drop <sid> <agent id|""> <topic> — 0 when a more urgent notice was injected this turn
+  local f="$CTX_DIR/$1.notice" a="${2:--}" r t w x hi=9 now
+  [ -n "${1:-}" ] && [ -f "$f" ] || return 1
+  _notice_rank "$3"; r="$NOTICE_RANK"; now="$(date +%s)"
+  while read -r t w x; do
+    case "$t" in ''|*[!0-9]*) continue;; esac
+    if [ "$w" = turn ]; then hi=9; continue; fi
+    [ "${x:--}" = "$a" ] && [ $(( now - t )) -lt "$NOTICE_MAX_AGE" ] || continue
+    _notice_rank "$w"; [ "$NOTICE_RANK" -lt "$hi" ] && hi="$NOTICE_RANK"
+  done < "$f"
+  [ "$hi" -lt "$r" ]
+}
+
+_notice_rec() { # _notice_rec <sid> <agent id|""> <topic> — record an injected notice
+  # Only the first of a topic per turn: a suppression runs from it, so a note that
+  # repeats (the 97% route note, every 5 min) cannot keep the others muted past
+  # NOTICE_MAX_AGE in a long autonomous turn.
+  local f="$CTX_DIR/${1:-}.notice" a="${2:--}" t w x seen=0
+  [ -n "${1:-}" ] || return 0
+  if [ -f "$f" ]; then
+    while read -r t w x; do
+      if [ "$w" = turn ]; then seen=0; continue; fi
+      [ "$w" = "$3" ] && [ "${x:--}" = "$a" ] && seen=1
+    done < "$f"
+    [ "$seen" -eq 1 ] && return 0
+  fi
+  { [ -d "$CTX_DIR" ] || mkdir -p "$CTX_DIR"; printf '%s %s %s\n' "$(date +%s)" "$3" "$a" >> "$f"; } 2>/dev/null
+  return 0
+}
+
+_notice_ok() { # _notice_ok <sid> <agent id|""> <topic> — 0: inject it (recorded); 1: drop it this turn
+  _notice_drop "$@" && return 1
+  _notice_rec "$@"
+}
+
+# --- checkpoint: wrap up before the account runs out (PostToolUse hook) -------------
+# The budget note reaches a session only when the user types; a long autonomous run
+# never sees it. This hook runs after every tool call and, the first time the active
+# account crosses its line (5-hour window 90%, week 95%, any per-model limit like
+# Fable 90%), tells that agent once to finish the step it is on and save progress, so
+# a later session can recover the last saved progress. A hard cutoff may prevent
+# another snapshot; the hook cannot guarantee lossless recovery.
+# Cheap when nothing is near a limit: the band is recomputed only when cswap's usage
+# cache or the active account changes. On by default; `checkpoint off` to silence.
+CKPT_OFF="$STATE_ROOT/checkpoint.off"
+CKPT_STATE="$STATE_ROOT/cache/checkpoint.state"
+
+_ckpt_band() { # "<slot>|<window>|<reset epoch>|<pct>|<label>|<reset hh:mm>" of the window past its line, or nothing
+  local u="$STATE_ROOT/cache/usage.json" q="$STATE_ROOT/sequence.json" line=""
+  _usage_stamp
+  { IFS= read -r line < "$CKPT_STATE"; } 2>/dev/null
+  case "$line" in "$USAGE_STAMP "*) printf '%s' "${line#"$USAGE_STAMP "}"; return 0;; esac
+  line="$(jq -rn --slurpfile s "$q" --slurpfile c "$u" --argjson now "$(date +%s)" "$JQ_EPOCH"'
+    ($s[0] // {}) as $seq | ((($c[0] // {}).accounts // {})) as $acc
+    | (($seq.activeAccountNumber // "") | tostring) as $n
+    | (($acc[$n].lastGood) // {}) as $g
+    | ($seq.accounts[$n] // {}) as $a
+    | ((($a.alias // "") | tostring) | if . == "" then (($a.email // "account") | tostring | split("@")[0]) else . end
+       | gsub("[\u0000-\u001f\u007f|]"; "")) as $lbl
+    | [ {name: "5h", w: $g.five_hour, line: 90}, {name: "week", w: $g.seven_day, line: 95} ]
+      + [ $g.scoped[]? | {name: (.name | tostring | gsub("[^A-Za-z0-9._-]"; "")), w: ., line: 90} | select(.name != "") ]
+    | map(((.w.resets_at // "") | ep) as $r | ((.w.pct // 0) | tonumber? // 0) as $p
+          | select(.w != null and ($r == null or $r > $now) and $p >= .line)
+          | {name, pct: ($p | floor), r: ($r // 0)})
+    | sort_by(-.pct) | first
+    | if . == null or $n == "" then "" else
+        "\($n)|\(.name)|\(.r)|\(.pct)|\($lbl)|\(if .r > 0 then (.r | strflocaltime("%a %H:%M")) else "" end)" end' 2>/dev/null)"
+  mkdir -p "$STATE_ROOT/cache" 2>/dev/null && printf '%s %s\n' "$USAGE_STAMP" "$line" > "$CKPT_STATE.tmp.$$" &&
+    mv -f "$CKPT_STATE.tmp.$$" "$CKPT_STATE"
+  printf '%s' "$line"
+}
+
+cmd_checkpoint() {
+  local input sid aid band key f slot win reset pct lbl when msg
+  case "${1:-}" in
+    on)  rm -f "$CKPT_OFF"; jq -cn '{checkpoint:true}'; exit 0;;
+    off) mkdir -p "$STATE_ROOT" && touch "$CKPT_OFF"; jq -cn '{checkpoint:false}'; exit 0;;
+    status|"") jq -cn --argjson on "$([ -f "$CKPT_OFF" ] && echo false || echo true)" '{checkpoint:$on}'; exit 0;;
+    --hook) :;;
+    *) echo "usage: swap-guard checkpoint on|off|status" >&2; exit 2;;
+  esac
+  input="$(cat 2>/dev/null)" || input=""
+  command -v jq >/dev/null 2>&1 || exit 0
+  # Memory (mem nudge): the cached level, read without jq while it is "ok".
+  local mlvl="" mmsg=""
+  [ -f "$MEM_NUDGE_OFF" ] || mlvl="$(_mem_fresh_level)"
+  # A token job (swap-guard token run) bills another account: its usage isn't this one's.
+  band=""
+  # (The stamp is taken here, not in the $(...): the route check below uses it too.)
+  [ -f "$CKPT_OFF" ] || [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || { _usage_stamp; band="$(_ckpt_band)"; }
+  # Route may cross 97% while the checkpoint band stays at 95%.
+  local route_possible=""
+  [ -f "$CKPT_OFF" ] || [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || route_possible=1
+  [ -n "$band$mlvl$route_possible" ] || exit 0
+  # Runs on every tool call while a line is crossed: read the two ids without jq when
+  # that is unambiguous, else fall back to jq. Only the part before the tool payload is
+  # searched (a tool's own input or output can carry "session_id"/"agent_id" keys), and
+  # any "agent_id" after it (where the top-level one may sit) means jq decides.
+  sid=""; aid=""
+  local pre rest re_s='"session_id"[[:space:]]*:[[:space:]]*"([A-Za-z0-9_-]+)"' re_a='"agent_id"[[:space:]]*:[[:space:]]*"([A-Za-z0-9_-]+)"'
+  pre="${input%%\"tool_input\"*}"; rest="${input#"$pre"}"
+  if [[ $pre =~ $re_s ]] && { sid="${BASH_REMATCH[1]}"; [[ $pre =~ $re_a ]] && aid="${BASH_REMATCH[1]}"
+       [[ $rest != *'"agent_id"'* ]] && { [ -n "$aid" ] || [[ $pre != *'"agent_id"'* ]]; }; }; then
+    :
+  else
+    aid=""
+    IFS=$'\x1f' read -r sid aid <<EOF
+$(printf '%s' "$input" | jq -r '[(.session_id // ""), (.agent_id // "")] | map(tostring | gsub("[^A-Za-z0-9_-]"; "")) | join("\u001f")' 2>/dev/null)
+EOF
+  fi
+  [ -n "$sid" ] || exit 0
+  aid="${aid:0:64}"
+  msg=""
+  IFS='|' read -r slot win reset pct lbl when <<EOF
+$band
+EOF
+  case "$slot$reset$pct" in ''|*[!0-9]*) band="";; esac
+  # Once per agent per account and window (a new window or account can nudge again).
+  key="$slot|$win|$reset"; f="$CTX_DIR/$sid${aid:+.$aid}.ckpt"
+  [ -n "$band" ] && [ "$(cat "$f" 2>/dev/null)" = "$key" ] && band=""
+  # Can't record it (unwritable state)? Then stay silent rather than repeat on every call.
+  if [ -n "$band" ] && { mkdir -p "$CTX_DIR" && printf '%s\n' "$key" > "$f"; } 2>/dev/null; then
+    msg="overclaude (limit): account $lbl is at $win $pct%${when:+ (resets $when)}, close to its limit. "
+    if [ -n "$aid" ]; then
+      msg="${msg}You are a subagent: finish the task you are on and return your result now, without starting more work."
+    else
+      msg="${msg}Wrap up: finish the step you are on and collect agent results, then use /checkpoint to save progress (session ID: $sid); do not start a new batch of subagents now. If the limit hits, the account switches and you will be told to continue."
+    fi
+    _auto_log "$(jq -cn --argjson ts "$(date +%s)" --arg s "$sid" --arg a "$aid" --arg w "$win" --argjson p "$pct" \
+      '{ts:($ts|todate), source:"checkpoint", action:"nudged", window:$w, pct:$p, session:$s} + (if $a != "" then {agent:$a} else {} end)')"
+  fi
+  if [ -n "$route_possible" ] && [ -z "$aid" ]; then
+    local rmsg; rmsg="$(_route_note "$sid")"; [ -n "$rmsg" ] && msg="${msg:+$msg }$rmsg"
+  fi
+  # One notice per turn: a limit note goes out alone; the memory note waits (its
+  # throttle unspent) while a more urgent one was injected this turn.
+  if [ -n "$msg" ]; then
+    _notice_rec "$sid" "$aid" limit
+  elif [ -n "$mlvl" ] && ! _notice_drop "$sid" "$aid" memory; then
+    mmsg="$(_mem_note "$sid" "$aid" "$mlvl")"
+    [ -n "$mmsg" ] && { _notice_rec "$sid" "$aid" memory; msg="$mmsg"; }
+  fi
+  [ -n "$msg" ] || exit 0
+  jq -cn --arg m "$msg" '{hookSpecificOutput:{hookEventName:"PostToolUse", additionalContext:$m}}'
+  exit 0
+}
+
+# --- mem: the cached level, the session note and the agent gate --------------------
+MEM_CACHE="$STATE_ROOT/cache/mem.json"
+MEM_STATE="$STATE_ROOT/cache/mem.state"
+MEM_LOG="$STATE_ROOT/mem.log"
+MEM_LABEL="com.overclaude.memwatch"
+MEM_OFF="$STATE_ROOT/memwatch.off"
+MEM_CLEAN_OFF="$STATE_ROOT/mem-autoclean.off"
+MEM_GATE_OFF="$STATE_ROOT/mem-gate.off"
+MEM_NUDGE_OFF="$STATE_ROOT/mem-nudge.off"
+MEM_INTERVAL=60
+MEM_FRESH=180      # hooks act on a sample at most this old (seconds)
+MEM_RENOTIFY=900   # while critical, notify again at most this often
+MEM_CALM=300       # memory must stay fine this long before "back to normal" (and a new alert)
+MEM_RENUDGE=1800   # a session is reminded again at most this often at the same level
+
+_mem_num() { # _mem_num <value> <default> — the value if it is a whole number, else the default
+  case "${1:-}" in ''|*[!0-9]*) printf '%s' "$2";; *) printf '%s' "$1";; esac
+}
+
+_mem_log() { # _mem_log <json> — append + keep the last 500 lines
+  mkdir -p "$STATE_ROOT" 2>/dev/null || return 0
+  printf '%s\n' "$1" >> "$MEM_LOG"
+  if [ "$(wc -l < "$MEM_LOG" 2>/dev/null || echo 0)" -gt 600 ]; then
+    tail -n 500 "$MEM_LOG" > "$MEM_LOG.tmp.$$" && mv "$MEM_LOG.tmp.$$" "$MEM_LOG"
+  fi
+}
+
+_mem_rank() { case "${1:-}" in critical) echo 2;; warn) echo 1;; *) echo 0;; esac; }
+
+# _mem_fresh_level — the cached level if the sample is fresh, else nothing. Cheap on
+# the common path: the level sits near the start of the file, so "ok" needs no jq.
+_mem_fresh_level() {
+  local head="" at=0 lvl="" re_a='^\{"at":([0-9]+),' re_l='.*"level":"([a-z]*)"'
+  [ -f "$MEM_CACHE" ] || return 0
+  { IFS= read -r -n 200 head < "$MEM_CACHE"; } 2>/dev/null
+  case "$head" in *'"level":"ok"'*) return 0;; esac
+  [[ $head =~ $re_a ]] && at="${BASH_REMATCH[1]}"
+  [ $(( $(date +%s) - at )) -le "$MEM_FRESH" ] || return 0
+  [[ $head =~ $re_l ]] && lvl="${BASH_REMATCH[1]}"
+  case "$lvl" in warn|critical) printf '%s' "$lvl";; esac
+}
+
+# _mem_note <sid> <aid> <level> — this agent's memory note, or nothing: once per level,
+# again after MEM_RENUDGE. Called from the checkpoint PostToolUse hook (one process
+# per tool call, not two).
+_mem_note() {
+  local sid="$1" aid="$2" lvl="$3" rank f prank pat now line
+  case "$lvl" in warn|critical) :;; *) return 0;; esac
+  rank="$(_mem_rank "$lvl")"; now="$(date +%s)"
+  f="$CTX_DIR/$sid${aid:+.$aid}.mem"
+  { read -r prank pat < "$f"; } 2>/dev/null
+  prank="$(_mem_num "${prank:-}" 0)"; pat="$(_mem_num "${pat:-}" 0)"
+  [ "$rank" -gt "$prank" ] || [ $(( now - pat )) -ge "$MEM_RENUDGE" ] || return 0
+  { mkdir -p "$CTX_DIR" && printf '%s %s\n' "$rank" "$now" > "$f"; } 2>/dev/null || return 0
+  line="$(jq -r '"\(.reasons | join(", ")); \(.sessions | length) Claude session\(if (.sessions | length) == 1 then "" else "s" end) open"' "$MEM_CACHE" 2>/dev/null)"
+  _mem_log "$(jq -cn --argjson ts "$now" --arg s "$sid" --arg a "$aid" --arg l "$lvl" \
+    '{ts: ($ts | todate), action: "nudged", level: $l, session: $s} + (if $a != "" then {agent: $a} else {} end)')"
+  if [ -n "$aid" ]; then
+    printf 'overclaude (memory): this Mac is %s on memory (%s). You are a subagent: finish your task with as few new processes as possible, stop any background process you started, and return your result.' \
+      "$([ "$lvl" = critical ] && echo critically low || echo getting low)" "$line"
+  elif [ "$lvl" = critical ]; then
+    printf 'overclaude (memory): this Mac is critically low on memory (%s); every session on it can freeze. Until it recovers: do not start subagents, workflows, parallel test runs or builds; run tests one file at a time; stop background processes you no longer need; save progress. Tell the user (`swap-guard mem --text` shows what uses the memory).' "$line"
+  else
+    printf 'overclaude (memory): memory on this Mac is getting tight (%s). Keep fan-out small (at most 2 subagents at a time), avoid running test suites or builds in parallel, and stop background processes you no longer need.' "$line"
+  fi
+}
+
+# mem --gate: PreToolUse on Agent|Task|Workflow. At critical, refuse new agents.
+_mem_gate() {
+  local input lvl tool
+  if [ -t 0 ]; then jq -cn --argjson on "$([ -f "$MEM_GATE_OFF" ] && echo false || echo true)" '{agentGate: $on}'; return 0; fi
+  exec 2>/dev/null
+  input="$(cat)" || return 0
+  [ -f "$MEM_GATE_OFF" ] && return 0
+  [ "${OVERCLAUDE_MEM_GATE:-}" = off ] && return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  lvl="$(_mem_fresh_level)"; [ "$lvl" = critical ] || return 0
+  tool="$(printf '%s' "$input" | jq -r '.tool_name // empty' | tr -cd 'A-Za-z0-9_')"; tool="${tool:-subagent}"
+  _mem_log "$(jq -cn --argjson ts "$(date +%s)" --arg t "$tool" '{ts: ($ts | todate), action: "gated", tool: $t}')"
+  # A refusal is never dropped, but it counts as this turn's memory notice.
+  local sid; sid="$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null | tr -cd 'A-Za-z0-9_-')"
+  _notice_rec "$sid" "$(printf '%s' "$input" | jq -r '.agent_id // empty' 2>/dev/null | tr -cd 'A-Za-z0-9_-' | cut -c1-64)" memory
+  jq -cn --arg r "overclaude (memory): this Mac is critically low on memory ($(jq -r '.reasons | join(", ")' "$MEM_CACHE" 2>/dev/null)), so starting a $tool now could freeze every session on it. Do this step yourself, one thing at a time, or wait a few minutes; if it cannot wait, tell the user (swap-guard mem --text shows what uses memory; swap-guard mem gate off turns this gate off)." \
+    '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}'
+}
+
+# --- budget: tell the model when usage crosses a band (UserPromptSubmit hook) ------
+# The model cannot see the account's usage. `budget --hook` injects one plain line of
+# numbers (no advice) when the active account crosses a band
+# (scoped/Fable 75/90/100, week 85/95/100, 5h 90/100) and one when pressure clears.
+# Silent otherwise — at most one note per band change per session.
+_budget_eval() { # prints: key<US>pressure-message<US>cleared-message
+  local seq="$STATE_ROOT/sequence.json" cache="$STATE_ROOT/cache/usage.json"
+  [ -r "$seq" ] || return 1
+  [ -r "$cache" ] || cache=/dev/null
+  jq -rn --slurpfile s "$seq" --slurpfile c "$cache" --argjson now "$(date +%s)" "$JQ_EPOCH"'
+    def band($p; $ts): ([$ts[] | select($p >= .)] | max) // 0;
+    def eff($w): if $w == null then null
+      elif (($w.resets_at // "") | ep) as $r | ($r != null and $r <= $now) then 0
+      else ($w.pct // null) end;
+    def when($w): (($w.resets_at // "") | ep) as $r
+      | if $r == null or $r <= $now then "" else " (resets \($r | strflocaltime("%a %H:%M")))" end;
+    def p0: if . == null then "n/a" else "\(. | floor)%" end;
+    ($s[0] // {}) as $seq | (($c[0] // {}).accounts // {}) as $acc
+    | (($seq.activeAccountNumber // "") | tostring) as $n
+    | def lbl($k): ($seq.accounts[$k] // {}) | (.alias // ((.email // "?") | split("@")[0]));
+      def wins($k): (($acc[$k].lastGood) // {}) as $g
+        | [{name: "5h", w: $g.five_hour, t: [90, 100]},
+           {name: "week", w: $g.seven_day, t: [85, 95, 100]}]
+          + [$g.scoped[]? | {name, w: ., t: [75, 90, 100]}]
+        | map(. + {p: eff(.w)} | . + {b: (if .p == null then 0 else band(.p; .t) end)});
+    if $n == "" then empty else
+    wins($n) as $ws
+    | ($ws | map(select(.b > 0))) as $hot
+    | ($n + "|" + ($ws | map("\(.name)=\(.b)") | join(","))) as $key
+    | ([$seq.accounts | keys[] | select(. != $n)
+        | select(((($acc[.].lastError // "") == "invalid_grant") or (($acc[.].authDeadStrikes // 0) > 0)) | not)
+        | select((($seq.accounts[.].disabled // false) or (($seq.accounts[.].kind // "") == "api_key")) | not)
+        | select($acc[.].lastGood != null)
+        | . as $k | {k: $k, ws: wins($k)}
+        | [.ws[] | select(.name == "5h" or .name == "week" or (.name as $nm | $hot | any(.name == $nm)))] as $rel
+        | select(($rel | length) > 0 and ($rel | all(.p != null)))
+        | . + {worst: ($rel | map(.p) | max)}]
+       | sort_by(.worst) | first) as $alt
+    | (if ($hot | length) == 0 then "" else
+        "overclaude (limit): Account \(lbl($n)): "
+        + ($hot | map("\(.name) \(.p | p0) used\(when(.w))") | join(", ")) + ". "
+        + (if ($hot | any(.b >= 100 and (.name == "5h" or .name == "week")))
+           then "This account is out of quota until the reset: every call will fail. "
+           elif ($hot | any(.b >= 100))
+           then "\($hot | map(select(.b >= 100) | .name) | join("/")) is exhausted: calls on it will fail. "
+           else "" end)
+        + (if $alt != null and $alt.worst < 75
+           then "Account \(lbl($alt.k)) has room (\($alt.ws | map(select(.name == "week" or (.name as $nm | $hot | any(.name == $nm))) | "\(.name) \(.p | p0)") | join(", ")))."
+           else "" end) | sub(" $"; "")
+      end) as $msg
+    | ("overclaude (limit): Budget pressure cleared: account \(lbl($n)) is at "
+       + ($ws | map("\(.name) \(.p | p0)") | join(", ")) + ".") as $clr
+    | [$key, $msg, $clr] | join("\u001f") end' 2>/dev/null
+}
+
+cmd_budget() {
+  local hook=0 input sid line key msg clr f prev
+  for a in "$@"; do [ "$a" = "--hook" ] && hook=1; done
+  command -v jq >/dev/null 2>&1 || exit 0
+  if [ "$hook" -eq 0 ]; then
+    line="$(_budget_eval)" || { printf '%s\n' '{"error":"no-sequence"}'; exit 1; }
+    IFS=$'\x1f' read -r key msg clr <<EOF
+$line
+EOF
+    jq -cn --arg k "$key" --arg m "$msg" '{key:$k, pressure:($m != ""), message:(if $m == "" then null else $m end)}'
+    exit 0
+  fi
+  exec 2>/dev/null
+  input="$(cat)" || input=""
+  # A token job (swap-guard token run) bills another account: these numbers aren't its.
+  [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || exit 0
+  local aid rmsg
+  IFS=$'\x1f' read -r sid aid <<EOF
+$(printf '%s' "$input" | jq -r '[(.session_id // "" | tostring | gsub("[^A-Za-z0-9_-]"; "")), (.agent_id // "" | tostring | gsub("[\u001f\n\r]"; ""))] | join("\u001f")')
+EOF
+  [ -n "$sid" ] || exit 0
+  _notice_turn "$sid"   # a prompt starts a new turn (one notice per turn)
+  # The account changed since this session's last prompt (instant swap elsewhere,
+  # /swap, auto-swap, cswap switch): tell it which of its artifacts stay behind.
+  local now_slot now_email prev_slot="" af
+  now_slot="$(jq -r '(.activeAccountNumber // empty) | tostring' "$STATE_ROOT/sequence.json")"
+  af="$CTX_DIR/$sid.acct"; { read -r prev_slot < "$af"; } 2>/dev/null
+  if [ -n "$now_slot" ]; then
+    if [ -n "$prev_slot" ] && [ "$prev_slot" != "$now_slot" ]; then
+      now_email="$(_active_account_json | jq -r '.email // empty')"
+      _art_switch_note "$sid" "$(_label_for "$prev_slot")" "$(_label_for "$now_slot")" "$now_email"
+    fi
+    # Rewritten every prompt: the 7-day pruning must not forget a long-lived session.
+    mkdir -p "$CTX_DIR" && printf '%s\n' "$now_slot" > "$af"
+  fi
+  if [ -z "$aid" ]; then rmsg="$(_route_note "$sid")"; [ -n "$rmsg" ] && _notice_ok "$sid" "" limit && printf '%s\n' "$rmsg"; fi
+  line="$(_budget_eval)" || exit 0
+  [ -n "$line" ] || exit 0
+  IFS=$'\x1f' read -r key msg clr <<EOF
+$line
+EOF
+  f="$CTX_DIR/$sid.budget"
+  # Per-session state for sessions long gone is pruned as we go.
+  find "$CTX_DIR" -maxdepth 1 \( -name '*.budget' -o -name '*.rlwake' -o -name '*.retry' -o -name '*.loop' -o -name '*.acct' -o -name '*.ckpt' -o -name '*.mem' -o -name '*.notice' \) -mtime +7 -delete 2>/dev/null
+  prev="$(cat "$f" 2>/dev/null)"
+  [ "$key" = "$prev" ] && exit 0
+  if [ -n "$msg" ]; then
+    _notice_ok "$sid" "" limit; printf '%s\n' "$msg"
+  elif [ -n "$prev" ] && printf '%s' "$prev" | grep -q '=[1-9]'; then
+    _notice_ok "$sid" "" limit; printf '%s\n' "$clr"
+  fi
+  mkdir -p "$CTX_DIR" && printf '%s\n' "$key" > "$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"
+  exit 0
+}
+
+# --- artifacts: the registry's files, and the note after an account switch ---------
+ART_INDEX_DIR="$STATE_ROOT/artifacts"
+ART_INDEX="$ART_INDEX_DIR/index.jsonl"
+ART_SRC_MAX=16777216  # registry keeps page sources up to 16 MB (the artifact page limit)
+
+_active_account_json() { # {slot, email, alias} of the active account (sequence.json, ~/.claude.json fallback)
+  local slot
+  slot="$(jq -r '(.activeAccountNumber // empty) | tostring' "$STATE_ROOT/sequence.json" 2>/dev/null)"
+  if [ -n "$slot" ]; then
+    jq -c --arg n "$slot" '{slot: $n, email: (.accounts[$n].email // null), alias: (.accounts[$n].alias // null)}' \
+      "$STATE_ROOT/sequence.json" 2>/dev/null && return 0
+  fi
+  jq -c '{slot: null, email: (.oauthAccount.emailAddress // null), alias: null}' "$HOME/.claude.json" 2>/dev/null ||
+    printf '%s\n' '{"slot":null,"email":null,"alias":null}'
+}
+
+# _art_catalog — the index folded to one entry per artifact (latest publish wins),
+# with first-seen time, owner, saved source, and republish links in both directions.
+_art_catalog() {
+  [ -s "$ART_INDEX" ] || { printf '[]\n'; return 0; }
+  # A torn line (hook killed mid-write) must not hide every other record.
+  jq -R 'fromjson? // empty' "$ART_INDEX" 2>/dev/null | jq -sc '
+    (map(select(.kind == "link"))) as $links
+    | map(select(.kind == "publish" and (.artifact_id // "") != ""))
+    | group_by(.artifact_id)
+    | map((sort_by(.ts)) as $g | ($g | first) as $c
+          | ($g | last) + {firstSeen: $c.ts, publishes: ($g | length),
+              account: $c.account, slot: $c.slot, alias: $c.alias, inferred: ($c.inferred // false),
+              lastPublishedBy: (($g | last) | .alias // .account),
+              saved: ([$g[] | .saved // empty] | last // null)})
+    # Links name artifacts by URL slug or by id: tool responses carry a UUID
+    # artifact_id while URLs end in a short slug, so match either and report URLs.
+    | map(. + {slug: ((.url // "") | sub(".*/artifact/"; "") | sub("[?#].*"; ""))})
+    | (reduce .[] as $e ({}; . + {($e.artifact_id): $e.url, ($e.slug): $e.url})) as $urlOf
+    | map(. as $e
+          | . + {republishedAs: ([$links[] | select(.from == $e.artifact_id or .from == $e.slug) | .to] | last
+                                 | if . == null then null else ($urlOf[.] // .) end),
+                 republishOf: ([$links[] | select(.to == $e.artifact_id or .to == $e.slug) | .from] | last
+                                 | if . == null then null else ($urlOf[.] // .) end)}
+          | del(.slug))
+    | sort_by(-.ts)' 2>/dev/null || printf '[]\n'
+}
+
+# --- carry: this session's artifacts after an account change (copy when needed) -----
+# An artifact belongs to the account that published it: after a switch the session
+# can't update it in place. Nothing is copied up front (most artifacts are scratch
+# work): the session is told which of ITS artifacts belong to the old account, and
+# only when it needs to change one again does it publish that as a new artifact on
+# the account it is on now, from the saved source, and link old → new. Artifacts from
+# other sessions are never touched.
+_art_session_foreign() { # _art_session_foreign <sid> <active email> — JSON array to carry
+  local sid="$1" me ids
+  me="$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]')"
+  [ -n "$sid" ] && [ -s "$ART_INDEX" ] || { echo '[]'; return 0; }
+  ids="$(jq -R 'fromjson? // empty' "$ART_INDEX" 2>/dev/null |
+    jq -sc --arg s "$sid" '[.[] | select(.kind == "publish" and .sessionId == $s) | .artifact_id] | unique' 2>/dev/null)"
+  [ -n "$ids" ] || ids='[]'
+  # Most sessions published nothing: skip the catalog (it folds the whole index).
+  [ "$ids" = '[]' ] && { echo '[]'; return 0; }
+  _art_catalog | jq -c --argjson ids "$ids" --arg me "$me" \
+    --argjson acc "$(jq -c '[.accounts // {} | to_entries[] | {key: ((.value.email // "") | ascii_downcase), value: (.value.alias // null)}] | from_entries' "$STATE_ROOT/sequence.json" 2>/dev/null || echo '{}')" '
+    [ .[] | select(.artifact_id as $a | $ids | index($a) != null)
+      # An owner the backfill could not infer is not "another account".
+      | select((.account | type) == "string" and $me != "" and ((.account | ascii_downcase) != $me))
+      | select(.republishedAs == null)
+      | {url, title: (.title // null), saved: (.saved // null), path: (.path // null),
+         owner: ($acc[(.account | ascii_downcase)] // .alias // .account)} ]' 2>/dev/null || echo '[]'
+}
+
+_art_switch_note() { # _art_switch_note <sid> <from label> <to label> <to email> — the note, or nothing (rc 1)
+  local list n shown owners
+  list="$(_art_session_foreign "$1" "$4")"
+  n="$(printf '%s' "$list" | jq 'length' 2>/dev/null)"
+  [ "${n:-0}" -gt 0 ] 2>/dev/null || return 1
+  shown="$(printf '%s' "$list" | jq -r '[.[:6][] | "\(.title // "untitled" | gsub("[\u0000-\u001f\u007f\u2028\u2029]"; "")) (\(.url))"] | join("; ")')"
+  [ "$n" -gt 6 ] && shown="$shown; and $(( n - 6 )) more"
+  # Usually the account just left; with 3+ accounts some may belong to another one.
+  owners="$(printf '%s' "$list" | jq -r '[.[].owner | tostring | gsub("[\u0000-\u001f\u007f\u2028\u2029]"; "")] | unique | join(", ")')"
+  printf 'overclaude: this session moved from %s to %s. %s artifact(s) this session published belong to %s and cannot be updated from %s: %s. Do not copy them now. Only if you need to change one of them again: run `swap-guard artifacts carry` (it lists each with its saved source), publish that source as a NEW artifact on %s, then run `swap-guard artifacts link <old-url> <new-url>` and give the user the new link. Never publish to the old URL.\n' \
+    "$2" "$3" "$n" "${owners:-$2}" "$3" "$shown" "$3"
+}
+
+# --- codex: the sibling CLI (overcodex) as another place to keep working -----------
+# Codex accounts are separate CODEX_HOMEs: ~/.codex (primary) and, with overcodex's
+# codex-swap, ~/.codex-accounts/<name>; ~/.codex-accounts/.active names the one new
+# `codex` runs use. Codex records its own rate limits in every session log
+# (event_msg/token_count .payload.rate_limits). Usage is asked live from Codex's server
+# first, as the Claude lines are, and read from those logs only when that fails.
+CODEX_ACCOUNTS="$HOME/.codex-accounts"
+
+_codex_active_home() { # the CODEX_HOME a new `codex` would use
+  # Resolved from codex-swap's marker exactly as overcodex's codex() wrapper does. An
+  # inherited $CODEX_HOME is ignored: overcodex <0.3 exported it into the shell, so after
+  # a `codex-swap use` it can name the previous account. OVERCLAUDE_CODEX_HOME overrides.
+  local a
+  if [ -n "${OVERCLAUDE_CODEX_HOME:-}" ]; then printf '%s\n' "$OVERCLAUDE_CODEX_HOME"; return 0; fi
+  a="$(head -n 1 "$CODEX_ACCOUNTS/.active" 2>/dev/null | tr -d '[:space:]')"
+  case "$a" in *[!A-Za-z0-9_-]*) a="";; esac
+  if [ -n "$a" ] && [ "$a" != primary ] && [ -d "$CODEX_ACCOUNTS/$a" ]; then
+    printf '%s\n' "$CODEX_ACCOUNTS/$a"
+  else
+    printf '%s\n' "$HOME/.codex"
+  fi
+}
+
+_codex_homes() { # name<TAB>home for every Codex home on this machine
+  [ -d "$HOME/.codex" ] && printf 'primary\t%s\n' "$HOME/.codex"
+  local d
+  for d in "$CODEX_ACCOUNTS"/*/; do
+    [ -d "$d" ] || continue
+    d="${d%/}"; printf '%s\t%s\n' "${d##*/}" "$d"
+  done
+}
+
+# _codex_live_one <home> — the home's rate limits straight from Codex's server, the way
+# the Claude lines get theirs: `codex app-server`, then account/rateLimits/read (no
+# thread, no model turn), 8 s budget and a hard 10 s ceiling; the app-server is killed
+# (TERM, then KILL) every time. Prints one JSON object with at least one window, or
+# nothing — then the session logs are used.
+# OVERCLAUDE_CODEX_LIVE=off skips it (then only the session logs are read).
+_codex_live_one() {
+  local home="$1"
+  [ "${OVERCLAUDE_CODEX_LIVE:-on}" != off ] && command -v codex >/dev/null 2>&1 && [ -d "$home" ] || return 0
+  CODEX_HOME="$home" python3 - <<'PYCODE' 2>/dev/null
+import json, os, select, signal, subprocess, sys, time
+signal.signal(signal.SIGALRM, lambda *a: (_ for _ in ()).throw(TimeoutError()))
+signal.alarm(10)  # hard ceiling, whatever Codex does
+deadline = time.time() + 8
+p = None
+def stop():
+    if p is None: return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try: os.killpg(p.pid, sig)
+        except OSError: return
+        try: p.wait(1); return
+        except Exception: pass
+buf = b''
+def recv(i):
+    # Own buffer over os.read: select() can't see lines a buffered reader already holds.
+    global buf
+    fd = p.stdout.fileno()
+    while True:
+        while b'\n' in buf:
+            line, buf = buf.split(b'\n', 1)
+            try: m = json.loads(line)
+            except ValueError: continue
+            if isinstance(m, dict) and m.get('id') == i: return m
+        left = deadline - time.time()
+        if left <= 0: return None
+        r, _, _ = select.select([fd], [], [], left)
+        if not r: return None
+        chunk = os.read(fd, 65536)
+        if not chunk or len(buf) > 4 * 1024 * 1024: return None
+        buf += chunk
+def send(m):
+    p.stdin.write((json.dumps(m) + '\n').encode()); p.stdin.flush()
+try:
+    p = subprocess.Popen(['codex', 'app-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    send({'id': 1, 'method': 'initialize', 'params': {'clientInfo': {'name': 'overclaude-usage', 'version': '1'}}})
+    if (recv(1) or {}).get('result'):
+        send({'method': 'initialized'})
+        send({'id': 2, 'method': 'account/rateLimits/read'})
+        result = (recv(2) or {}).get('result') or {}
+        rl = result.get('rateLimits')
+        if isinstance(rl, dict) and (rl.get('primary') or rl.get('secondary')):
+            # Tag live snapshots with the same opaque identity as scoped rollouts.
+            # Only the hash leaves this process.
+            try:
+                import base64, hashlib, stat
+                fd = os.open(os.path.join(os.environ["CODEX_HOME"], "auth.json"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as f:
+                    meta = os.fstat(f.fileno())
+                    if not stat.S_ISREG(meta.st_mode) or meta.st_size > 1048576:
+                        raise ValueError("unavailable")
+                    auth = json.loads(f.read(1048577))["tokens"]
+                if result.get("accountId") not in (None, auth["account_id"]):
+                    raise ValueError("account changed")
+                seg = auth["id_token"].split(".")[1]
+                claims = json.loads(base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4)))
+                ids = [auth["account_id"], claims["https://api.openai.com/auth"]["chatgpt_user_id"]]
+                if all(isinstance(x, str) and x for x in ids):
+                    rl["historyIdentity"] = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
+            except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+                pass
+            print(json.dumps(rl))
+except BaseException:
+    pass
+finally:
+    signal.alarm(0)
+    stop()
+PYCODE
+}
+
+# _codex_usage_one <name> <home> — JSON for one home's rate limits, or nothing: live from
+# Codex's server when it answers (source "live"), else the newest session log ("log").
+_codex_usage_one() {
+  local name="$1" home="$2" f line mt live
+  live="$(_codex_live_one "$home")"
+  if [ -n "$live" ]; then
+    printf '%s' "$live" | jq -c --arg n "$name" --arg h "$home" --argjson now "$(date +%s)" \
+      --arg active "$(_codex_active_home)" '
+      def win($w; $id): if $w == null then null
+        else {id:$id, pct: ($w.usedPercent // null), windowMinutes: ($w.windowDurationMins // null), resetsAt: ($w.resetsAt // null),
+              label: (($w.windowDurationMins // 0) as $m | if $m == 300 then "5h" elif $m == 10080 then "week"
+                      elif $m >= 1440 then "\($m / 1440 | floor)d" elif $m > 0 then "\($m / 60 | floor)h" else "?" end)} end;
+      {name: $n, home: $h, active: ($h == $active), plan: (.planType // null), asOf: $now, source: "live", identity: .historyIdentity,
+       limitReached: (.rateLimitReachedType // null),
+       windows: ([win(.primary; "primary"), win(.secondary; "secondary")] | map(select(. != null)))}' 2>/dev/null && return 0
+  fi
+  [ -d "$home/sessions" ] || return 0
+  # Newest session log that actually carries rate limits: a just-started session has
+  # none yet, and one that hit the limit early may log rate_limits: null.
+  line=""
+  while IFS= read -r f; do
+    line="$(tail -n 400 "$f" 2>/dev/null | /usr/bin/grep '"rate_limits":{' | tail -n 1)"
+    [ -n "$line" ] && break
+  done <<EOF
+$(find "$home/sessions" -name 'rollout-*.jsonl' -type f -mtime -8 -exec stat -f '%m %N' {} + 2>/dev/null |
+    sort -rn | head -n 20 | cut -d' ' -f2-)
+EOF
+  [ -n "$line" ] || return 0
+  mt="$(stat -f %m "$f" 2>/dev/null || echo 0)"
+  printf '%s' "$line" | jq -c --arg n "$name" --arg h "$home" --argjson mt "$mt" \
+    --arg active "$(_codex_active_home)" "$JQ_EPOCH"'
+    (.payload.rate_limits // .rate_limits // empty) as $rl
+    | def win($w; $id): if $w == null then null
+        else {id:$id, pct: ($w.used_percent // null), windowMinutes: ($w.window_minutes // null), resetsAt: ($w.resets_at // null),
+              label: (($w.window_minutes // 0) as $m | if $m == 300 then "5h" elif $m == 10080 then "week"
+                      elif $m >= 1440 then "\($m / 1440 | floor)d" elif $m > 0 then "\($m / 60 | floor)h" else "?" end)} end;
+    {name: $n, home: $h, active: ($h == $active), plan: ($rl.plan_type // null), asOf: ((.timestamp // "") | ep), source: "log",
+     limitReached: ($rl.rate_limit_reached_type // null),
+     windows: ([win($rl.primary; "primary"), win($rl.secondary; "secondary")] | map(select(. != null)))}' 2>/dev/null
+}
+
+cmd_codex_ready() { # Unknown limits are reported explicitly; known exhaustion blocks readiness.
+  local home cli=false login=false hook=false limit=null u known=false fresh=false now pf pend=null reached=null
+  home="$(_codex_active_home)"; now="$(date +%s)"
+  if command -v codex >/dev/null 2>&1; then
+    cli=true
+    CODEX_HOME="$home" codex login status >/dev/null 2>&1 && login=true
+  fi
+  [ -f "$home/hooks/overcodex-handoff-inject.sh" ] && hook=true
+  u="$(_codex_usage_one "x" "$home")"
+  if [ -n "$u" ]; then
+    reached="$(printf '%s' "$u" | jq -c '.limitReached // null')"
+    known="$(printf '%s' "$u" | jq -r --argjson now "$now" '(.windows | length > 0) and ([.windows[] | select((.pct | type) != "number" or .pct < 0 or .pct > 100 or (.resetsAt | type) != "number" or .resetsAt <= $now)] | length == 0)')"
+    fresh="$(printf '%s' "$u" | jq -r --argjson now "$now" '(.asOf | type) == "number" and .asOf <= $now and .asOf >= ($now - 300)')"
+    limit="$(printf '%s' "$u" | jq -c --argjson now "$now" '
+      ([.windows[] | select(((.resetsAt | type) != "number" or .resetsAt > $now) and (.pct | type) == "number" and .pct >= 100)] | first) //
+      (.limitReached as $reached |
+       if $reached == null or $reached == "" then null
+       elif $reached == "primary" or $reached == "secondary" then
+         ([.windows[] | select(.id == $reached)] | first) as $w |
+         if $w == null or ($w.resetsAt | type) != "number" or $w.resetsAt > $now then {label:"reported"} else null end
+       else null end)')"
+  fi
+  pf="$home/overcodex/handoff-pending-$(hash_cwd "$PWD").md"
+  # Open without following links or blocking on FIFOs; inspect only a bounded header.
+  pend="$(python3 - "$pf" "$PWD" "$now" <<'PYCODE'
+import errno, json, os, re, stat, sys
+path, cwd, now = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            result = {"path": path, "unsafe": True}
+        else:
+            header = os.read(fd, 16001).split(b"\n", 1)[0].rstrip(b"\r").decode("utf-8", "replace")
+            match = re.fullmatch(r'<!-- handoff cwd="(.*)" created="([0-9]+)" -->', header)
+            created = int(match.group(2)) if match and match.group(1) == cwd else info.st_mtime
+            result = {"path": path, "ageSec": now - int(created)}
+    finally:
+        os.close(fd)
+except OSError as exc:
+    result = None if exc.errno == errno.ENOENT else {"path": path, "unsafe": True}
+print(json.dumps(result))
+PYCODE
+)"; [ -n "$pend" ] || pend='{"unsafe":true}'
+  jq -cn --arg home "$home" --argjson cli "$cli" --argjson login "$login" --argjson hook "$hook" --argjson limit "${limit:-null}" \
+    --argjson known "$known" --argjson fresh "$fresh" --argjson pend "$pend" --argjson reached "${reached:-null}" '
+    {home:$home, codexCli:$cli, loggedIn:$login, overcodexHook:$hook, exhausted:$limit, limitsKnown:$known, limitsFresh:$fresh, limitReached:($reached // null), pending:$pend,
+     ready:($cli and $login and $hook and $limit == null and (($pend.unsafe // false) | not)), continuationReady:($cli and $login and $limit == null and (($pend.unsafe // false) | not)),
+     detail:(if ($cli | not) then "Codex CLI not installed (npm i -g @openai/codex)"
+       elif ($login | not) then "Codex login status failed for this home"
+       elif ($hook | not) then "overcodex is not installed in this Codex home, so nothing would load the package: pipx install overcodex && overcodex install"
+       elif ($pend.unsafe // false) then "pending Codex handoff cannot be safely inspected"
+       elif $limit != null then "this Codex account is at its \($limit.label) limit"
+       elif ($known | not) then "limits unknown" else "ok" end)}'
+}
+
+# Request a normal cswap list when any subscription observation is nearing expiry.
+# cswap itself owns poll plans, backoff, and credentials; never force a fetch.
+_usage_refresh_async() {
+  [ -z "${SWAP_NO_REFRESH:-}" ] || return 0
+  command -v cswap >/dev/null 2>&1 || return 0
+  local seq="${SWAP_SEQ_JSON:-$STATE_ROOT/sequence.json}" cache="${SWAP_USAGE_JSON:-$STATE_ROOT/cache/usage.json}"
+  local now due lock stamp last
+  [ -r "$seq" ] || return 0
+  now="$(date +%s)"; lock="$STATE_ROOT/cache/.usage-refresh.flock"; stamp="$STATE_ROOT/cache/.usage-refresh.at"
+  # The stamp is a cheap fast path; the worker rechecks it under an OS lock.
+  last=""; { read -r last < "$stamp"; } 2>/dev/null; case "$last" in ''|*[!0-9]*) last=0;; esac
+  [ "$last" -gt 0 ] && [ $((now - last)) -lt 20 ] && return 0
+  due="$(jq -n --slurpfile s "$seq" --slurpfile c "$cache" --argjson now "$now" "$JQ_EPOCH"'
+    any(($s[0].accounts // {} | to_entries[]);
+      select(.value.disabled != true and .value.kind != "api_key") |
+      .key as $n | .value as $account | ($c[0].accounts[$n] // {}) as $r | ($r.lastGood.seven_day // {}) as $w |
+      (($account.email != null and $r.email != null and $account.email != $r.email)
+       or (($account.organizationUuid // "") != ($r.organizationUuid // ""))
+       or ($r.fetchedAt | type) != "number" or $r.fetchedAt > $now or $r.fetchedAt <= ($now - 150)
+       or ($w.pct | type) != "number" or $w.pct < 0 or $w.pct > 100
+       or (($w.resets_at | ep) as $reset | $reset == null or $reset <= $now)))' 2>/dev/null)" || due=true
+  [ "$due" = true ] || return 0
+  mkdir -p "$STATE_ROOT/cache" 2>/dev/null || return 0
+  python3 -c '
+import fcntl, os, signal, subprocess, sys, time
+lock, stamp = sys.argv[1:]
+with open(lock, "a") as handle:
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(0)
+    try:
+        with open(stamp) as f:
+            last = float(f.read().strip())
+    except (OSError, ValueError):
+        last = 0
+    if time.time() - last < 20:
+        sys.exit(0)
+    with open(stamp, "w") as f:
+        f.write(str(int(time.time())))
+    def terminate(_signum, _frame):
+        raise SystemExit(1)
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    for sig in signals:
+        signal.signal(sig, terminate)
+    child = None
+    try:
+        # Do not lose a termination signal between spawning and recording the child.
+        oldmask = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+        try:
+            child = subprocess.Popen(["cswap", "list", "--json"], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     start_new_session=True,
+                                     preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, oldmask))
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, oldmask)
+        child.wait(timeout=120)
+    except BaseException:
+        # Keep the lock through cleanup, even if the leader exits before a child.
+        for sig in signals:
+            signal.signal(sig, signal.SIG_IGN)
+        if child is not None:
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+        raise
+' "$lock" "$stamp" </dev/null >/dev/null 2>&1 &
+  return 0
+}
+
+cmd_codex_route() { # Strictly read-only; distinguish fresh from bounded scheduled evidence.
+  local seq="$STATE_ROOT/sequence.json" cache="$STATE_ROOT/cache/usage.json" accounts ready active eligible
+  accounts="$(jq -cn --slurpfile s "$seq" --slurpfile c "$cache" --argjson now "$(date +%s)" "$JQ_EPOCH"'
+    [($s[0].accounts // {} | to_entries[]) | select((.value.disabled != true) and (.value.kind != "api_key")) |
+      .key as $n | .value as $account | ($c[0].accounts[$n] // {}) as $row | ($row.lastGood.seven_day // {}) as $w |
+      ($w.resets_at | ep) as $reset |
+      (($row.fetchedAt | type) == "number" and $row.fetchedAt <= $now and $row.fetchedAt >= ($now - 180)) as $fresh |
+      (($row.fetchedAt | type) == "number" and $row.fetchedAt <= $now and $row.fetchedAt >= ($now - 660)
+       and $row.lastError == null and ($row.consecutiveFailures // 0) == 0
+       and ($row.nextPollAt | type) == "number" and $row.nextPollAt > $now) as $scheduled |
+      (($account.email == null or $row.email == null or $account.email == $row.email)
+       and (($account.organizationUuid // "") == ($row.organizationUuid // ""))
+       and ($w.pct | type) == "number" and $w.pct >= 0 and $w.pct <= 100 and $reset != null and $reset > $now) as $valid |
+      {slot:$n, pct:$w.pct, reset:$reset, fresh:($fresh and $valid),
+       freshnessReason:(if ($valid | not) then "unknown" elif $fresh then "fresh" elif $scheduled then "scheduled" else "unknown" end),
+       known:($valid and ($fresh or $scheduled))}]' 2>/dev/null)" || accounts='[]'
+  active="$(jq -r '.activeAccountNumber // empty | tostring' "$seq" 2>/dev/null)"
+  eligible="$(printf '%s' "$accounts" | jq -r 'length >= 2 and all(.[]; .known and .pct >= 97)')"
+  ready='{}'
+  if [ "$eligible" = true ]; then ready="$(cmd_codex_ready 2>/dev/null)"; [ -n "$ready" ] || ready='{}'; fi
+  jq -cn --argjson accounts "$accounts" --argjson codex "$ready" --arg active "$active" '
+    ($accounts | length >= 2 and all(.[]; .known and .pct >= 97)) as $eligible |
+    {route:(if $eligible and $codex.continuationReady and ($codex.pending == null or $codex.pending.ageSec >= 600) then "codex" else "claude" end),
+     eligible:$eligible, active:$active, accounts:$accounts, alternatives:[$accounts[] | select(.slot != $active and .known and .pct < 97)], codex:$codex}'
+}
+
+# _route_scan — sets ROUTE_HOT (1: some account is at 97% of its week, so the route check
+# may have something to say) and the seconds from ROUTE_FROM up to ROUTE_UNTIL in which
+# cmd_codex_route calls every account's reading fresh. Kept until usage.json or
+# sequence.json changes: every tool call asks. No accounts or no reading: 0 0 0.
+ROUTE_STATE="$STATE_ROOT/cache/route.state"
+_route_scan() {
+  local line=""
+  _usage_stamp
+  { IFS= read -r line < "$ROUTE_STATE"; } 2>/dev/null
+  case "$line" in
+    "$USAGE_STAMP "*) line="${line#"$USAGE_STAMP "}";;
+    *) line="$(jq -rn --slurpfile s "$STATE_ROOT/sequence.json" --slurpfile c "$STATE_ROOT/cache/usage.json" "$JQ_EPOCH"'
+        [($s[0].accounts // {} | to_entries[]) | select((.value.disabled != true) and (.value.kind != "api_key")) |
+          .value as $account | ($c[0].accounts[.key] // {}) as $row | ($row.lastGood.seven_day // {}) as $w | ($w.resets_at | ep) as $reset |
+          {hot: (($w.pct | type) == "number" and $w.pct >= 97)} +
+          (if ($account.email == null or $row.email == null or $account.email == $row.email)
+              and (($account.organizationUuid // "") == ($row.organizationUuid // ""))
+              and ($w.pct | type) == "number" and $w.pct >= 0 and $w.pct <= 100 and $reset != null and ($row.fetchedAt | type) == "number"
+           then {from: ($row.fetchedAt | ceil), until: ([($row.fetchedAt + 180 | floor) + 1, $reset] | min)} else {from: 0, until: 0} end)] |
+        "\(if any(.[]; .hot) then 1 else 0 end) \([.[].from] | max // 0) \([.[].until] | min // 0)"' 2>/dev/null)"
+      [ -n "$line" ] || line="0 0 0"
+      { [ -d "${ROUTE_STATE%/*}" ] || mkdir -p "${ROUTE_STATE%/*}"; printf '%s %s\n' "$USAGE_STAMP" "$line" > "$ROUTE_STATE.tmp.$$" &&
+        mv -f "$ROUTE_STATE.tmp.$$" "$ROUTE_STATE"; } 2>/dev/null;;
+  esac
+  read -r ROUTE_HOT ROUTE_FROM ROUTE_UNTIL <<< "$line"
+  case "$ROUTE_HOT$ROUTE_FROM$ROUTE_UNTIL" in ''|*[!0-9]*) ROUTE_HOT=1; ROUTE_FROM=0; ROUTE_UNTIL=0;; esac   # unreadable: the full check decides
+}
+
+_route_note() { # shared per-session dedup across both hooks, independent of budget bands
+  local sid="$1" decision route key f now last resets
+  _route_scan
+  if [ "$ROUTE_HOT" = 0 ]; then
+    now="$(date +%s)"
+    if [ "$now" -lt "$ROUTE_FROM" ] || [ "$now" -ge "$ROUTE_UNTIL" ]; then _usage_refresh_async; fi
+    return 0
+  fi
+  # Hooks never wait on a live Codex call: the route check reads the logs only.
+  decision="$(OVERCLAUDE_CODEX_LIVE=off cmd_codex_route 2>/dev/null)"
+  if printf '%s' "$decision" | jq -e '(.accounts | length == 0) or any(.accounts[]; (.fresh | not))' >/dev/null 2>&1; then _usage_refresh_async; fi
+  route="$(printf '%s' "$decision" | jq -r '.route // "claude"')"
+  if [ "$route" = codex ]; then
+    key=codex
+  elif printf '%s' "$decision" | jq -e '(.active as $a | any(.accounts[]; .slot == $a and .known and .pct >= 97)) and (.alternatives | length > 0)' >/dev/null 2>&1; then
+    key="claude-$(printf '%s' "$decision" | jq -r '.active')"
+  else
+    return 0
+  fi
+  resets="$(printf '%s' "$decision" | jq -r '[.accounts[].reset // 0] | join("-")')"
+  f="$CTX_DIR/$sid.codex-route-$key-$resets"; now="$(date +%s)"
+  last="$(cat "$f" 2>/dev/null)"; case "$last" in ''|*[!0-9]*) last=0;; esac
+  [ "$last" -gt 0 ] && [ $((now - last)) -lt 300 ] && return 0
+  mkdir -p "$CTX_DIR" && printf '%s\n' "$now" > "$f" 2>/dev/null || return 0
+  if [ "$key" = codex ]; then
+    printf '%s' 'overclaude (limit): automatic Claude-first policy authorizes /handoff codex auto. Finish the current step and collect agent results first, then package the handoff and invoke overclaude-codex-continue. Respect pending packages and permission checks.'
+  elif _auto_on; then
+    printf '%s' 'overclaude (limit): this Claude account is at 97% weekly usage and another has room. Finish the current step and collect agent results, then run swap-guard auto tick --threshold 97 to request the guarded account switch; respect its busy and preflight verdicts.'
+  else
+    # Auto-swap is off: switching is the user's call (the swap skill's consent gate).
+    local alt
+    alt="$(printf '%s' "$decision" | jq -r '[.alternatives[]] | sort_by(.pct) | .[0].slot // empty')"
+    alt="$(_label_for "$alt")"
+    printf 'overclaude (limit): this Claude account is at 97%% weekly usage and %s has room. Auto-swap is off, so do not switch accounts yourself: at the next natural pause tell the user once and offer /swap %s; if they decline, drop it.' "$alt" "$alt"
+  fi
+}
+
+# ==== hook calls end here ==========================================================
+if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
+  case "${1:-} ${2:-}" in
+    "checkpoint --hook") cmd_checkpoint --hook; exit $?;;
+    "burn-guard --hook") cmd_burn_guard --hook; exit $?;;
+    "budget --hook")     cmd_budget --hook; exit $?;;
+    "loop-guard --hook") cmd_loop_guard --hook; exit $?;;
+    "mem --gate")        _mem_gate; exit 0;;
+  esac
+fi
 
 flag_path_for()    { printf '%s/relaunch-%s.json\n'      "$STATE_ROOT" "$(hash_cwd "$1")"; }
 pending_path_for() { printf '%s/handoff-pending-%s.md\n' "$STATE_ROOT" "$(hash_cwd "$1")"; }
@@ -586,27 +1787,10 @@ cmd_restore() {
 # failover switch proceeds (every session on that account is stalled anyway).
 # The real switch is a non-dry `cswap auto --once`, which re-checks under its own
 # state lock and records lastSwitchAt, so cswap's cooldown keeps working.
-AUTO_LABEL="com.overclaude.autoswap"
-AUTO_LOG="$STATE_ROOT/auto.log"
-auto_plist() { printf '%s/Library/LaunchAgents/%s.plist\n' "$HOME" "$AUTO_LABEL"; }
+# (AUTO_LABEL, AUTO_LOG, auto_plist, _auto_on and _auto_log: at the top, with the hooks.)
 
 MENUBAR_ALIVE="$STATE_ROOT/cache/menubar-app.alive"
 _menubar_alive() { [ -f "$MENUBAR_ALIVE" ] && [ -z "$(find "$MENUBAR_ALIVE" -mmin +15 2>/dev/null)" ]; }
-
-_auto_on() { # the auto-swap LaunchAgent is installed (and, outside tests, loaded)
-  [ -f "$(auto_plist)" ] || return 1
-  [ -n "${SWAP_GUARD_NO_LAUNCHCTL:-}" ] && return 0
-  launchctl print "gui/$(id -u)/$AUTO_LABEL" >/dev/null 2>&1
-}
-
-_auto_log() { # _auto_log <json> — append + keep the last 500 lines
-  mkdir -p "$STATE_ROOT" 2>/dev/null || return 0
-  printf '%s\n' "$1" >> "$AUTO_LOG"
-  _usage_history_event "$1"
-  if [ "$(wc -l < "$AUTO_LOG" 2>/dev/null || echo 0)" -gt 600 ]; then
-    tail -n 500 "$AUTO_LOG" > "$AUTO_LOG.tmp.$$" && mv "$AUTO_LOG.tmp.$$" "$AUTO_LOG"
-  fi
-}
 
 _auto_notify() { # _auto_notify <message>
   command -v osascript >/dev/null 2>&1 || return 0
@@ -1069,88 +2253,12 @@ cmd_keepalive() {
 #                         status changes, plus an hourly heartbeat (as often as the
 #                         ticks run); every switch adds an event row. 180 days are
 #                         kept, trimmed once a month. Read it: swap-guard usage-history.
-USAGE_HISTORY="$STATE_ROOT/usage-history.jsonl"
 USAGE_HISTORY_STATE="$STATE_ROOT/cache/usage-history-state.json"
 USAGE_HISTORY_DAYS=180
 SELF_REPORT="$STATE_ROOT/cache/self.json"
 SELF_REPORT_MAX_AGE=10800   # fleet status trusts a self report this long (keepalive runs every 2 h)
 
-# _mac_name — this Mac's name in the fleet: OVERCLAUDE_MAC_NAME, else the file
-# $STATE_ROOT/mac-name, else its Tailscale name (cached a day), else LocalHostName.
-_mac_name() {
-  local n f="$STATE_ROOT/cache/mac-name"
-  n="$(printf '%s' "${OVERCLAUDE_MAC_NAME:-}" | tr -cd 'A-Za-z0-9._-')"
-  [ -n "$n" ] || n="$(head -n 1 "$STATE_ROOT/mac-name" 2>/dev/null | tr -cd 'A-Za-z0-9._-')"
-  if [ -z "$n" ] && [ -s "$f" ] && [ -z "$(find "$f" -mtime +0 2>/dev/null)" ]; then n="$(head -n 1 "$f" | tr -cd 'A-Za-z0-9._-')"; fi
-  if [ -z "$n" ] && command -v tailscale >/dev/null 2>&1; then
-    # At most 2 s: a stuck Tailscale daemon must never hold a tick or a hook.
-    local tf tp i=0
-    tf="$(mktemp "${TMPDIR:-/tmp}/oc-tsname.XXXXXX")" || tf=""
-    if [ -n "$tf" ]; then
-      tailscale status --self --json > "$tf" 2>/dev/null & tp=$!
-      while kill -0 "$tp" 2>/dev/null && [ "$i" -lt 20 ]; do sleep 0.1; i=$((i + 1)); done
-      kill "$tp" 2>/dev/null; wait "$tp" 2>/dev/null
-      n="$(jq -r '.Self.HostName // empty' "$tf" 2>/dev/null | tr -cd 'A-Za-z0-9._-')"; rm -f "$tf"
-    fi
-    [ -n "$n" ] && mkdir -p "$STATE_ROOT/cache" 2>/dev/null && printf '%s\n' "$n" > "$f.tmp.$$" 2>/dev/null && mv "$f.tmp.$$" "$f"
-  fi
-  [ -n "$n" ] || n="$(scutil --get LocalHostName 2>/dev/null || hostname -s)"
-  printf '%s\n' "$n"
-}
-
-# _dir_lock <dir> <wait-tenths> <var> — take a lock held as a directory with one owner
-# file in it (a unique name, kept in <var>), waiting up to that long. A lock older
-# than 2 minutes is a crash leftover and is taken over, but only by removing the very
-# owner file seen before judging it old: one that someone else took over in the
-# meantime has another owner and is left alone. An empty one (an older kit's, or a
-# crash right after mkdir) is removed as it is. _dir_unlock <dir> <owner> lets go only
-# of a lock it still owns, so a holder that lost a stale lock cannot free the new one.
-_dir_lock() {
-  local l="$1" w="${2:-0}" i=0 seen t e ok
-  printf -v "$3" '%s' ""
-  mkdir -p "${l%/*}" 2>/dev/null || return 1
-  while :; do
-    if mkdir "$l" 2>/dev/null; then
-      t="$(mktemp "$l/owner.XXXXXX" 2>/dev/null)"; t="${t##*/}"
-      # Ours only if our owner file is the one thing in it (two takers that raced
-      # into one directory both let go and wait).
-      if [ -n "$t" ] && [ "$(ls -A "$l" 2>/dev/null)" = "$t" ]; then printf -v "$3" '%s' "$t"; return 0; fi
-      [ -n "$t" ] && rm -f "$l/$t" 2>/dev/null
-    else
-      seen="$(ls -A "$l" 2>/dev/null)"
-      if [ -n "$(find "$l" -maxdepth 0 -mmin +2 2>/dev/null)" ]; then
-        ok=1; for e in $seen; do rm "$l/$e" 2>/dev/null || ok=0; done
-        [ "$ok" -eq 1 ] && rmdir "$l" 2>/dev/null && continue
-      fi
-    fi
-    [ "$i" -lt "$w" ] || return 1
-    sleep 0.1; i=$((i + 1))
-  done
-}
-_dir_unlock() { [ -n "${2:-}" ] && rm "$1/$2" 2>/dev/null && rmdir "$1" 2>/dev/null; return 0; }
-
-# The history lock: every writer (rows, events, the monthly trim's copy + mv) holds it.
-# _uh_lock [wait-tenths] — take it, waiting up to that long (default: not at all).
-# A row that cannot wait for it goes to a spool file of its own, which the next
-# writer that holds the lock adds (_uh_fold), so the trim's copy + mv never drops it.
-_UH_OWNER=""
-_uh_lock() { _dir_lock "$STATE_ROOT/cache/usage-history.lock" "${1:-0}" _UH_OWNER; }
-_uh_unlock() { _dir_unlock "$STATE_ROOT/cache/usage-history.lock" "$_UH_OWNER"; _UH_OWNER=""; return 0; }
-_uh_fold() { # under the lock: spooled rows into the history, each file once
-  local f
-  for f in "$STATE_ROOT"/cache/usage-history.spool.*; do
-    [ -f "$f" ] || continue
-    case "$f" in *.tmp) continue;; esac
-    cat "$f" >> "$USAGE_HISTORY" 2>/dev/null && rm -f "$f"
-  done
-  return 0
-}
-_uh_spool() { # <row> — a whole file appears at once (mv), so a fold never reads half
-  local f
-  f="$(mktemp "$STATE_ROOT/cache/usage-history.spool.XXXXXX" 2>/dev/null)" || return 1
-  printf '%s\n' "$1" > "$f.tmp" 2>/dev/null && mv "$f.tmp" "$f" 2>/dev/null && return 0
-  rm -f "$f" "$f.tmp"; return 1
-}
+# (USAGE_HISTORY, _mac_name, the history lock and _usage_history_event: at the top, with the hooks.)
 
 # _self_report_tick — write self.json and any history rows due, at most every 5
 # minutes (the plan's report cadence), so an idle account is never fetched more often
@@ -1277,28 +2385,6 @@ _usage_history_record() {
       mv "$USAGE_HISTORY.tmp.$$" "$USAGE_HISTORY" 2>/dev/null && touch "$stamp" || rm -f "$USAGE_HISTORY.tmp.$$"
   fi
   _uh_unlock
-  return 0
-}
-
-# _usage_history_event <auto.log-json> — a switch becomes an event row
-# ({"ev":"swap","from","to","by"}: by = auto / ratelimit / fleet); anything else is ignored.
-_usage_history_event() {
-  [ -n "${SWAP_NO_USAGE_HISTORY:-}" ] && return 0
-  case "$1" in *'"switched"'*) ;; *) return 0;; esac
-  local row seq
-  seq="$(jq -c '.accounts // {}' "$STATE_ROOT/sequence.json" 2>/dev/null)"; [ -n "$seq" ] || seq="{}"
-  row="$(printf '%s' "$1" | jq -c --arg mac "$(_mac_name)" --argjson now "$(date +%s)" --argjson seq "$seq" '
-    def nm($n): if $n == null then null else ($n | tostring) as $k
-      | ($seq[$k].alias // (($seq[$k].email // "") | split("@")[0]) | if . == "" then $k else . end) end;
-    select(.action == "switched")
-    | {ts: (if (.ts | type) == "string" then .ts else ($now | todate) end), mac: $mac, ev: "swap",
-       from: nm(.from), to: nm(.to), by: (.source // "auto")}
-      + (if .trigger then {trigger} else {} end) + (if (.model // "") != "" then {model} else {} end)' 2>/dev/null)"
-  [ -n "$row" ] || return 0
-  # Under the lock, so the monthly trim (copy + mv) can never drop it. A swap row is
-  # worth a short wait (3 s); past that it is spooled, and the next writer adds it.
-  if _uh_lock 30; then _uh_fold; printf '%s\n' "$row" >> "$USAGE_HISTORY" 2>/dev/null; _uh_unlock
-  else _uh_spool "$row" || printf '%s\n' "$row" >> "$USAGE_HISTORY" 2>/dev/null; fi
   return 0
 }
 
@@ -1937,35 +3023,59 @@ if [ -n "$first" ]; then
   em=$(jq -r --arg n "$first" '.accounts[$n].email // empty' "$SR/sequence.json" 2>/dev/null)
   [ -n "$em" ] && { printf '0 %s\n' "$em"; cat "$sw"; } > "$sw.0" && mv "$sw.0" "$sw"
 fi
+# price.pl <start> <switches> <scratch file> < rows by time: each call once (its first
+# time, and the copy with the most output), priced, on the account of that moment; out
+# comes one R row per hour, account, session and model family. In perl because the macOS
+# awk takes 10 times as long to read the rows. The prices stay in the one awk table
+# (PRICE_AWK): it is asked once per model, speed and size class, and the size classes
+# are the "tot > N" lines read from the table itself.
+cat > "$LSD/price.pl" <<'PL'
+use strict; no warnings;
+my ($start, $swf, $ask) = @ARGV;
+my (@st, @se, %call, @ord);
+if (open(my $h, "<", $swf)) { while (<$h>) { my ($t, $e) = split ' '; push @st, $t; push @se, $e } close $h }
+while (my $l = <STDIN>) {
+  chomp $l;
+  my @c = split /\t/, $l, -1;
+  next unless $c[1] >= $start && $c[0] ne "";
+  my $r = $call{$c[0]};
+  # [first time, model, in, cw5, cw1h, cr, out, speed, session]
+  if (!$r) { push @ord, $call{$c[0]} = [@c[1 .. 9]] }
+  elsif ($c[7] > $r->[6]) { @$r[1 .. 8] = @c[2 .. 9] }
+}
+my %seen; my @cut = sort { $a <=> $b } grep { !$seen{$_}++ } $ENV{PRICE_AWK} =~ /\btot\s*>\s*(\d+)/g;
+my (%price, @q);
+for my $r (@ord) {
+  next if $r->[1] eq "<synthetic>";
+  my $tot = $r->[2] + $r->[3] + $r->[4] + $r->[5];
+  my $k = 0; for (@cut) { $k++ if $tot > $_ }
+  $r->[9] = "$r->[1]\t$r->[7]\t$k";
+  push @q, $r->[9] . "\t$tot" if !exists $price{$r->[9]}; $price{$r->[9]} //= "";
+}
+if (@q) {
+  open(my $o, ">", $ask) or exit 3; print $o "$_\n" for @q; close $o;
+  open(my $p, "-|", "awk", "-F", "\t", $ENV{PRICE_AWK} . '{ print price($1, $2, $4) }', $ask) or exit 3;
+  for (@q) { my $v = <$p>; chomp $v; my $k = $_; $k =~ s/\t[^\t]*$//; $price{$k} = $v eq "" ? "" : [split ' ', $v] }
+  close $p;
+}
+my ($k, $cur, %u, %n, %tk, @keys) = (0, "");
+for my $r (@ord) {
+  my $pr = $price{$r->[9]}; next unless ref $pr;
+  my ($ts, $m, $in, $c5, $c1, $cr, $out, undef, $ses) = @$r;
+  while ($k < @st && $st[$k] <= $ts) { $cur = $se[$k]; $k++ }
+  my $fam = $m =~ /fable|mythos/ ? "fable" : $m =~ /opus/ ? "opus" : $m =~ /sonnet/ ? "sonnet" : $m =~ /haiku/ ? "haiku" : "other";
+  my $key = join "\t", int($ts / 3600) * 3600, ($cur eq "" ? "?" : $cur), $ses, $fam;
+  push @keys, $key if !exists $u{$key};
+  $u{$key} += ($in * $pr->[0] + $out * $pr->[1] + $c5 * $pr->[2] + $c1 * $pr->[3] + $cr * $pr->[4]) / 1e6;
+  $n{$key}++; $tk{$key} += $in + $c5 + $c1 + $cr + $out;
+}
+printf "R\t%s\t%.5f\t%d\t%d\n", $_, $u{$_}, $n{$_}, $tk{$_} for @keys;
+PL
 # The answer, kept as this Mac's read (OWN) and sent.
 {
 printf 'M\t%s\n' "$(scutil --get LocalHostName 2>/dev/null || hostname -s)"
 printf 'T\t%s\n' "$now"
-sort -t "$(printf '\t')" -k2,2n "$rows" | awk -F '\t' -v start="$start" -v swf="$sw" "$PRICE_AWK"'
-  BEGIN { ns = 0; while ((getline l < swf) > 0) { split(l, p, " "); st[ns] = p[1]; se[ns] = p[2]; ns++ } }
-  $2 >= start && $1 != "" {
-    id = $1
-    if (!(id in seen) || $8 > o[id]) {
-      if (!(id in seen)) { order[++nid] = id; seen[id] = 1; ts[id] = $2 }
-      mdl[id] = $3; i[id] = $4; c5[id] = $5; c1[id] = $6; cr[id] = $7; o[id] = $8; spd[id] = $9; ses[id] = $10
-    }
-  }
-  END {
-    k = 0
-    for (n = 1; n <= nid; n++) {
-      id = order[n]; m = mdl[id]
-      if (m == "<synthetic>") continue
-      r = price(m, spd[id], i[id] + c5[id] + c1[id] + cr[id]); if (r == "") continue
-      split(r, pr, " ")
-      usd = (i[id] * pr[1] + o[id] * pr[2] + c5[id] * pr[3] + c1[id] * pr[4] + cr[id] * pr[5]) / 1e6
-      while (k < ns && st[k] <= ts[id]) { cur = se[k]; k++ }
-      a = (cur == "") ? "?" : cur
-      fam = (m ~ /fable|mythos/) ? "fable" : (m ~ /opus/) ? "opus" : (m ~ /sonnet/) ? "sonnet" : (m ~ /haiku/) ? "haiku" : "other"
-      key = int(ts[id] / 3600) * 3600 "\t" a "\t" ses[id] "\t" fam
-      u[key] += usd; c[key]++; tk[key] += i[id] + c5[id] + c1[id] + cr[id] + o[id]
-    }
-    for (key in u) printf "R\t%s\t%.5f\t%d\t%d\n", key, u[key], c[key], tk[key]
-  }'
+sort -t "$(printf '\t')" -k2,2n "$rows" | PRICE_AWK="$PRICE_AWK" perl "$LSD/price.pl" "$start" "$sw" "$LSD/price.ask"
 sort -u "$info"
 jq -cR --argjson cut "$start" 'fromjson? | select(type == "object" and (.ts | type) == "string")
   | select((.ts | sub("\\.[0-9]+"; "") | try fromdateiso8601 catch 0) >= $cut)' "$SR/usage-history.jsonl" 2>/dev/null | sed 's/^/H	/'
@@ -5852,12 +6962,6 @@ cmd_artifacts() {
   exit 0
 }
 
-# --- shared: usage windows --------------------------------------------------------
-# jq helpers over cswap's ISO timestamps ("...+00:00" with microseconds).
-JQ_EPOCH='def ep: if type == "string" and test("(Z|\\+00:00)$")
-  then (sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | try (fromdateiso8601 | floor) catch null)
-  else null end;'
-
 # --- ratelimit: instant swap when a usage cap stops a session ---------------------
 # Wired as a StopFailure hook (matcher rate_limit, asyncRewake). StopFailure itself
 # is observe-only, so this hook does the switch; exiting 2 under asyncRewake wakes
@@ -5937,13 +7041,6 @@ _preflight_first() {
   done < <(printf '%s' "$ranked" | jq -c '.[]?' 2>/dev/null)
   [ -z "$skipped" ] || jq -cn --arg s "$skipped" '{number:null, skipped:($s | split(" ") | map(select(. != "")))}'
   return 1
-}
-
-_label_for() { # _label_for <slot> — alias, else the email's local part, else "account N"
-  local l
-  l="$(jq -r --arg n "$1" '.accounts[$n] | (.alias // ((.email // "") | split("@")[0])) // empty' \
-    "$STATE_ROOT/sequence.json" 2>/dev/null)"
-  printf '%s\n' "${l:-account $1}"
 }
 
 _rl_art_note() { # _rl_art_note <sid> <from slot> <to slot> — " <artifact note>" for a wake
@@ -6169,351 +7266,6 @@ cmd_server_retry() {
   exit 2
 }
 
-# --- loop-guard: notice the same tool call failing the same way (opt-in) ----------
-# Wired as a PostToolUseFailure hook (all tools). A failure's signature is the tool
-# name, its input (minus the free-text description) and the error with digits and
-# whitespace folded, so timings and line numbers don't hide a repeat. Successes in
-# between don't reset the count (edit → same test fails again is the classic loop);
-# a different failure does. At SWAP_LOOP_MAX repeats (default 3) Claude is told to rethink; at twice
-# that, to stop and tell the user. Silent otherwise. Off by default.
-LG_ON="$STATE_ROOT/loop-guard.on"
-
-cmd_loop_guard() {
-  local input sid aid f raw sig tool prev="" n=0 ts=0 max now
-  case "${1:-}" in
-    on)  mkdir -p "$STATE_ROOT" && touch "$LG_ON"; jq -cn '{loopGuard:true}'; exit 0;;
-    off) rm -f "$LG_ON"; jq -cn '{loopGuard:false}'; exit 0;;
-    status|"") jq -cn --argjson on "$([ -f "$LG_ON" ] && echo true || echo false)" '{loopGuard:$on}'; exit 0;;
-    --hook) :;;
-    *) echo "usage: swap-guard loop-guard on|off|status" >&2; exit 1;;
-  esac
-  input="$(cat 2>/dev/null)" || input=""
-  [ -f "$LG_ON" ] || exit 0
-  command -v jq >/dev/null 2>&1 || exit 0
-  [ "$(printf '%s' "$input" | jq -r '.is_interrupt // false' 2>/dev/null)" = "true" ] && exit 0
-  sid="$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null | tr -cd 'A-Za-z0-9_-')"
-  [ -n "$sid" ] || exit 0
-  # Hooks inside a subagent carry agent_id (session_id appears to be the parent's,
-  # per the docs' SubagentStop example), so key on both: each agent keeps its own
-  # count, and parallel agents neither reset nor trip each other's.
-  aid="$(printf '%s' "$input" | jq -r '.agent_id // empty' 2>/dev/null | tr -cd 'A-Za-z0-9_-' | cut -c1-64)"
-  tool="$(printf '%s' "$input" | jq -r '.tool_name // empty' 2>/dev/null | tr -cd 'A-Za-z0-9_.:-' | cut -c1-80)"
-  [ -n "$tool" ] || exit 0
-  raw="$(printf '%s' "$input" | jq -r '
-    [ .tool_name,
-      ((.tool_input // {}) | if type == "object" then del(.description) | to_entries | sort_by(.key) | from_entries else . end | tojson),
-      ((.error // "") | tostring | gsub("[0-9]+"; "0") | gsub("\\s+"; " ") | .[0:2000]) ] | join("\u001f")' 2>/dev/null)" || exit 0
-  [ -n "$raw" ] || exit 0
-  sig="$(printf '%s' "$raw" | cksum | tr -s ' ' '-')"
-  mkdir -p "$CTX_DIR" 2>/dev/null || exit 0
-  f="$CTX_DIR/$sid${aid:+.$aid}.loop"; now="$(date +%s)"
-  { read -r prev n ts < "$f"; } 2>/dev/null
-  case "$n" in ''|*[!0-9]*) n=0;; esac
-  case "$ts" in ''|*[!0-9]*) ts=0;; esac
-  # A repeat counts only within 30 min of the last one: the same failure coming
-  # back much later is not a loop.
-  if [ "$prev" = "$sig" ] && [ $(( now - ts )) -lt 1800 ]; then n=$((n + 1)); else n=1; fi
-  # Concurrent failures in one agent can lose an update (no lock): the count can
-  # only come out low, so the guard stays quiet rather than nagging.
-  { printf '%s %s %s\n' "$sig" "$n" "$now" > "$f"; } 2>/dev/null || exit 0
-  max="${SWAP_LOOP_MAX:-3}"; case "$max" in ''|*[!0-9]*|0*|1) max=3;; esac
-  # One notice per turn: loop is the least urgent. Dropped, the count steps back one,
-  # so the next identical failure says it instead.
-  if { [ "$n" -eq "$max" ] || [ "$n" -eq $((max * 2)) ]; } && ! _notice_ok "$sid" "$aid" loop; then
-    { printf '%s %s %s\n' "$sig" "$((n - 1))" "$now" > "$f"; } 2>/dev/null
-    exit 0
-  fi
-  if [ "$n" -eq "$max" ]; then
-    _auto_log "$(jq -cn --argjson ts "$now" --arg t "$tool" --arg s "$sid" --argjson n "$n" '{ts:($ts|todate), source:"loop-guard", action:"rethink", tool:$t, repeats:$n, session:$s}')"
-    printf 'overclaude (loop): this exact %s call has now failed the same way %s times in a row. Do not run it again unchanged: reread the error, question the assumption behind the call, and try a different approach (or ask the user if you are stuck).\n' "$tool" "$n" >&2
-    exit 2
-  elif [ "$n" -eq $((max * 2)) ]; then
-    _auto_log "$(jq -cn --argjson ts "$now" --arg t "$tool" --arg s "$sid" --argjson n "$n" '{ts:($ts|todate), source:"loop-guard", action:"stop", tool:$t, repeats:$n, session:$s}')"
-    printf 'overclaude (loop): this exact %s call has failed the same way %s times in a row. Stop retrying it and tell the user what is failing and what you have tried.\n' "$tool" "$n" >&2
-    exit 2
-  fi
-  exit 0
-}
-
-# --- burn-guard: tell a session when it gets costly (PostToolUse hook) -------------
-# Single sessions that run for days are among the largest wastes `burn` finds. After
-# each tool call this reads only the part of the session's log written since last
-# time and adds up the session's usage at API prices. Past SWAP_SESSION_USD (default
-# $100), and again at each doubling, it leaves a plain note (no handoff offer). Main
-# sessions only. On by default.
-BG_STATE="$STATE_ROOT/burn-guard.state"
-
-cmd_burn_guard() {
-  local input sid tp f size off=0 usd=0 lvl=0 ulvl=0 lastid="" part="" new ctx tot umax msg="" pp wk on=true since=""
-  [ "$(cat "$BG_STATE" 2>/dev/null)" = "off" ] && on=false
-  case "${1:-}" in
-    on|off) mkdir -p "$STATE_ROOT" && printf '%s\n' "$1" > "$BG_STATE"; jq -cn --argjson on "$([ "$1" = on ] && echo true || echo false)" '{burnGuard:$on}'; exit 0;;
-    status|"") jq -cn --argjson on "$on" --arg u "${SWAP_SESSION_USD:-100}" \
-      '{burnGuard:$on, sessionUsdWarn:($u|tonumber? // 100)}'; exit 0;;
-    --hook) :;;
-    *) echo "usage: swap-guard burn-guard on|off|status" >&2; exit 1;;
-  esac
-  [ "$on" = true ] || { cat >/dev/null 2>&1; exit 0; }
-  command -v jq >/dev/null 2>&1 || { cat >/dev/null 2>&1; exit 0; }
-  # Runs on every tool call: one jq pass straight off stdin (the input carries the
-  # tool's whole output, so reading it into bash and parsing it again costs more).
-  local aid=""
-  IFS=$'\x1f' read -r aid sid tp <<EOF
-$(jq -r '[(.agent_id // ""), (.session_id // ""), (.transcript_path // "")] | map(tostring | gsub("[\u001f\n\r]"; "")) | join("\u001f")' 2>/dev/null)
-EOF
-  [ -n "$aid" ] && exit 0
-  sid="$(printf '%s' "$sid" | tr -cd 'A-Za-z0-9_-')"
-  [ -n "$sid" ] && [ -f "$tp" ] || exit 0
-  mkdir -p "$CTX_DIR" 2>/dev/null || exit 0
-  f="$CTX_DIR/$sid.burn"
-  # One hook per session at a time (two at once would both count the same lines);
-  # one that cannot get in within 2 s leaves the lines to the next call.
-  _dir_lock "$f.lock" 20 _BG_OWN || exit 0
-  _BG_LOCK="$f.lock"; trap '_dir_unlock "$_BG_LOCK" "$_BG_OWN"' EXIT
-  { read -r off usd lvl ulvl lastid part < "$f"; } 2>/dev/null
-  [ "$lastid" = "-" ] && lastid=""
-  case "$off" in ''|*[!0-9]*) off=0;; esac
-  case "$lvl" in ''|*[!0-9]*) lvl=0;; esac
-  case "$ulvl" in ''|*[!0-9]*) ulvl=0;; esac
-  case "$usd" in ''|*[!0-9.]*) usd=0;; esac
-  size="$(stat -f %z "$tp" 2>/dev/null || echo 0)"
-  [ "$size" -lt "$off" ] && { off=0; usd=0; lvl=0; ulvl=0; lastid=""; }   # a rewritten log: start again (warnings too)
-  # A log first seen already huge (an old session resumed): reading it all would outrun
-  # the hook's timeout, so count from here on and say so.
-  if [ ! -f "$f" ] && [ "$size" -gt "${SWAP_BG_MAXREAD:-40000000}" ]; then
-    { printf '%s 0 0 0 - p\n' "$size" > "$f"; } 2>/dev/null; exit 0
-  fi
-  [ "$size" -gt "$off" ] || exit 0
-  # Only whole lines, and only the bytes there were when the size was read: a line
-  # still being written, and lines written since, are read by the next call.
-  local end
-  end="$(tail -c "+$((off + 1))" "$tp" 2>/dev/null | head -c "$((size - off))" | perl -e 'local $/; my $s = <STDIN>; print rindex($s // "", "\n") + 1')"
-  case "$end" in ''|*[!0-9]*) end=0;; esac
-  [ "$end" -gt 0 ] || exit 0
-  # New calls since last time (a streamed message repeats its id: count it once), then
-  # "<context of the latest call> <usage so far> <last id>".
-  new="$(tail -c "+$((off + 1))" "$tp" 2>/dev/null | head -c "$end" | /usr/bin/grep '"type":"assistant"' \
-    | jq -R -r 'fromjson? | select(.isSidechain != true and (.message.usage | type) == "object") | .message as $m | $m.usage as $u
-      | ($u.cache_creation // null) as $cc
-      | [($m.id // ""), ($m.model // ""), ($u.input_tokens // 0),
-         (if $cc != null then ($cc.ephemeral_5m_input_tokens // 0) else ($u.cache_creation_input_tokens // 0) end),
-         ($u.cache_read_input_tokens // 0), ($u.output_tokens // 0), ($u.speed // "standard"),
-         (if $cc != null then ($cc.ephemeral_1h_input_tokens // 0) else 0 end)] | @tsv' 2>/dev/null \
-    | awk -F '\t' -v prev="$lastid" -v usd0="$usd" "$SPEND_PRICE_AWK"'
-      function flush(   q, x, pr) { if (!pend) return; split(last, q, "\t"); x = price(q[2], (q[7] == "fast") ? "fast" : "standard", q[3] + q[4] + q[5] + q[8])
-        if (x != "") { split(x, pr, " "); usd0 += (q[3] * pr[1] + q[6] * pr[2] + q[4] * pr[3] + q[8] * pr[4] + q[5] * pr[5]) / 1e6 }
-        ctx = q[3] + q[4] + q[5] + q[8]; pend = 0 }
-      # Lines that continue a message already counted last time are skipped too.
-      BEGIN { cur = prev; pend = 0 }
-      { if ($1 != "" && $1 == cur) { last = $0; next } flush(); cur = $1; last = $0; pend = 1 }
-      END { flush(); printf "%d %.4f %s\n", ctx, usd0, (cur != "" ? cur : prev) }')"
-  [ -n "$new" ] || exit 0
-  size=$((off + end))   # read up to here
-  read -r ctx tot lastid <<< "$new"
-  case "$ctx" in ''|*[!0-9]*) ctx=0;; esac
-  umax="${SWAP_SESSION_USD:-100}"; case "$umax" in ''|*[!0-9]*|0) umax=100;; esac
-  pp="$(jq -r '.week.usdPerPct // empty' "$STATE_ROOT/cache/burn.14.json" 2>/dev/null)"
-  wk=""; [ -n "$pp" ] && wk="$(awk -v u="$tot" -v p="$pp" 'BEGIN { if (p > 0) printf " (about %.0f%% of one account week)", u / p }')"
-  # No context notes and no handoff offers here (owner, 2026-12-21: "fix overclaude
-  # constantly telling sessions to handoff"): ctx-watch's one offer near the
-  # auto-compact window is the only one. The level field stays in the state file.
-  lvl=0
-  local pulvl="$ulvl" umsg=""
-  # Usage: a plain note at the line, then at each doubling.
-  if awk -v t="$tot" -v s="$(( umax * (1 << ulvl) ))" 'BEGIN { exit !(t >= s) }'; then
-    while awk -v t="$tot" -v s="$(( umax * (1 << (ulvl + 1)) ))" 'BEGIN { exit !(t >= s) }'; do ulvl=$((ulvl + 1)); done
-    ulvl=$((ulvl + 1))
-    [ "$part" = p ] && since=" since the guard started watching it"
-    umsg="overclaude (cost): this session has used about \$$(printf '%.0f' "$tot") at API prices${since}${wk}. For your information only: no action needed, and no need to suggest a handoff."
-  fi
-  # One notice per turn: a dropped cost note keeps its level unspent, so it comes back
-  # on a later turn.
-  if [ -n "$umsg" ]; then
-    if _notice_ok "$sid" "" cost; then msg="$umsg"; else ulvl="$pulvl"; fi
-  fi
-  { printf '%s %s %s %s %s %s\n' "$size" "$tot" "$lvl" "$ulvl" "${lastid:--}" "$part" > "$f"; } 2>/dev/null
-  [ -n "$msg" ] || exit 0
-  _auto_log "$(jq -cn --arg s "$sid" --argjson c "$ctx" --arg u "$tot" '{ts:(now|todate), source:"burn-guard", session:$s, context:$c, usd:($u|tonumber? // 0)}')"
-  jq -cn --arg m "$msg" '{hookSpecificOutput:{hookEventName:"PostToolUse", additionalContext:$m}}'
-}
-
-# --- notices: one per turn, most urgent first -------------------------------------
-# Every note a hook injects for the model starts "overclaude (<topic>):" (topics:
-# limit, memory, context, cost, loop, handoff). Within one turn a less urgent notice
-# is dropped once a more urgent one was injected — limit > memory > context > cost >
-# loop — and its own throttle is left unspent, so it comes back on a later turn.
-# Same-topic repeats keep their own throttles (bands, once per window, ...).
-# The turn: the budget hook (UserPromptSubmit, every prompt) starts ctx/<sid>.notice
-# afresh with a "turn" line; every notice injected after that appends
-# "<epoch> <topic> <agent id or ->". Bash builtins only, and only when a hook already
-# has something to say (the quiet path costs one small write per prompt). Hooks of
-# one event run in parallel (ctx-watch with the budget hook, checkpoint with the burn
-# guard), so between those two the order is best effort; across the events of a turn
-# it holds. A suppression lasts at most NOTICE_MAX_AGE seconds, so one limit note
-# cannot mute a memory warning for the rest of an hours-long autonomous turn.
-# Never dropped: the memory gate's refusal, the instant swap's and the server retry's
-# wake-up texts, and the handoff package itself (they still count as injected).
-NOTICE_MAX_AGE=600
-
-_notice_rank() { # sets NOTICE_RANK for a topic (lower = more urgent)
-  case "$1" in limit) NOTICE_RANK=1;; memory) NOTICE_RANK=2;; context) NOTICE_RANK=3;; cost) NOTICE_RANK=4;; loop) NOTICE_RANK=5;; *) NOTICE_RANK=9;; esac
-}
-
-_notice_turn() { # _notice_turn <sid> — a prompt starts a new turn
-  [ -n "${1:-}" ] || return 0
-  [ -d "$CTX_DIR" ] || mkdir -p "$CTX_DIR" 2>/dev/null || return 0
-  { printf '0 turn\n' > "$CTX_DIR/$1.notice"; } 2>/dev/null   # no clock read: the quiet path stays fork-free
-  return 0
-}
-
-_notice_drop() { # _notice_drop <sid> <agent id|""> <topic> — 0 when a more urgent notice was injected this turn
-  local f="$CTX_DIR/$1.notice" a="${2:--}" r t w x hi=9 now
-  [ -n "${1:-}" ] && [ -f "$f" ] || return 1
-  _notice_rank "$3"; r="$NOTICE_RANK"; now="$(date +%s)"
-  while read -r t w x; do
-    case "$t" in ''|*[!0-9]*) continue;; esac
-    if [ "$w" = turn ]; then hi=9; continue; fi
-    [ "${x:--}" = "$a" ] && [ $(( now - t )) -lt "$NOTICE_MAX_AGE" ] || continue
-    _notice_rank "$w"; [ "$NOTICE_RANK" -lt "$hi" ] && hi="$NOTICE_RANK"
-  done < "$f"
-  [ "$hi" -lt "$r" ]
-}
-
-_notice_rec() { # _notice_rec <sid> <agent id|""> <topic> — record an injected notice
-  # Only the first of a topic per turn: a suppression runs from it, so a note that
-  # repeats (the 97% route note, every 5 min) cannot keep the others muted past
-  # NOTICE_MAX_AGE in a long autonomous turn.
-  local f="$CTX_DIR/${1:-}.notice" a="${2:--}" t w x seen=0
-  [ -n "${1:-}" ] || return 0
-  if [ -f "$f" ]; then
-    while read -r t w x; do
-      if [ "$w" = turn ]; then seen=0; continue; fi
-      [ "$w" = "$3" ] && [ "${x:--}" = "$a" ] && seen=1
-    done < "$f"
-    [ "$seen" -eq 1 ] && return 0
-  fi
-  { [ -d "$CTX_DIR" ] || mkdir -p "$CTX_DIR"; printf '%s %s %s\n' "$(date +%s)" "$3" "$a" >> "$f"; } 2>/dev/null
-  return 0
-}
-
-_notice_ok() { # _notice_ok <sid> <agent id|""> <topic> — 0: inject it (recorded); 1: drop it this turn
-  _notice_drop "$@" && return 1
-  _notice_rec "$@"
-}
-
-# --- checkpoint: wrap up before the account runs out (PostToolUse hook) -------------
-# The budget note reaches a session only when the user types; a long autonomous run
-# never sees it. This hook runs after every tool call and, the first time the active
-# account crosses its line (5-hour window 90%, week 95%, any per-model limit like
-# Fable 90%), tells that agent once to finish the step it is on and save progress, so
-# a later session can recover the last saved progress. A hard cutoff may prevent
-# another snapshot; the hook cannot guarantee lossless recovery.
-# Cheap when nothing is near a limit: the band is recomputed only when cswap's usage
-# cache or the active account changes. On by default; `checkpoint off` to silence.
-CKPT_OFF="$STATE_ROOT/checkpoint.off"
-CKPT_STATE="$STATE_ROOT/cache/checkpoint.state"
-
-_ckpt_band() { # "<slot>|<window>|<reset epoch>|<pct>|<label>|<reset hh:mm>" of the window past its line, or nothing
-  local u="$STATE_ROOT/cache/usage.json" q="$STATE_ROOT/sequence.json" mu mq line
-  # Sub-second time + inode: cswap rewrites usage.json (atomic replace) several times
-  # within a second during one refresh.
-  mu="$(stat -f '%Fm:%i' "$u" 2>/dev/null || echo 0)"; mq="$(stat -f '%Fm:%i' "$q" 2>/dev/null || echo 0)"
-  line="$(cat "$CKPT_STATE" 2>/dev/null)"
-  case "$line" in "$mu $mq "*) printf '%s' "${line#"$mu $mq "}"; return 0;; esac
-  line="$(jq -rn --slurpfile s "$q" --slurpfile c "$u" --argjson now "$(date +%s)" "$JQ_EPOCH"'
-    ($s[0] // {}) as $seq | ((($c[0] // {}).accounts // {})) as $acc
-    | (($seq.activeAccountNumber // "") | tostring) as $n
-    | (($acc[$n].lastGood) // {}) as $g
-    | ($seq.accounts[$n] // {}) as $a
-    | ((($a.alias // "") | tostring) | if . == "" then (($a.email // "account") | tostring | split("@")[0]) else . end
-       | gsub("[\u0000-\u001f\u007f|]"; "")) as $lbl
-    | [ {name: "5h", w: $g.five_hour, line: 90}, {name: "week", w: $g.seven_day, line: 95} ]
-      + [ $g.scoped[]? | {name: (.name | tostring | gsub("[^A-Za-z0-9._-]"; "")), w: ., line: 90} | select(.name != "") ]
-    | map(((.w.resets_at // "") | ep) as $r | ((.w.pct // 0) | tonumber? // 0) as $p
-          | select(.w != null and ($r == null or $r > $now) and $p >= .line)
-          | {name, pct: ($p | floor), r: ($r // 0)})
-    | sort_by(-.pct) | first
-    | if . == null or $n == "" then "" else
-        "\($n)|\(.name)|\(.r)|\(.pct)|\($lbl)|\(if .r > 0 then (.r | strflocaltime("%a %H:%M")) else "" end)" end' 2>/dev/null)"
-  mkdir -p "$STATE_ROOT/cache" 2>/dev/null && printf '%s %s %s\n' "$mu" "$mq" "$line" > "$CKPT_STATE.tmp.$$" &&
-    mv -f "$CKPT_STATE.tmp.$$" "$CKPT_STATE"
-  printf '%s' "$line"
-}
-
-cmd_checkpoint() {
-  local input sid aid band key f slot win reset pct lbl when msg
-  case "${1:-}" in
-    on)  rm -f "$CKPT_OFF"; jq -cn '{checkpoint:true}'; exit 0;;
-    off) mkdir -p "$STATE_ROOT" && touch "$CKPT_OFF"; jq -cn '{checkpoint:false}'; exit 0;;
-    status|"") jq -cn --argjson on "$([ -f "$CKPT_OFF" ] && echo false || echo true)" '{checkpoint:$on}'; exit 0;;
-    --hook) :;;
-    *) echo "usage: swap-guard checkpoint on|off|status" >&2; exit 2;;
-  esac
-  input="$(cat 2>/dev/null)" || input=""
-  command -v jq >/dev/null 2>&1 || exit 0
-  # Memory (mem nudge): the cached level, read without jq while it is "ok".
-  local mlvl="" mmsg=""
-  [ -f "$MEM_NUDGE_OFF" ] || mlvl="$(_mem_fresh_level)"
-  # A token job (swap-guard token run) bills another account: its usage isn't this one's.
-  band=""
-  [ -f "$CKPT_OFF" ] || [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || band="$(_ckpt_band)"
-  # Route may cross 97% while the checkpoint band stays at 95%.
-  local route_possible=""
-  [ -f "$CKPT_OFF" ] || [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || route_possible=1
-  [ -n "$band$mlvl$route_possible" ] || exit 0
-  # Runs on every tool call while a line is crossed: read the two ids without jq when
-  # that is unambiguous, else fall back to jq. Only the part before the tool payload is
-  # searched (a tool's own input or output can carry "session_id"/"agent_id" keys), and
-  # any "agent_id" after it (where the top-level one may sit) means jq decides.
-  sid=""; aid=""
-  local pre rest re_s='"session_id"[[:space:]]*:[[:space:]]*"([A-Za-z0-9_-]+)"' re_a='"agent_id"[[:space:]]*:[[:space:]]*"([A-Za-z0-9_-]+)"'
-  pre="${input%%\"tool_input\"*}"; rest="${input#"$pre"}"
-  if [[ $pre =~ $re_s ]] && { sid="${BASH_REMATCH[1]}"; [[ $pre =~ $re_a ]] && aid="${BASH_REMATCH[1]}"
-       [[ $rest != *'"agent_id"'* ]] && { [ -n "$aid" ] || [[ $pre != *'"agent_id"'* ]]; }; }; then
-    :
-  else
-    aid=""
-    IFS=$'\x1f' read -r sid aid <<EOF
-$(printf '%s' "$input" | jq -r '[(.session_id // ""), (.agent_id // "")] | map(tostring | gsub("[^A-Za-z0-9_-]"; "")) | join("\u001f")' 2>/dev/null)
-EOF
-  fi
-  [ -n "$sid" ] || exit 0
-  aid="$(printf '%s' "$aid" | cut -c1-64)"
-  msg=""
-  IFS='|' read -r slot win reset pct lbl when <<EOF
-$band
-EOF
-  case "$slot$reset$pct" in ''|*[!0-9]*) band="";; esac
-  # Once per agent per account and window (a new window or account can nudge again).
-  key="$slot|$win|$reset"; f="$CTX_DIR/$sid${aid:+.$aid}.ckpt"
-  [ -n "$band" ] && [ "$(cat "$f" 2>/dev/null)" = "$key" ] && band=""
-  # Can't record it (unwritable state)? Then stay silent rather than repeat on every call.
-  if [ -n "$band" ] && { mkdir -p "$CTX_DIR" && printf '%s\n' "$key" > "$f"; } 2>/dev/null; then
-    msg="overclaude (limit): account $lbl is at $win $pct%${when:+ (resets $when)}, close to its limit. "
-    if [ -n "$aid" ]; then
-      msg="${msg}You are a subagent: finish the task you are on and return your result now, without starting more work."
-    else
-      msg="${msg}Wrap up: finish the step you are on and collect agent results, then use /checkpoint to save progress (session ID: $sid); do not start a new batch of subagents now. If the limit hits, the account switches and you will be told to continue."
-    fi
-    _auto_log "$(jq -cn --argjson ts "$(date +%s)" --arg s "$sid" --arg a "$aid" --arg w "$win" --argjson p "$pct" \
-      '{ts:($ts|todate), source:"checkpoint", action:"nudged", window:$w, pct:$p, session:$s} + (if $a != "" then {agent:$a} else {} end)')"
-  fi
-  if [ -n "$route_possible" ] && [ -z "$aid" ]; then
-    local rmsg; rmsg="$(_route_note "$sid")"; [ -n "$rmsg" ] && msg="${msg:+$msg }$rmsg"
-  fi
-  # One notice per turn: a limit note goes out alone; the memory note waits (its
-  # throttle unspent) while a more urgent one was injected this turn.
-  if [ -n "$msg" ]; then
-    _notice_rec "$sid" "$aid" limit
-  elif [ -n "$mlvl" ] && ! _notice_drop "$sid" "$aid" memory; then
-    mmsg="$(_mem_note "$sid" "$aid" "$mlvl")"
-    [ -n "$mmsg" ] && { _notice_rec "$sid" "$aid" memory; msg="$mmsg"; }
-  fi
-  [ -n "$msg" ] || exit 0
-  jq -cn --arg m "$msg" '{hookSpecificOutput:{hookEventName:"PostToolUse", additionalContext:$m}}'
-  exit 0
-}
-
 # --- mem: this Mac's memory — show it, clean up what is dead, warn every session ----
 # Several sessions plus their test runs, builds and MCP servers can push a Mac into
 # heavy swapping, and then every session stops responding at once. A LaunchAgent (on
@@ -6533,31 +7285,7 @@ EOF
 # test runners, esbuild, ffmpeg-static, headless browsers), whose stdin pipe/socket has
 # lost its other end (see _mem_procs), older than 10 min, idle (CPU < 1%) and not
 # listening on a port. Anything else is only listed and suggested.
-MEM_CACHE="$STATE_ROOT/cache/mem.json"
-MEM_STATE="$STATE_ROOT/cache/mem.state"
-MEM_LOG="$STATE_ROOT/mem.log"
-MEM_LABEL="com.overclaude.memwatch"
-MEM_OFF="$STATE_ROOT/memwatch.off"
-MEM_CLEAN_OFF="$STATE_ROOT/mem-autoclean.off"
-MEM_GATE_OFF="$STATE_ROOT/mem-gate.off"
-MEM_NUDGE_OFF="$STATE_ROOT/mem-nudge.off"
-MEM_INTERVAL=60
-MEM_FRESH=180      # hooks act on a sample at most this old (seconds)
-MEM_RENOTIFY=900   # while critical, notify again at most this often
-MEM_CALM=300       # memory must stay fine this long before "back to normal" (and a new alert)
-MEM_RENUDGE=1800   # a session is reminded again at most this often at the same level
-
-_mem_num() { # _mem_num <value> <default> — the value if it is a whole number, else the default
-  case "${1:-}" in ''|*[!0-9]*) printf '%s' "$2";; *) printf '%s' "$1";; esac
-}
-
-_mem_log() { # _mem_log <json> — append + keep the last 500 lines
-  mkdir -p "$STATE_ROOT" 2>/dev/null || return 0
-  printf '%s\n' "$1" >> "$MEM_LOG"
-  if [ "$(wc -l < "$MEM_LOG" 2>/dev/null || echo 0)" -gt 600 ]; then
-    tail -n 500 "$MEM_LOG" > "$MEM_LOG.tmp.$$" && mv "$MEM_LOG.tmp.$$" "$MEM_LOG"
-  fi
-}
+# (Its paths and settings, and what the hooks read: at the top, with the hooks.)
 
 # _mem_sys — one JSON object: the system numbers and the level they add up to.
 _mem_sys() {
@@ -6897,8 +7625,6 @@ _mem_notify() { # _mem_notify <message>
   osascript -e "display notification \"$(printf '%s' "$1" | tr -d '"\\' | cut -c1-400)\" with title \"overclaude memory\"" >/dev/null 2>&1 || true
 }
 
-_mem_rank() { case "${1:-}" in critical) echo 2;; warn) echo 1;; *) echo 0;; esac; }
-
 _mem_tick() {
   local notify=1 probe=0 sys level fp=0 snap last_fp cleaned='{"cleaned":[],"freedMB":0}' prev_rank rank now msg notified=false
   while [ $# -gt 0 ]; do
@@ -6996,64 +7722,6 @@ _mem_watch_status() {
     '{loaded: $loaded, plistExists: $exists, turnedOff: $off, autoClean: $clean, agentGate: $gate, sessionNotes: $nudge, plist: $plist, log: $log}'
 }
 
-# _mem_fresh_level — the cached level if the sample is fresh, else nothing. Cheap on
-# the common path: the level sits near the start of the file, so "ok" needs no jq.
-_mem_fresh_level() {
-  local head at lvl
-  [ -f "$MEM_CACHE" ] || return 0
-  head="$(head -c 200 "$MEM_CACHE" 2>/dev/null)"
-  case "$head" in *'"level":"ok"'*) return 0;; esac
-  at="$(printf '%s' "$head" | sed -n 's/^{"at":\([0-9][0-9]*\),.*/\1/p')"
-  at="$(_mem_num "$at" 0)"
-  [ $(( $(date +%s) - at )) -le "$MEM_FRESH" ] || return 0
-  lvl="$(printf '%s' "$head" | sed -n 's/.*"level":"\([a-z]*\)".*/\1/p')"
-  case "$lvl" in warn|critical) printf '%s' "$lvl";; esac
-}
-
-# _mem_note <sid> <aid> <level> — this agent's memory note, or nothing: once per level,
-# again after MEM_RENUDGE. Called from the checkpoint PostToolUse hook (one process
-# per tool call, not two).
-_mem_note() {
-  local sid="$1" aid="$2" lvl="$3" rank f prank pat now line
-  case "$lvl" in warn|critical) :;; *) return 0;; esac
-  rank="$(_mem_rank "$lvl")"; now="$(date +%s)"
-  f="$CTX_DIR/$sid${aid:+.$aid}.mem"
-  { read -r prank pat < "$f"; } 2>/dev/null
-  prank="$(_mem_num "${prank:-}" 0)"; pat="$(_mem_num "${pat:-}" 0)"
-  [ "$rank" -gt "$prank" ] || [ $(( now - pat )) -ge "$MEM_RENUDGE" ] || return 0
-  { mkdir -p "$CTX_DIR" && printf '%s %s\n' "$rank" "$now" > "$f"; } 2>/dev/null || return 0
-  line="$(jq -r '"\(.reasons | join(", ")); \(.sessions | length) Claude session\(if (.sessions | length) == 1 then "" else "s" end) open"' "$MEM_CACHE" 2>/dev/null)"
-  _mem_log "$(jq -cn --argjson ts "$now" --arg s "$sid" --arg a "$aid" --arg l "$lvl" \
-    '{ts: ($ts | todate), action: "nudged", level: $l, session: $s} + (if $a != "" then {agent: $a} else {} end)')"
-  if [ -n "$aid" ]; then
-    printf 'overclaude (memory): this Mac is %s on memory (%s). You are a subagent: finish your task with as few new processes as possible, stop any background process you started, and return your result.' \
-      "$([ "$lvl" = critical ] && echo critically low || echo getting low)" "$line"
-  elif [ "$lvl" = critical ]; then
-    printf 'overclaude (memory): this Mac is critically low on memory (%s); every session on it can freeze. Until it recovers: do not start subagents, workflows, parallel test runs or builds; run tests one file at a time; stop background processes you no longer need; save progress. Tell the user (`swap-guard mem --text` shows what uses the memory).' "$line"
-  else
-    printf 'overclaude (memory): memory on this Mac is getting tight (%s). Keep fan-out small (at most 2 subagents at a time), avoid running test suites or builds in parallel, and stop background processes you no longer need.' "$line"
-  fi
-}
-
-# mem --gate: PreToolUse on Agent|Task|Workflow. At critical, refuse new agents.
-_mem_gate() {
-  local input lvl tool
-  if [ -t 0 ]; then jq -cn --argjson on "$([ -f "$MEM_GATE_OFF" ] && echo false || echo true)" '{agentGate: $on}'; return 0; fi
-  exec 2>/dev/null
-  input="$(cat)" || return 0
-  [ -f "$MEM_GATE_OFF" ] && return 0
-  [ "${OVERCLAUDE_MEM_GATE:-}" = off ] && return 0
-  command -v jq >/dev/null 2>&1 || return 0
-  lvl="$(_mem_fresh_level)"; [ "$lvl" = critical ] || return 0
-  tool="$(printf '%s' "$input" | jq -r '.tool_name // empty' | tr -cd 'A-Za-z0-9_')"; tool="${tool:-subagent}"
-  _mem_log "$(jq -cn --argjson ts "$(date +%s)" --arg t "$tool" '{ts: ($ts | todate), action: "gated", tool: $t}')"
-  # A refusal is never dropped, but it counts as this turn's memory notice.
-  local sid; sid="$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null | tr -cd 'A-Za-z0-9_-')"
-  _notice_rec "$sid" "$(printf '%s' "$input" | jq -r '.agent_id // empty' 2>/dev/null | tr -cd 'A-Za-z0-9_-' | cut -c1-64)" memory
-  jq -cn --arg r "overclaude (memory): this Mac is critically low on memory ($(jq -r '.reasons | join(", ")' "$MEM_CACHE" 2>/dev/null)), so starting a $tool now could freeze every session on it. Do this step yourself, one thing at a time, or wait a few minutes; if it cannot wait, tell the user (swap-guard mem --text shows what uses memory; swap-guard mem gate off turns this gate off)." \
-    '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}'
-}
-
 cmd_mem() {
   local sub="${1:-}" snap text=0 fp=0 a
   case "$sub" in
@@ -7098,115 +7766,6 @@ cmd_mem() {
   exit 0
 }
 
-# --- budget: tell the model when usage crosses a band (UserPromptSubmit hook) ------
-# The model cannot see the account's usage. `budget --hook` injects one plain line of
-# numbers (no advice) when the active account crosses a band
-# (scoped/Fable 75/90/100, week 85/95/100, 5h 90/100) and one when pressure clears.
-# Silent otherwise — at most one note per band change per session.
-_budget_eval() { # prints: key<US>pressure-message<US>cleared-message
-  local seq="$STATE_ROOT/sequence.json" cache="$STATE_ROOT/cache/usage.json"
-  [ -r "$seq" ] || return 1
-  [ -r "$cache" ] || cache=/dev/null
-  jq -rn --slurpfile s "$seq" --slurpfile c "$cache" --argjson now "$(date +%s)" "$JQ_EPOCH"'
-    def band($p; $ts): ([$ts[] | select($p >= .)] | max) // 0;
-    def eff($w): if $w == null then null
-      elif (($w.resets_at // "") | ep) as $r | ($r != null and $r <= $now) then 0
-      else ($w.pct // null) end;
-    def when($w): (($w.resets_at // "") | ep) as $r
-      | if $r == null or $r <= $now then "" else " (resets \($r | strflocaltime("%a %H:%M")))" end;
-    def p0: if . == null then "n/a" else "\(. | floor)%" end;
-    ($s[0] // {}) as $seq | (($c[0] // {}).accounts // {}) as $acc
-    | (($seq.activeAccountNumber // "") | tostring) as $n
-    | def lbl($k): ($seq.accounts[$k] // {}) | (.alias // ((.email // "?") | split("@")[0]));
-      def wins($k): (($acc[$k].lastGood) // {}) as $g
-        | [{name: "5h", w: $g.five_hour, t: [90, 100]},
-           {name: "week", w: $g.seven_day, t: [85, 95, 100]}]
-          + [$g.scoped[]? | {name, w: ., t: [75, 90, 100]}]
-        | map(. + {p: eff(.w)} | . + {b: (if .p == null then 0 else band(.p; .t) end)});
-    if $n == "" then empty else
-    wins($n) as $ws
-    | ($ws | map(select(.b > 0))) as $hot
-    | ($n + "|" + ($ws | map("\(.name)=\(.b)") | join(","))) as $key
-    | ([$seq.accounts | keys[] | select(. != $n)
-        | select(((($acc[.].lastError // "") == "invalid_grant") or (($acc[.].authDeadStrikes // 0) > 0)) | not)
-        | select((($seq.accounts[.].disabled // false) or (($seq.accounts[.].kind // "") == "api_key")) | not)
-        | select($acc[.].lastGood != null)
-        | . as $k | {k: $k, ws: wins($k)}
-        | [.ws[] | select(.name == "5h" or .name == "week" or (.name as $nm | $hot | any(.name == $nm)))] as $rel
-        | select(($rel | length) > 0 and ($rel | all(.p != null)))
-        | . + {worst: ($rel | map(.p) | max)}]
-       | sort_by(.worst) | first) as $alt
-    | (if ($hot | length) == 0 then "" else
-        "overclaude (limit): Account \(lbl($n)): "
-        + ($hot | map("\(.name) \(.p | p0) used\(when(.w))") | join(", ")) + ". "
-        + (if ($hot | any(.b >= 100 and (.name == "5h" or .name == "week")))
-           then "This account is out of quota until the reset: every call will fail. "
-           elif ($hot | any(.b >= 100))
-           then "\($hot | map(select(.b >= 100) | .name) | join("/")) is exhausted: calls on it will fail. "
-           else "" end)
-        + (if $alt != null and $alt.worst < 75
-           then "Account \(lbl($alt.k)) has room (\($alt.ws | map(select(.name == "week" or (.name as $nm | $hot | any(.name == $nm))) | "\(.name) \(.p | p0)") | join(", ")))."
-           else "" end) | sub(" $"; "")
-      end) as $msg
-    | ("overclaude (limit): Budget pressure cleared: account \(lbl($n)) is at "
-       + ($ws | map("\(.name) \(.p | p0)") | join(", ")) + ".") as $clr
-    | [$key, $msg, $clr] | join("\u001f") end' 2>/dev/null
-}
-
-cmd_budget() {
-  local hook=0 input sid line key msg clr f prev
-  for a in "$@"; do [ "$a" = "--hook" ] && hook=1; done
-  command -v jq >/dev/null 2>&1 || exit 0
-  if [ "$hook" -eq 0 ]; then
-    line="$(_budget_eval)" || { printf '%s\n' '{"error":"no-sequence"}'; exit 1; }
-    IFS=$'\x1f' read -r key msg clr <<EOF
-$line
-EOF
-    jq -cn --arg k "$key" --arg m "$msg" '{key:$k, pressure:($m != ""), message:(if $m == "" then null else $m end)}'
-    exit 0
-  fi
-  exec 2>/dev/null
-  input="$(cat)" || input=""
-  # A token job (swap-guard token run) bills another account: these numbers aren't its.
-  [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || exit 0
-  sid="$(printf '%s' "$input" | jq -r '.session_id // empty' | tr -cd 'A-Za-z0-9_-')"
-  [ -n "$sid" ] || exit 0
-  _notice_turn "$sid"   # a prompt starts a new turn (one notice per turn)
-  # The account changed since this session's last prompt (instant swap elsewhere,
-  # /swap, auto-swap, cswap switch): tell it which of its artifacts stay behind.
-  local acct now_slot now_email prev_slot af
-  acct="$(_active_account_json)"; now_slot="$(printf '%s' "$acct" | jq -r '.slot // empty')"
-  now_email="$(printf '%s' "$acct" | jq -r '.email // empty')"
-  af="$CTX_DIR/$sid.acct"; prev_slot="$(cat "$af" 2>/dev/null)"
-  if [ -n "$now_slot" ]; then
-    if [ -n "$prev_slot" ] && [ "$prev_slot" != "$now_slot" ]; then
-      _art_switch_note "$sid" "$(_label_for "$prev_slot")" "$(_label_for "$now_slot")" "$now_email"
-    fi
-    # Rewritten every prompt: the 7-day pruning must not forget a long-lived session.
-    mkdir -p "$CTX_DIR" && printf '%s\n' "$now_slot" > "$af"
-  fi
-  local aid rmsg
-  aid="$(printf '%s' "$input" | jq -r '.agent_id // empty')"
-  if [ -z "$aid" ]; then rmsg="$(_route_note "$sid")"; [ -n "$rmsg" ] && _notice_ok "$sid" "" limit && printf '%s\n' "$rmsg"; fi
-  line="$(_budget_eval)" || exit 0
-  [ -n "$line" ] || exit 0
-  IFS=$'\x1f' read -r key msg clr <<EOF
-$line
-EOF
-  f="$CTX_DIR/$sid.budget"
-  # Per-session state for sessions long gone is pruned as we go.
-  find "$CTX_DIR" -maxdepth 1 \( -name '*.budget' -o -name '*.rlwake' -o -name '*.retry' -o -name '*.loop' -o -name '*.acct' -o -name '*.ckpt' -o -name '*.mem' -o -name '*.notice' \) -mtime +7 -delete 2>/dev/null
-  prev="$(cat "$f" 2>/dev/null)"
-  [ "$key" = "$prev" ] && exit 0
-  if [ -n "$msg" ]; then
-    _notice_ok "$sid" "" limit; printf '%s\n' "$msg"
-  elif [ -n "$prev" ] && printf '%s' "$prev" | grep -q '=[1-9]'; then
-    _notice_ok "$sid" "" limit; printf '%s\n' "$clr"
-  fi
-  mkdir -p "$CTX_DIR" && printf '%s\n' "$key" > "$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"
-  exit 0
-}
-
 # --- artifact copies: copy-on-write clones (B3) ----------------------------------
 # On APFS `cp -c` makes a clone: identical content shares disk blocks, but each copy is
 # its own file, so editing one (e.g. before republishing) never changes another. Other
@@ -7223,20 +7782,7 @@ _store_copy() { # _store_copy <src> <dst>
 # at publish time — artifacts are owned server-side by the publishing account). The
 # latest page source is copied to a durable dir, since sources usually live in a
 # session scratchpad that disappears.
-ART_INDEX_DIR="$STATE_ROOT/artifacts"
-ART_INDEX="$ART_INDEX_DIR/index.jsonl"
-ART_SRC_MAX=16777216  # registry keeps page sources up to 16 MB (the artifact page limit)
-
-_active_account_json() { # {slot, email, alias} of the active account (sequence.json, ~/.claude.json fallback)
-  local slot
-  slot="$(jq -r '(.activeAccountNumber // empty) | tostring' "$STATE_ROOT/sequence.json" 2>/dev/null)"
-  if [ -n "$slot" ]; then
-    jq -c --arg n "$slot" '{slot: $n, email: (.accounts[$n].email // null), alias: (.accounts[$n].alias // null)}' \
-      "$STATE_ROOT/sequence.json" 2>/dev/null && return 0
-  fi
-  jq -c '{slot: null, email: (.oauthAccount.emailAddress // null), alias: null}' "$HOME/.claude.json" 2>/dev/null ||
-    printf '%s\n' '{"slot":null,"email":null,"alias":null}'
-}
+# (ART_INDEX, _active_account_json, _art_catalog and the switch note: at the top, with the hooks.)
 
 cmd_artifact_log() {
   local input rec aid src dst size
@@ -7275,72 +7821,6 @@ cmd_artifact_log() {
   fi
   printf '%s\n' "$rec" >> "$ART_INDEX"
   exit 0
-}
-
-# _art_catalog — the index folded to one entry per artifact (latest publish wins),
-# with first-seen time, owner, saved source, and republish links in both directions.
-_art_catalog() {
-  [ -s "$ART_INDEX" ] || { printf '[]\n'; return 0; }
-  # A torn line (hook killed mid-write) must not hide every other record.
-  jq -R 'fromjson? // empty' "$ART_INDEX" 2>/dev/null | jq -sc '
-    (map(select(.kind == "link"))) as $links
-    | map(select(.kind == "publish" and (.artifact_id // "") != ""))
-    | group_by(.artifact_id)
-    | map((sort_by(.ts)) as $g | ($g | first) as $c
-          | ($g | last) + {firstSeen: $c.ts, publishes: ($g | length),
-              account: $c.account, slot: $c.slot, alias: $c.alias, inferred: ($c.inferred // false),
-              lastPublishedBy: (($g | last) | .alias // .account),
-              saved: ([$g[] | .saved // empty] | last // null)})
-    # Links name artifacts by URL slug or by id: tool responses carry a UUID
-    # artifact_id while URLs end in a short slug, so match either and report URLs.
-    | map(. + {slug: ((.url // "") | sub(".*/artifact/"; "") | sub("[?#].*"; ""))})
-    | (reduce .[] as $e ({}; . + {($e.artifact_id): $e.url, ($e.slug): $e.url})) as $urlOf
-    | map(. as $e
-          | . + {republishedAs: ([$links[] | select(.from == $e.artifact_id or .from == $e.slug) | .to] | last
-                                 | if . == null then null else ($urlOf[.] // .) end),
-                 republishOf: ([$links[] | select(.to == $e.artifact_id or .to == $e.slug) | .from] | last
-                                 | if . == null then null else ($urlOf[.] // .) end)}
-          | del(.slug))
-    | sort_by(-.ts)' 2>/dev/null || printf '[]\n'
-}
-
-# --- carry: this session's artifacts after an account change (copy when needed) -----
-# An artifact belongs to the account that published it: after a switch the session
-# can't update it in place. Nothing is copied up front (most artifacts are scratch
-# work): the session is told which of ITS artifacts belong to the old account, and
-# only when it needs to change one again does it publish that as a new artifact on
-# the account it is on now, from the saved source, and link old → new. Artifacts from
-# other sessions are never touched.
-_art_session_foreign() { # _art_session_foreign <sid> <active email> — JSON array to carry
-  local sid="$1" me ids
-  me="$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]')"
-  [ -n "$sid" ] && [ -s "$ART_INDEX" ] || { echo '[]'; return 0; }
-  ids="$(jq -R 'fromjson? // empty' "$ART_INDEX" 2>/dev/null |
-    jq -sc --arg s "$sid" '[.[] | select(.kind == "publish" and .sessionId == $s) | .artifact_id] | unique' 2>/dev/null)"
-  [ -n "$ids" ] || ids='[]'
-  # Most sessions published nothing: skip the catalog (it folds the whole index).
-  [ "$ids" = '[]' ] && { echo '[]'; return 0; }
-  _art_catalog | jq -c --argjson ids "$ids" --arg me "$me" \
-    --argjson acc "$(jq -c '[.accounts // {} | to_entries[] | {key: ((.value.email // "") | ascii_downcase), value: (.value.alias // null)}] | from_entries' "$STATE_ROOT/sequence.json" 2>/dev/null || echo '{}')" '
-    [ .[] | select(.artifact_id as $a | $ids | index($a) != null)
-      # An owner the backfill could not infer is not "another account".
-      | select((.account | type) == "string" and $me != "" and ((.account | ascii_downcase) != $me))
-      | select(.republishedAs == null)
-      | {url, title: (.title // null), saved: (.saved // null), path: (.path // null),
-         owner: ($acc[(.account | ascii_downcase)] // .alias // .account)} ]' 2>/dev/null || echo '[]'
-}
-
-_art_switch_note() { # _art_switch_note <sid> <from label> <to label> <to email> — the note, or nothing (rc 1)
-  local list n shown owners
-  list="$(_art_session_foreign "$1" "$4")"
-  n="$(printf '%s' "$list" | jq 'length' 2>/dev/null)"
-  [ "${n:-0}" -gt 0 ] 2>/dev/null || return 1
-  shown="$(printf '%s' "$list" | jq -r '[.[:6][] | "\(.title // "untitled" | gsub("[\u0000-\u001f\u007f\u2028\u2029]"; "")) (\(.url))"] | join("; ")')"
-  [ "$n" -gt 6 ] && shown="$shown; and $(( n - 6 )) more"
-  # Usually the account just left; with 3+ accounts some may belong to another one.
-  owners="$(printf '%s' "$list" | jq -r '[.[].owner | tostring | gsub("[\u0000-\u001f\u007f\u2028\u2029]"; "")] | unique | join(", ")')"
-  printf 'overclaude: this session moved from %s to %s. %s artifact(s) this session published belong to %s and cannot be updated from %s: %s. Do not copy them now. Only if you need to change one of them again: run `swap-guard artifacts carry` (it lists each with its saved source), publish that source as a NEW artifact on %s, then run `swap-guard artifacts link <old-url> <new-url>` and give the user the new link. Never publish to the old URL.\n' \
-    "$2" "$3" "$n" "${owners:-$2}" "$3" "$shown" "$3"
 }
 
 _art_carry() { # [--session <id>] — this session's artifacts owned by another account, with sources
@@ -7826,354 +8306,6 @@ _codex_primary_name() {
   printf '%s' "$n"
 }
 
-# --- codex: the sibling CLI (overcodex) as another place to keep working -----------
-# Codex accounts are separate CODEX_HOMEs: ~/.codex (primary) and, with overcodex's
-# codex-swap, ~/.codex-accounts/<name>; ~/.codex-accounts/.active names the one new
-# `codex` runs use. Codex records its own rate limits in every session log
-# (event_msg/token_count .payload.rate_limits). Usage is asked live from Codex's server
-# first, as the Claude lines are, and read from those logs only when that fails.
-CODEX_ACCOUNTS="$HOME/.codex-accounts"
-
-_codex_active_home() { # the CODEX_HOME a new `codex` would use
-  # Resolved from codex-swap's marker exactly as overcodex's codex() wrapper does. An
-  # inherited $CODEX_HOME is ignored: overcodex <0.3 exported it into the shell, so after
-  # a `codex-swap use` it can name the previous account. OVERCLAUDE_CODEX_HOME overrides.
-  local a
-  if [ -n "${OVERCLAUDE_CODEX_HOME:-}" ]; then printf '%s\n' "$OVERCLAUDE_CODEX_HOME"; return 0; fi
-  a="$(head -n 1 "$CODEX_ACCOUNTS/.active" 2>/dev/null | tr -d '[:space:]')"
-  case "$a" in *[!A-Za-z0-9_-]*) a="";; esac
-  if [ -n "$a" ] && [ "$a" != primary ] && [ -d "$CODEX_ACCOUNTS/$a" ]; then
-    printf '%s\n' "$CODEX_ACCOUNTS/$a"
-  else
-    printf '%s\n' "$HOME/.codex"
-  fi
-}
-
-_codex_homes() { # name<TAB>home for every Codex home on this machine
-  [ -d "$HOME/.codex" ] && printf 'primary\t%s\n' "$HOME/.codex"
-  local d
-  for d in "$CODEX_ACCOUNTS"/*/; do
-    [ -d "$d" ] || continue
-    d="${d%/}"; printf '%s\t%s\n' "${d##*/}" "$d"
-  done
-}
-
-# _codex_live_one <home> — the home's rate limits straight from Codex's server, the way
-# the Claude lines get theirs: `codex app-server`, then account/rateLimits/read (no
-# thread, no model turn), 8 s budget and a hard 10 s ceiling; the app-server is killed
-# (TERM, then KILL) every time. Prints one JSON object with at least one window, or
-# nothing — then the session logs are used.
-# OVERCLAUDE_CODEX_LIVE=off skips it (then only the session logs are read).
-_codex_live_one() {
-  local home="$1"
-  [ "${OVERCLAUDE_CODEX_LIVE:-on}" != off ] && command -v codex >/dev/null 2>&1 && [ -d "$home" ] || return 0
-  CODEX_HOME="$home" python3 - <<'PYCODE' 2>/dev/null
-import json, os, select, signal, subprocess, sys, time
-signal.signal(signal.SIGALRM, lambda *a: (_ for _ in ()).throw(TimeoutError()))
-signal.alarm(10)  # hard ceiling, whatever Codex does
-deadline = time.time() + 8
-p = None
-def stop():
-    if p is None: return
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try: os.killpg(p.pid, sig)
-        except OSError: return
-        try: p.wait(1); return
-        except Exception: pass
-buf = b''
-def recv(i):
-    # Own buffer over os.read: select() can't see lines a buffered reader already holds.
-    global buf
-    fd = p.stdout.fileno()
-    while True:
-        while b'\n' in buf:
-            line, buf = buf.split(b'\n', 1)
-            try: m = json.loads(line)
-            except ValueError: continue
-            if isinstance(m, dict) and m.get('id') == i: return m
-        left = deadline - time.time()
-        if left <= 0: return None
-        r, _, _ = select.select([fd], [], [], left)
-        if not r: return None
-        chunk = os.read(fd, 65536)
-        if not chunk or len(buf) > 4 * 1024 * 1024: return None
-        buf += chunk
-def send(m):
-    p.stdin.write((json.dumps(m) + '\n').encode()); p.stdin.flush()
-try:
-    p = subprocess.Popen(['codex', 'app-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
-    send({'id': 1, 'method': 'initialize', 'params': {'clientInfo': {'name': 'overclaude-usage', 'version': '1'}}})
-    if (recv(1) or {}).get('result'):
-        send({'method': 'initialized'})
-        send({'id': 2, 'method': 'account/rateLimits/read'})
-        result = (recv(2) or {}).get('result') or {}
-        rl = result.get('rateLimits')
-        if isinstance(rl, dict) and (rl.get('primary') or rl.get('secondary')):
-            # Tag live snapshots with the same opaque identity as scoped rollouts.
-            # Only the hash leaves this process.
-            try:
-                import base64, hashlib, stat
-                fd = os.open(os.path.join(os.environ["CODEX_HOME"], "auth.json"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                with os.fdopen(fd, "rb") as f:
-                    meta = os.fstat(f.fileno())
-                    if not stat.S_ISREG(meta.st_mode) or meta.st_size > 1048576:
-                        raise ValueError("unavailable")
-                    auth = json.loads(f.read(1048577))["tokens"]
-                if result.get("accountId") not in (None, auth["account_id"]):
-                    raise ValueError("account changed")
-                seg = auth["id_token"].split(".")[1]
-                claims = json.loads(base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4)))
-                ids = [auth["account_id"], claims["https://api.openai.com/auth"]["chatgpt_user_id"]]
-                if all(isinstance(x, str) and x for x in ids):
-                    rl["historyIdentity"] = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
-            except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
-                pass
-            print(json.dumps(rl))
-except BaseException:
-    pass
-finally:
-    signal.alarm(0)
-    stop()
-PYCODE
-}
-
-# _codex_usage_one <name> <home> — JSON for one home's rate limits, or nothing: live from
-# Codex's server when it answers (source "live"), else the newest session log ("log").
-_codex_usage_one() {
-  local name="$1" home="$2" f line mt live
-  live="$(_codex_live_one "$home")"
-  if [ -n "$live" ]; then
-    printf '%s' "$live" | jq -c --arg n "$name" --arg h "$home" --argjson now "$(date +%s)" \
-      --arg active "$(_codex_active_home)" '
-      def win($w; $id): if $w == null then null
-        else {id:$id, pct: ($w.usedPercent // null), windowMinutes: ($w.windowDurationMins // null), resetsAt: ($w.resetsAt // null),
-              label: (($w.windowDurationMins // 0) as $m | if $m == 300 then "5h" elif $m == 10080 then "week"
-                      elif $m >= 1440 then "\($m / 1440 | floor)d" elif $m > 0 then "\($m / 60 | floor)h" else "?" end)} end;
-      {name: $n, home: $h, active: ($h == $active), plan: (.planType // null), asOf: $now, source: "live", identity: .historyIdentity,
-       limitReached: (.rateLimitReachedType // null),
-       windows: ([win(.primary; "primary"), win(.secondary; "secondary")] | map(select(. != null)))}' 2>/dev/null && return 0
-  fi
-  [ -d "$home/sessions" ] || return 0
-  # Newest session log that actually carries rate limits: a just-started session has
-  # none yet, and one that hit the limit early may log rate_limits: null.
-  line=""
-  while IFS= read -r f; do
-    line="$(tail -n 400 "$f" 2>/dev/null | /usr/bin/grep '"rate_limits":{' | tail -n 1)"
-    [ -n "$line" ] && break
-  done <<EOF
-$(find "$home/sessions" -name 'rollout-*.jsonl' -type f -mtime -8 -exec stat -f '%m %N' {} + 2>/dev/null |
-    sort -rn | head -n 20 | cut -d' ' -f2-)
-EOF
-  [ -n "$line" ] || return 0
-  mt="$(stat -f %m "$f" 2>/dev/null || echo 0)"
-  printf '%s' "$line" | jq -c --arg n "$name" --arg h "$home" --argjson mt "$mt" \
-    --arg active "$(_codex_active_home)" "$JQ_EPOCH"'
-    (.payload.rate_limits // .rate_limits // empty) as $rl
-    | def win($w; $id): if $w == null then null
-        else {id:$id, pct: ($w.used_percent // null), windowMinutes: ($w.window_minutes // null), resetsAt: ($w.resets_at // null),
-              label: (($w.window_minutes // 0) as $m | if $m == 300 then "5h" elif $m == 10080 then "week"
-                      elif $m >= 1440 then "\($m / 1440 | floor)d" elif $m > 0 then "\($m / 60 | floor)h" else "?" end)} end;
-    {name: $n, home: $h, active: ($h == $active), plan: ($rl.plan_type // null), asOf: ((.timestamp // "") | ep), source: "log",
-     limitReached: ($rl.rate_limit_reached_type // null),
-     windows: ([win($rl.primary; "primary"), win($rl.secondary; "secondary")] | map(select(. != null)))}' 2>/dev/null
-}
-
-cmd_codex_ready() { # Unknown limits are reported explicitly; known exhaustion blocks readiness.
-  local home cli=false login=false hook=false limit=null u known=false fresh=false now pf pend=null reached=null
-  home="$(_codex_active_home)"; now="$(date +%s)"
-  if command -v codex >/dev/null 2>&1; then
-    cli=true
-    CODEX_HOME="$home" codex login status >/dev/null 2>&1 && login=true
-  fi
-  [ -f "$home/hooks/overcodex-handoff-inject.sh" ] && hook=true
-  u="$(_codex_usage_one "x" "$home")"
-  if [ -n "$u" ]; then
-    reached="$(printf '%s' "$u" | jq -c '.limitReached // null')"
-    known="$(printf '%s' "$u" | jq -r --argjson now "$now" '(.windows | length > 0) and ([.windows[] | select((.pct | type) != "number" or .pct < 0 or .pct > 100 or (.resetsAt | type) != "number" or .resetsAt <= $now)] | length == 0)')"
-    fresh="$(printf '%s' "$u" | jq -r --argjson now "$now" '(.asOf | type) == "number" and .asOf <= $now and .asOf >= ($now - 300)')"
-    limit="$(printf '%s' "$u" | jq -c --argjson now "$now" '
-      ([.windows[] | select(((.resetsAt | type) != "number" or .resetsAt > $now) and (.pct | type) == "number" and .pct >= 100)] | first) //
-      (.limitReached as $reached |
-       if $reached == null or $reached == "" then null
-       elif $reached == "primary" or $reached == "secondary" then
-         ([.windows[] | select(.id == $reached)] | first) as $w |
-         if $w == null or ($w.resetsAt | type) != "number" or $w.resetsAt > $now then {label:"reported"} else null end
-       else null end)')"
-  fi
-  pf="$home/overcodex/handoff-pending-$(hash_cwd "$PWD").md"
-  # Open without following links or blocking on FIFOs; inspect only a bounded header.
-  pend="$(python3 - "$pf" "$PWD" "$now" <<'PYCODE'
-import errno, json, os, re, stat, sys
-path, cwd, now = sys.argv[1], sys.argv[2], int(sys.argv[3])
-try:
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            result = {"path": path, "unsafe": True}
-        else:
-            header = os.read(fd, 16001).split(b"\n", 1)[0].rstrip(b"\r").decode("utf-8", "replace")
-            match = re.fullmatch(r'<!-- handoff cwd="(.*)" created="([0-9]+)" -->', header)
-            created = int(match.group(2)) if match and match.group(1) == cwd else info.st_mtime
-            result = {"path": path, "ageSec": now - int(created)}
-    finally:
-        os.close(fd)
-except OSError as exc:
-    result = None if exc.errno == errno.ENOENT else {"path": path, "unsafe": True}
-print(json.dumps(result))
-PYCODE
-)"; [ -n "$pend" ] || pend='{"unsafe":true}'
-  jq -cn --arg home "$home" --argjson cli "$cli" --argjson login "$login" --argjson hook "$hook" --argjson limit "${limit:-null}" \
-    --argjson known "$known" --argjson fresh "$fresh" --argjson pend "$pend" --argjson reached "${reached:-null}" '
-    {home:$home, codexCli:$cli, loggedIn:$login, overcodexHook:$hook, exhausted:$limit, limitsKnown:$known, limitsFresh:$fresh, limitReached:($reached // null), pending:$pend,
-     ready:($cli and $login and $hook and $limit == null and (($pend.unsafe // false) | not)), continuationReady:($cli and $login and $limit == null and (($pend.unsafe // false) | not)),
-     detail:(if ($cli | not) then "Codex CLI not installed (npm i -g @openai/codex)"
-       elif ($login | not) then "Codex login status failed for this home"
-       elif ($hook | not) then "overcodex is not installed in this Codex home, so nothing would load the package: pipx install overcodex && overcodex install"
-       elif ($pend.unsafe // false) then "pending Codex handoff cannot be safely inspected"
-       elif $limit != null then "this Codex account is at its \($limit.label) limit"
-       elif ($known | not) then "limits unknown" else "ok" end)}'
-}
-
-# Request a normal cswap list when any subscription observation is nearing expiry.
-# cswap itself owns poll plans, backoff, and credentials; never force a fetch.
-_usage_refresh_async() {
-  [ -z "${SWAP_NO_REFRESH:-}" ] || return 0
-  command -v cswap >/dev/null 2>&1 || return 0
-  local seq="${SWAP_SEQ_JSON:-$STATE_ROOT/sequence.json}" cache="${SWAP_USAGE_JSON:-$STATE_ROOT/cache/usage.json}"
-  local now due lock stamp last
-  [ -r "$seq" ] || return 0
-  now="$(date +%s)"
-  due="$(jq -n --slurpfile s "$seq" --slurpfile c "$cache" --argjson now "$now" "$JQ_EPOCH"'
-    any(($s[0].accounts // {} | to_entries[]);
-      select(.value.disabled != true and .value.kind != "api_key") |
-      .key as $n | .value as $account | ($c[0].accounts[$n] // {}) as $r | ($r.lastGood.seven_day // {}) as $w |
-      (($account.email != null and $r.email != null and $account.email != $r.email)
-       or (($account.organizationUuid // "") != ($r.organizationUuid // ""))
-       or ($r.fetchedAt | type) != "number" or $r.fetchedAt > $now or $r.fetchedAt <= ($now - 150)
-       or ($w.pct | type) != "number" or $w.pct < 0 or $w.pct > 100
-       or (($w.resets_at | ep) as $reset | $reset == null or $reset <= $now)))' 2>/dev/null)" || due=true
-  [ "$due" = true ] || return 0
-  lock="$STATE_ROOT/cache/.usage-refresh.flock"; stamp="$STATE_ROOT/cache/.usage-refresh.at"
-  mkdir -p "$STATE_ROOT/cache" 2>/dev/null || return 0
-  # The stamp is a cheap fast path; the worker rechecks it under an OS lock.
-  last="$(cat "$stamp" 2>/dev/null)"; case "$last" in ''|*[!0-9]*) last=0;; esac
-  [ "$last" -gt 0 ] && [ $((now - last)) -lt 20 ] && return 0
-  python3 -c '
-import fcntl, os, signal, subprocess, sys, time
-lock, stamp = sys.argv[1:]
-with open(lock, "a") as handle:
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        sys.exit(0)
-    try:
-        with open(stamp) as f:
-            last = float(f.read().strip())
-    except (OSError, ValueError):
-        last = 0
-    if time.time() - last < 20:
-        sys.exit(0)
-    with open(stamp, "w") as f:
-        f.write(str(int(time.time())))
-    def terminate(_signum, _frame):
-        raise SystemExit(1)
-    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-    for sig in signals:
-        signal.signal(sig, terminate)
-    child = None
-    try:
-        # Do not lose a termination signal between spawning and recording the child.
-        oldmask = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
-        try:
-            child = subprocess.Popen(["cswap", "list", "--json"], stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                     start_new_session=True,
-                                     preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, oldmask))
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, oldmask)
-        child.wait(timeout=120)
-    except BaseException:
-        # Keep the lock through cleanup, even if the leader exits before a child.
-        for sig in signals:
-            signal.signal(sig, signal.SIG_IGN)
-        if child is not None:
-            try:
-                os.killpg(child.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                child.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                pass
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            child.wait()
-        raise
-' "$lock" "$stamp" </dev/null >/dev/null 2>&1 &
-  return 0
-}
-
-cmd_codex_route() { # Strictly read-only; distinguish fresh from bounded scheduled evidence.
-  local seq="$STATE_ROOT/sequence.json" cache="$STATE_ROOT/cache/usage.json" accounts ready active eligible
-  accounts="$(jq -cn --slurpfile s "$seq" --slurpfile c "$cache" --argjson now "$(date +%s)" "$JQ_EPOCH"'
-    [($s[0].accounts // {} | to_entries[]) | select((.value.disabled != true) and (.value.kind != "api_key")) |
-      .key as $n | .value as $account | ($c[0].accounts[$n] // {}) as $row | ($row.lastGood.seven_day // {}) as $w |
-      ($w.resets_at | ep) as $reset |
-      (($row.fetchedAt | type) == "number" and $row.fetchedAt <= $now and $row.fetchedAt >= ($now - 180)) as $fresh |
-      (($row.fetchedAt | type) == "number" and $row.fetchedAt <= $now and $row.fetchedAt >= ($now - 660)
-       and $row.lastError == null and ($row.consecutiveFailures // 0) == 0
-       and ($row.nextPollAt | type) == "number" and $row.nextPollAt > $now) as $scheduled |
-      (($account.email == null or $row.email == null or $account.email == $row.email)
-       and (($account.organizationUuid // "") == ($row.organizationUuid // ""))
-       and ($w.pct | type) == "number" and $w.pct >= 0 and $w.pct <= 100 and $reset != null and $reset > $now) as $valid |
-      {slot:$n, pct:$w.pct, reset:$reset, fresh:($fresh and $valid),
-       freshnessReason:(if ($valid | not) then "unknown" elif $fresh then "fresh" elif $scheduled then "scheduled" else "unknown" end),
-       known:($valid and ($fresh or $scheduled))}]' 2>/dev/null)" || accounts='[]'
-  active="$(jq -r '.activeAccountNumber // empty | tostring' "$seq" 2>/dev/null)"
-  eligible="$(printf '%s' "$accounts" | jq -r 'length >= 2 and all(.[]; .known and .pct >= 97)')"
-  ready='{}'
-  if [ "$eligible" = true ]; then ready="$(cmd_codex_ready 2>/dev/null)"; [ -n "$ready" ] || ready='{}'; fi
-  jq -cn --argjson accounts "$accounts" --argjson codex "$ready" --arg active "$active" '
-    ($accounts | length >= 2 and all(.[]; .known and .pct >= 97)) as $eligible |
-    {route:(if $eligible and $codex.continuationReady and ($codex.pending == null or $codex.pending.ageSec >= 600) then "codex" else "claude" end),
-     eligible:$eligible, active:$active, accounts:$accounts, alternatives:[$accounts[] | select(.slot != $active and .known and .pct < 97)], codex:$codex}'
-}
-
-_route_note() { # shared per-session dedup across both hooks, independent of budget bands
-  local sid="$1" decision route key f now last resets
-  # Hooks never wait on a live Codex call: the route check reads the logs only.
-  decision="$(OVERCLAUDE_CODEX_LIVE=off cmd_codex_route 2>/dev/null)"
-  if printf '%s' "$decision" | jq -e '(.accounts | length == 0) or any(.accounts[]; (.fresh | not))' >/dev/null 2>&1; then _usage_refresh_async; fi
-  route="$(printf '%s' "$decision" | jq -r '.route // "claude"')"
-  if [ "$route" = codex ]; then
-    key=codex
-  elif printf '%s' "$decision" | jq -e '(.active as $a | any(.accounts[]; .slot == $a and .known and .pct >= 97)) and (.alternatives | length > 0)' >/dev/null 2>&1; then
-    key="claude-$(printf '%s' "$decision" | jq -r '.active')"
-  else
-    return 0
-  fi
-  resets="$(printf '%s' "$decision" | jq -r '[.accounts[].reset // 0] | join("-")')"
-  f="$CTX_DIR/$sid.codex-route-$key-$resets"; now="$(date +%s)"
-  last="$(cat "$f" 2>/dev/null)"; case "$last" in ''|*[!0-9]*) last=0;; esac
-  [ "$last" -gt 0 ] && [ $((now - last)) -lt 300 ] && return 0
-  mkdir -p "$CTX_DIR" && printf '%s\n' "$now" > "$f" 2>/dev/null || return 0
-  if [ "$key" = codex ]; then
-    printf '%s' 'overclaude (limit): automatic Claude-first policy authorizes /handoff codex auto. Finish the current step and collect agent results first, then package the handoff and invoke overclaude-codex-continue. Respect pending packages and permission checks.'
-  elif _auto_on; then
-    printf '%s' 'overclaude (limit): this Claude account is at 97% weekly usage and another has room. Finish the current step and collect agent results, then run swap-guard auto tick --threshold 97 to request the guarded account switch; respect its busy and preflight verdicts.'
-  else
-    # Auto-swap is off: switching is the user's call (the swap skill's consent gate).
-    local alt
-    alt="$(printf '%s' "$decision" | jq -r '[.alternatives[]] | sort_by(.pct) | .[0].slot // empty')"
-    alt="$(_label_for "$alt")"
-    printf 'overclaude (limit): this Claude account is at 97%% weekly usage and %s has room. Auto-swap is off, so do not switch accounts yourself: at the next natural pause tell the user once and offer /swap %s; if they decline, drop it.' "$alt" "$alt"
-  fi
-}
-
 # cmd_codex_review — a second opinion from another model family:
 # `codex exec` in a READ-ONLY sandbox, ephemeral (no session file), on the active
 # Codex account, with a hard timeout. Prompt = args, plus stdin with --stdin (e.g. a
@@ -8328,28 +8460,7 @@ cmd_route_guard() { exit 0; }
 # as {"<slot>": <usd-per-month>}.
 SPEND_DIR="$STATE_ROOT/cache/spend"
 SPEND_PRICES_AS_OF="2026-12-03"
-# USD per million tokens as "in out cw5 cw1h cr" for a model (awk function; shared by
-# spend and insights, and sent to other Macs inside the insights collector).
-SPEND_PRICE_AWK='
-    function price(m, sp, tot,   r) {
-      # returns "in out cw5 cw1h cr" USD per MTok
-      if (m ~ /(fable|mythos)-5-2([^0-9]|$)/) r = (sp == "fast") ? "16 80 20 32 0.40" : "8 40 10 16 0.20"
-      else if (m ~ /(fable|mythos)-5-1/)   r = "10 50 12.5 20 0.25"
-      else if (m ~ /(fable|mythos)-5/)     r = "10 50 12.5 20 1.00"
-      else if (m ~ /opus-5-5/)             r = (sp == "fast") ? "8 40 10 16 0.40" : "4 20 5 8 0.20"
-      else if (m ~ /opus-5/)               r = (sp == "fast") ? "10 50 12.5 20 1.00" : "5 25 6.25 10 0.50"
-      else if (m ~ /opus-4-(5|6|7|8)/)     r = (sp == "fast") ? "10 50 12.5 20 1.00" : "5 25 6.25 10 0.50"
-      else if (m ~ /opus-4/)               r = "15 75 18.75 30 1.50"
-      else if (m ~ /sonnet-5-5/)           r = "2 10 2.5 4 0.10"
-      else if (m ~ /sonnet-5/)             r = "2 10 2.5 4 0.20"
-      else if (m ~ /sonnet-4/)             r = "3 15 3.75 6 0.30"
-      else if (m ~ /haiku-5-5/)            r = (tot > 100000) ? "0.50 2.50 0.625 1.00 0.05" : "0.10 0.50 0.125 0.20 0.01"
-      else if (m ~ /haiku-4-5/)            r = "1 5 1.25 2 0.10"
-      else if (m ~ /haiku-3-5|3-5-haiku/)  r = "0.80 4 1 1.6 0.08"
-      else r = ""
-      return r
-    }
-'
+# (The prices themselves, SPEND_PRICE_AWK: at the top, with the hooks.)
 
 _spend_extract() { # _spend_extract <transcript> — TSV rows: id ts model in cw5 cw1h cr out speed session
   # Line by line, so one torn/partial line (a live session mid-write) is skipped
@@ -8502,6 +8613,19 @@ cmd_spend() {
   fi
 }
 
+# handoff-offer: whether ctx-watch (UserPromptSubmit) offers /handoff once at 85% of the
+# auto-compact window. Off by default (owner, 2026-12-22): a session compacts and goes on.
+cmd_handoff_offer() {
+  local f="$STATE_ROOT/handoff-offer.on"
+  case "${1:-status}" in
+    on)  mkdir -p "$STATE_ROOT" && touch "$f";;
+    off) rm -f "$f";;
+    status) :;;
+    *) echo "usage: swap-guard handoff-offer on|off|status" >&2; exit 2;;
+  esac
+  jq -cn --argjson on "$([ -f "$f" ] && echo true || echo false)" '{handoffOffer:$on}'
+}
+
 cmd_schedule_kill() {
   echo "phase-2 feature not enabled" >&2
   exit 1
@@ -8546,6 +8670,7 @@ main() {
     ratelimit)     cmd_ratelimit "$@";;
     server-retry)  cmd_server_retry "$@";;
     loop-guard)    cmd_loop_guard "$@";;
+    handoff-offer) cmd_handoff_offer "$@";;
     burn-guard)    cmd_burn_guard "$@";;
     checkpoint)    cmd_checkpoint "$@";;
     budget)        cmd_budget "$@";;

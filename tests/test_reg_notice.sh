@@ -4,7 +4,8 @@
 # prompt) a less urgent notice is dropped once a more urgent one was injected:
 # limit > memory > context > cost > loop. A dropped notice keeps its throttle unspent,
 # so it comes on a later turn; same-topic notices keep their own throttles.
-# Since 1.20.0 the burn guard sends no context note; ctx-watch makes one offer, at 85%.
+# Since 1.20.0 the burn guard sends no context note; ctx-watch makes one offer, at 85%,
+# and since 1.20.1 only where `swap-guard handoff-offer on` was run.
 . "$(dirname "$0")/lib.sh"
 REPO="${OC_REPO:-$REPO}"; SG="$REPO/bin/swap-guard"; CW="$REPO/hooks/ctx-watch.sh"
 new_home
@@ -71,6 +72,17 @@ assert_contains "$o" "overclaude (limit):" "a limit note after a cost note in th
 
 # --- ctx-watch (UserPromptSubmit): one offer, at 85%; it waits when the budget hook injected a limit note
 usage 20; rm -f "$B/cache/checkpoint.state"
+echo '{"pct":95}' > "$B/ctx/s0.json"
+assert_eq "$("$SG" handoff-offer)" '{"handoffOffer":false}' "the handoff offer is off by default"
+prompt s0 >/dev/null
+assert_eq "$(ctxw s0)" "" "off: ctx-watch says nothing, even at 95%"
+assert_eq "$("$SG" handoff-offer on)" '{"handoffOffer":true}' "handoff-offer on"
+prompt s0 >/dev/null
+assert_contains "$(ctxw s0)" "Context is at 95%" "on: the offer comes (it was not spent while off)"
+"$SG" handoff-offer off >/dev/null; rm -f "$B/ctx/s0.state"; prompt s0 >/dev/null
+assert_eq "$(ctxw s0)" "" "off again: silent"
+"$SG" handoff-offer maybe >/dev/null 2>&1; assert_eq "$?" "2" "anything else is refused"
+"$SG" handoff-offer on >/dev/null
 echo '{"pct":62}' > "$B/ctx/s2.json"
 prompt s2 >/dev/null
 assert_eq "$(ctxw s2)" "" "ctx-watch says nothing at 62%"
