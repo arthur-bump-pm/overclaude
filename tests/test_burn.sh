@@ -150,8 +150,10 @@ assert_eq "$(j '.codex.sessions')" "2" "mirrored Codex sessions count once acros
 assert_eq "$(j '.codex.weekPct')" "33" "weekly rate limit is selected by duration, not the primary slot"
 assert_contains "$t" "wrote its whole context to cache again" "text: the cache-rewrite finding in words"
 # cached: a second read within 10 minutes is served from the cache
-rm -f "$L/s2.jsonl"
+call s2 n3 $((T0 + 70)) claude-opus-5-5 "$HOME" HEAD 1000 0 '[]' >> "$L/s2.jsonl"
 assert_eq "$("$SG" burn --days 7 | jq -r .calls)" "11" "served from the cache"
-assert_eq "$("$SG" burn --days 7 --fresh | jq -r .calls)" "9" "--fresh reads again"
+assert_eq "$("$SG" burn --days 7 --fresh | jq -r .calls)" "12" "--fresh reads again"
+rm -f "$L/s2.jsonl"
+assert_eq "$("$SG" burn --days 7 --fresh | jq -r .calls)" "12" "a log deleted since it was read still counts"
 "$SG" burn --days x >/dev/null 2>&1; assert_eq "$?" "2" "a bad --days is refused"
 finish

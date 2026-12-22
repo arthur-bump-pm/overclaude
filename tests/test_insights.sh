@@ -108,6 +108,8 @@ rm -f "$ST/cache/insights.33.json"
 # cached: a second call within 10 min returns the same result without reading again
 rm -f "$T/s2.jsonl"
 assert_eq "$("$SG" insights --days 7 | jq -r '.totalUsd | round')" "36" "a fresh cache is reused"
+assert_eq "$("$SG" insights --days 7 --fresh | jq -r '.totalUsd | round')" "36" "a log deleted since it was read still counts"
+rm -rf "$ST/cache/spend" "$ST/cache/burn" "$ST/cache/logs2"   # nothing kept of it any more
 assert_eq "$("$SG" insights --days 7 --fresh | jq -r '.totalUsd | round')" "34" "--fresh reads again inside the 10 minutes"
 assert_eq "$("$SG" insights --days 9 | jq -r '.totalUsd | round')" "34" "a different range reads again"
 # Work from before the first logged switch goes to the account that switch left.

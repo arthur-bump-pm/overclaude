@@ -2402,15 +2402,20 @@ _usage_history_record() {
 # _logsync_sh — bash on stdout, included in both collectors (they run on every Mac).
 # Each Claude Code log is read once, and after that only the lines added since (logs
 # only grow): its place, the raw records of the turn still open and the facts already
-# final are kept in cache/logs/<key>.*; a log that shrank, was replaced or no longer
+# final are kept in cache/logs2/<key>.*; a log that shrank, was replaced or no longer
 # matches what was kept is read again from the start. The results go where each read
-# looks: burn's facts (cache/burn/<key>.f7, .m) and the priced rows with the session's
-# name (cache/spend/<key>.tsv, .meta, .title, as spend writes them). The merge step
-# keeps each call once (resumed and forked sessions copy their history into new logs).
+# looks: burn's facts (cache/burn/<key>.f8, .m) and the priced rows with the session's
+# name (cache/spend/<key>.tsv, .meta, .title, as spend writes them).
+# A forked session's log starts with a copy of the whole session before it, each copied
+# line marked "forkedFrom" (one busy Mac: 133 of 141 GB). Copied lines are passed over
+# while the session they came from has a log (or kept facts) on this Mac. Copies without
+# the mark (a resumed session, a log moved to another folder) are read, and the merge
+# step keeps each call, tool use and compaction once, by its id. A log deleted since it
+# was read still counts, from what was kept.
 _logsync_sh() {
   cat <<'EOF'
 ls_init() {
-  LD="$SR/cache/logs"; mkdir -p "$LD" "$SR/cache/burn" "$SR/cache/spend" || return 1
+  LD="$SR/cache/logs2"; mkdir -p "$LD" "$SR/cache/burn" "$SR/cache/spend" || return 1
   LSD=$(mktemp -d "$TD/oc-ls.XXXXXX") || return 1
   cat > "$LSD/facts.awk" <<'AWK'
 # Stitches one log's raw records (from the jq pass) into facts. A turn runs from one
@@ -2523,6 +2528,10 @@ function project(c,   r) {
   return c
 }
 function flush(   n, id) {
+  # One row per tool use: X id time session tool what file answered failed length images
+  # (what: the skill or agent type; file: only what Read opened).
+  for (n = 1; n <= ntid; n++) { id = tids[n]; printf "X\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\n", id, xts[id], xses[id], tool[id], xwhat[id], xfile[id], xres[id], xerr[id], xlen[id], ximg[id] }
+  ntid = 0; split("", tids); split("", xts); split("", xses); split("", xwhat); split("", xfile); split("", xres); split("", xerr); split("", xlen); split("", ximg)
   if (nids == 0) { ntools = 0; split("", tt); return }
   # The prompt's words, once per turn (every call in it is classified against them).
   pw = words(prompt); cmdtext = ""; cmdro = 0; k = kind()
@@ -2538,7 +2547,9 @@ function flush(   n, id) {
   }
   nids = 0; ntools = 0; split("", tt); split("", ids); split("", lastedit); split("", ctl); split("", ccmd); split("", cro); lastverify = -1; step = 0
 }
-BEGIN { nids = 0; ntools = 0; lastverify = -1; step = 0; start = ""; gsub(/\/\/+/, "/", home); sub(/\/$/, "", home)
+BEGIN { nids = 0; ntid = 0; ntools = 0; lastverify = -1; step = 0; gsub(/\/\/+/, "/", home); sub(/\/$/, "", home)
+  # st0: a forked log's first folder (its copied lines are not in the records).
+  start = st0; gsub(/\/\/+/, "/", start)
   # A log read in parts starts each part at a typed prompt, with what the parts before
   # it left (cin): the folder the session started in, the calls already counted (a
   # later copy of one changes nothing, as in one pass), tool names by id, PR links.
@@ -2546,7 +2557,7 @@ BEGIN { nids = 0; ntools = 0; lastverify = -1; step = 0; start = ""; gsub(/\/\/+
     while ((getline l < cin) > 0) {
       split(l, cq, "\t")
       if (cq[1] == "S") start = cq[2]
-      else if (cq[1] == "I") { cts[cq[2]] = ""; co[cq[2]] = 1e18; cs[cq[2]] = cq[3] }
+      else if (cq[1] == "I") { cts[cq[2]] = cq[4]; co[cq[2]] = 1e18; cs[cq[2]] = cq[3] }
       else if (cq[1] == "T") tool[cq[2]] = cq[3]
       else if (cq[1] == "P") pr[cq[2]] = 1
     }
@@ -2555,7 +2566,7 @@ BEGIN { nids = 0; ntools = 0; lastverify = -1; step = 0; start = ""; gsub(/\/\/+
 }
 $1 == "U" {
   # A slash command you typed (/swap, /checkpoint) counts as using that skill.
-  if (match($4, /<command-name>\/[^<]+<\/command-name>/)) nm["skill\t" substr($4, RSTART + 15, RLENGTH - 15 - 15)]++
+  if (match($4, /<command-name>\/[^<]+<\/command-name>/)) printf "N\t%s\tskill\t%s\n", $2, substr($4, RSTART + 15, RLENGTH - 15 - 15)
   if ($4 ~ /^[ ]*</ || $4 ~ /^\[Request interrupted/ || $4 == "") next
   flush(); prompt = $4; next
 }
@@ -2577,8 +2588,13 @@ $1 == "A" {
   next
 }
 $1 == "X" {
-  id = $2; name = $3; tool[$4] = name; ses = cs[id]; step++
-  if (name ~ /^mcp__/) { split(name, mp, "__"); tt["mcp"] = 1; nm["mcp\t" mp[2]]++; ctl[id] = ctl[id] " mcp" } else { tt[name] = 1; ctl[id] = ctl[id] " " name }
+  id = $2; name = $3; tid = $4; step++
+  if (tid == "") tid = id "/" step
+  if (tid in tool) next   # the same tool use written again
+  tool[tid] = name; tids[++ntid] = tid; xts[tid] = cts[id]; xses[tid] = cs[id]
+  if (name == "Skill" || name == "Agent" || name == "Task") xwhat[tid] = $6
+  if (name == "Read") xfile[tid] = $5
+  if (name ~ /^mcp__/) { tt["mcp"] = 1; ctl[id] = ctl[id] " mcp" } else { tt[name] = 1; ctl[id] = ctl[id] " " name }
   if (name == "Bash" || name == "Monitor") {
     # Leading "cd somewhere &&" says nothing about the work; a call whose every command
     # only reads (cat, grep, sed -n, git log...) is exploring, not operating.
@@ -2588,9 +2604,6 @@ $1 == "X" {
     if (shcmd !~ /^[ ]*(cat|ls|head|tail|grep|rg|find|wc|echo|pwd|which|jq|sed -n|stat|file|du|diff|git (status|diff|log|show|branch))( |$)/) cro[id] = 0
   }
   ntools++
-  if (name == "Skill" && $6 != "") nm["skill\t" $6]++
-  if ((name == "Agent" || name == "Task") && $6 != "") nm["agent\t" $6]++
-  if (name == "Read" && $5 != "") rc[ses "\t" $5]++
   if (name == "Edit" || name == "Write" || name == "MultiEdit" || name == "NotebookEdit") {
     ced[id]++
     f = ($5 == "") ? "-" : $5
@@ -2601,25 +2614,20 @@ $1 == "X" {
   next
 }
 $1 == "T" {
-  name = ($3 in tool) ? tool[$3] : "?"
-  if (name ~ /^mcp__/) { split(name, mp, "__"); name = "mcp__" mp[2] }
-  tot[name]++; if ($5 == 1) err[name]++
-  if ($4 + 0 > 20000) printf "O\t%s\t%s\t%d\n", $2, name, $4
-  if ($6 + 0 > 0) img[name] += $6
+  if (!($3 in tool)) next   # its call is in the copied part
+  # In the turn still open: on the tool use's own row. Later than that: a row of its own.
+  if ($3 in xts) { xres[$3] = 1; xerr[$3] = ($5 == 1); xlen[$3] = $4; ximg[$3] = $6 }
+  else printf "Y\t%s\t%d\t%d\t%d\n", $3, ($5 == 1), $4, $6
   next
 }
 $1 == "K" { printf "K\t%s\t%s\t%s\t%s\t%s\n", $2, $3, $4, $5, $6; next }
 $1 == "P" { if (!pr[$3]++) printf "P\t%s\t%s\n", $2, $3; next }
 END {
   flush()
-  for (x in rc) printf "R\t%s\t%d\n", x, rc[x]
-  for (x in tot) printf "E\t%s\t%d\t%d\n", x, err[x] + 0, tot[x]
-  for (x in nm) printf "N\t%s\t%d\n", x, nm[x]
-  for (x in img) printf "I\t%s\t%d\n", x, img[x]
-  # R E N I are per part (the summary adds them up); what the next part needs goes to cout.
+  # What the next part needs goes to cout.
   if (cout != "") {
     printf "S\t%s\n", start > cout
-    for (x in cts) printf "I\t%s\t%s\n", x, cs[x] > cout
+    for (x in cts) printf "I\t%s\t%s\t%s\n", x, cs[x], cts[x] > cout
     for (x in tool) printf "T\t%s\t%s\n", x, tool[x] > cout
     for (x in pr) if (pr[x]) printf "P\t%s\n", x > cout
     close(cout)
@@ -2649,7 +2657,7 @@ elif .type == "user" then
       elif .type == "text" then ["U", ($l | ts), $s, ((.text // "") | .[0:400])]
       else empty end)
   end
-elif .type == "system" then ["K", ts, $s, (.compactMetadata.preTokens // 0), (.compactMetadata.postTokens // 0), (.compactMetadata.trigger // "")]
+elif .type == "system" and .subtype == "compact_boundary" then ["K", ts, $s, (.compactMetadata.preTokens // 0), (.compactMetadata.postTokens // 0), (.compactMetadata.trigger // "")]
 elif .type == "pr-link" then ["P", $s, (.prUrl // "")]
 else empty end
 | map(tostring | gsub("[\t\r\n]+"; " ")) | @tsv
@@ -2671,10 +2679,12 @@ JQ
 # <logs dir>/<key>.*: s (the place, a check on the bytes before it, the session's folder
 # and names), r (raw records of the turn still open), fc (final facts), c (what the next
 # part needs), ft (the open turn's facts), rows (priced rows), fu (first message typed).
+# Lines copied from another session ("forkedFrom") are passed over when that session's
+# log is on this Mac, or its facts are: they are read there.
 # Anything that does not match what was kept (another file at the path, shorter, other
 # bytes before the place, a read stopped half way) is read again from the first byte.
 use strict; no warnings;
-use JSON::PP (); use Digest::MD5 ();
+use JSON::PP (); use Digest::MD5 (); use File::Glob ();
 my ($todo, $LD, $BD, $SD, $P, $HOME, $TAG) = @ARGV;
 my $J = JSON::PP->new->utf8->allow_nonref;
 my $lock = "";
@@ -2698,6 +2708,28 @@ sub take { my ($lk) = @_;
     my @s = stat($lk); if (@s && time - $s[9] > 600) { rmdir $lk; next } sleep 1 }
   return 0 }
 my @ALL = qw(s r fc ft rows c fu dirty n nr u cm fq);
+my (%KNOWN, %IDX);
+sub known { my ($sid) = @_;
+  return $KNOWN{$sid} if exists $KNOWN{$sid};
+  my @g = File::Glob::bsd_glob("$HOME/.claude/projects/*/$sid.jsonl");
+  if (!@g && !%IDX) { $IDX{""} = ""; for my $x ($BD, $SD) { open(my $h, "<", "$x/index.tsv") or next; while (<$h>) { $IDX{$1} = $2 if m{([^/\t]+)\.jsonl\t([0-9a-f]+)$} } close $h } }
+  return $KNOWN{$sid} = (@g || (defined $IDX{$sid} && -e "$BD/$IDX{$sid}.f8")) ? 1 : 0 }
+# Once a day: what an older kit kept (cache/logs, .f7) goes when no older kit has read
+# here for 3 days (the facts of a log deleted before this version read it stay), and
+# nothing is kept past 100 days (90 is the longest range).
+if (!-e "$BD/.swept" || -M "$BD/.swept" > 1) {
+  (my $old = $LD) =~ s/2$//; my $busy = 0;
+  if (opendir(my $dh, $old)) {
+    my @e = grep { !/^\.\.?$/ } readdir $dh; closedir $dh;
+    for (@e) { $busy = 1, last if -M "$old/$_" < 3 }
+    if (!$busy) { -d "$old/$_" ? rmdir "$old/$_" : unlink "$old/$_" for @e; rmdir $old }
+  }
+  if (opendir(my $dh, $BD)) {
+    for (readdir $dh) { next unless /^([0-9a-f]+)\.(f7|f8|m)$/; unlink "$BD/$_" if -M "$BD/$_" > 100 || ($2 eq "f7" && !$busy && -e "$BD/$1.f8") }
+    closedir $dh;
+  }
+  spit("$BD/.swept", "");
+}
 # A log not written for 3 days is unlikely to grow again: its place is let go (read
 # from the start if it ever does), as is what a read stopped half way left.
 if (opendir(my $dh, $LD)) {
@@ -2712,13 +2744,13 @@ sub one {
   my ($meta, $f, $key) = @_; my $p = "$LD/$key";
   my @st = stat($f) or return 0;
   my ($ino, $size) = ($st[1], $st[7]);
-  my %s = (off => 0, tail => "", uc => 0, cwd => "", ct => "", ai => "");
+  my %s = (off => 0, tail => "", uc => 0, fk => 0, cwd => "", ct => "", ai => "");
   my $ok = 0;
   if (!-e "$p.dirty" && -e "$p.r" && -e "$p.fc" && -e "$p.ft" && -e "$p.rows" && open(my $sh, "<:raw", "$p.s")) {
     my @l = <$sh>; close $sh; chomp @l;
     my @h = split /\t/, ($l[0] // ""), -1;
-    if (@l >= 4 && $h[0] eq "v1" && $h[1] eq $ino && $h[2] =~ /^[0-9]+$/ && $h[2] <= $size && ($h[4] // "") =~ /^[0-9]+$/) {
-      @s{qw(off tail uc cwd ct ai)} = ($h[2], $h[3], $h[4], $l[1], $l[2], $l[3]);
+    if (@l >= 4 && $h[0] eq "v2" && $h[1] eq $ino && $h[2] =~ /^[0-9]+$/ && $h[2] <= $size && ($h[4] // "") =~ /^[0-9]+$/ && ($h[5] // "") =~ /^[01]$/) {
+      @s{qw(off tail uc fk cwd ct ai)} = ($h[2], $h[3], $h[4], $h[5], $l[1], $l[2], $l[3]);
       $ok = 1;
       if ($s{off} > 0) {
         my ($n, $sum) = split /:/, $s{tail}, 2; my $b = "";
@@ -2728,7 +2760,7 @@ sub one {
     }
   }
   unless ($ok) {
-    %s = (off => 0, tail => "", uc => 0, cwd => "", ct => "", ai => "");
+    %s = (off => 0, tail => "", uc => 0, fk => 0, cwd => "", ct => "", ai => "");
     for my $x (qw(r fc ft rows)) { spit("$p.$x", "") or return 0 }
     unlink "$p.c", "$p.fu";
   }
@@ -2745,7 +2777,8 @@ sub one {
   while (defined(my $l = <$g>)) {
     last if substr($l, -1) ne "\n";   # a line still being written is read next time
     $s{off} += length($l);
-    if ($l =~ /"type":"(?:assistant|user|pr-link)"|"subtype":"compact_boundary"/) { print $n $l; $new = 1 }
+    if (index($l, '"forkedFrom":{') >= 0 && $l =~ /"forkedFrom":\{[^{}]*"sessionId":"([0-9A-Za-z_-]+)"/ && known($1)) { $s{fk} = 1 }
+    elsif ($l =~ /"type":"(?:assistant|user|pr-link)"|"subtype":"compact_boundary"/) { print $n $l; $new = 1 }
     $s{cwd} = "=" . $1 if $s{cwd} eq "" && $l =~ /"cwd":"([^"]*)"/;
     if (index($l, '"customTitle":"') >= 0) { $s{ct} = $1 while $l =~ /"customTitle":("(?:[^"\\]|\\.)*")/g }
     $s{ai} = $1 if $s{ai} eq "" && $l =~ /"aiTitle":("(?:[^"\\]|\\.)*")/;
@@ -2777,7 +2810,8 @@ sub one {
       elsif ($x[0] eq "U" && ($x[3] // "") ne "" && $x[3] !~ /^[ ]*</ && $x[3] !~ /^\[Request interrupted/) { $b = $#lines }
     }
     close $nr; close $rw or return 0;
-    my @fa = ("awk", "-F", "\t", "-v", "home=$HOME", "-v", "atype=$at", "-v", "cin=$p.c");
+    (my $st0 = $s{fk} ? substr($s{cwd}, 1) : "") =~ s/\\/\\\\/g;
+    my @fa = ("awk", "-F", "\t", "-v", "home=$HOME", "-v", "atype=$at", "-v", "st0=$st0", "-v", "cin=$p.c");
     if (defined $b && ($b > 0 || -s "$p.r")) {
       spit("$p.cm", (slurp("$p.r") // "") . join("", @lines[0 .. $b - 1])) or return 0;
       run("$p.cm", "$p.fc", 1, @fa, "-v", "cout=$p.c.new", "-f", "$P/facts.awk") == 0 or return 0;
@@ -2798,7 +2832,8 @@ sub one {
   }
   if ($t eq "") { my $fu = slurp("$p.fu"); if (defined $fu) { $fu =~ s/\n+\z//; $t = $fu } }
   # Where each read looks (written whole, then moved into place).
-  spit("$BD/$key.f7.tmp.$TAG", (slurp("$p.fc") // "") . (slurp("$p.ft") // "")) && rename("$BD/$key.f7.tmp.$TAG", "$BD/$key.f7") && spit("$BD/$key.m", "$meta\n") or return 0;
+  # (F: this log starts with another session's copied lines.)
+  spit("$BD/$key.f8.tmp.$TAG", ($s{fk} ? "F\n" : "") . (slurp("$p.fc") // "") . (slurp("$p.ft") // "")) && rename("$BD/$key.f8.tmp.$TAG", "$BD/$key.f8") && spit("$BD/$key.m", "$meta\n") or return 0;
   spit("$SD/$key.tsv.tmp.$TAG", slurp("$p.rows") // "") && rename("$SD/$key.tsv.tmp.$TAG", "$SD/$key.tsv") && spit("$SD/$key.meta", "$meta\n") or return 0;
   unlink "$SD/$key.title";
   if (-s "$p.rows") {
@@ -2807,7 +2842,7 @@ sub one {
     (my $line = "$c\t$t\n") =~ s/\r//g;
     spit("$SD/$key.title", $line) or return 0;
   }
-  spit("$p.s.new", join("\t", "v1", $ino, $s{off}, $s{tail}, $s{uc}) . "\n$s{cwd}\n$s{ct}\n$s{ai}\n") && rename("$p.s.new", "$p.s") or return 0;
+  spit("$p.s.new", join("\t", "v2", $ino, $s{off}, $s{tail}, $s{uc}, $s{fk}) . "\n$s{cwd}\n$s{ct}\n$s{ai}\n") && rename("$p.s.new", "$p.s") or return 0;
   unlink "$p.dirty", "$p.n", "$p.nr", "$p.u", "$p.cm", "$p.fq";
   return 1;
 }
@@ -2825,8 +2860,13 @@ PL
   cat > "$LSD/merge.pl" <<'PL'
 # merge.pl burn <dir> <start>, or merge.pl ins <dir> <start> <info>: every log's kept
 # results in one pass (keys on stdin), each call once and as the summary step would
-# have kept it. burn: every fact but calls as is, then each call in range in the order
-# first seen, the copy with the most output (the first of equals). ins: each call's
+# have kept it. burn: each call in range in the order first seen, the copy with the most
+# output (the first of equals); each tool use of those days once, by its id, added up as
+# R (session, file, times read), E (tool, failed, answered), O (session, tool, length:
+# over 20,000 characters), I (tool, images) and N (kind, name, times used); each
+# compaction once (K); and what a session and a subagent start with (W setup: the median
+# of the first call's context, logs of 3+ calls that are not forks). A log only an older
+# kit read (.f7) gives its calls and compactions. ins: each call's
 # earliest row in sorted order and, when another copy has more output, the first of
 # those; the session and name of every log to <info>. merge.pl pick <start>: the same
 # choice over rows on stdin (what ins runs over parts of the logs gave), so the parts
@@ -2835,17 +2875,55 @@ use strict; no warnings;
 my ($mode, $dir, $start, $info) = @ARGV;
 my (%o, %w, @ord);
 if ($mode eq "burn") {
+  my (%x, %k, @k, %n, %r, %e, %i, %su, %first);
   while (my $k = <STDIN>) {
-    chomp $k; open(my $h, "<", "$dir/$k.f7") or next;
+    chomp $k; my $old = 0; my $h;
+    open($h, "<", "$dir/$k.f8") or ($old = open($h, "<", "$dir/$k.f7")) or next;
+    my ($fork, $calls, $f) = ($old, 0);
     while (my $l = <$h>) {
-      if (substr($l, 0, 2) ne "C\t") { print $l; next }
-      my (undef, $id, $ts, $m, undef, undef, undef, undef, $out) = split /\t/, $l, 10;
-      next unless $ts >= $start && $m ne "<synthetic>";
-      if (!exists $o{$id}) { $ord[@ord] = $id; $o{$id} = $out; $w{$id} = $l }
-      elsif ($out > $o{$id}) { $o{$id} = $out; $w{$id} = $l }
+      my $t = substr($l, 0, 2);
+      if ($t eq "C\t") {
+        my (undef, $id, $ts, $m, $in, $c5, $c1, $cr, $out, undef, undef, undef, $sd) = split /\t/, $l, 14;
+        next if $m eq "<synthetic>";
+        $calls++; $f = [$id, $ts, $in + $c5 + $c1 + $cr, $sd] unless $f;
+        next unless $ts >= $start;
+        if (!exists $o{$id}) { $ord[@ord] = $id; $o{$id} = $out; $w{$id} = $l }
+        elsif ($out > $o{$id}) { $o{$id} = $out; $w{$id} = $l }
+      } elsif ($t eq "K\t") {
+        my (undef, $ts, undef, $pre) = split /\t/, $l, 5;
+        push @k, $l if $ts >= $start && !$k{"$ts $pre"}++;
+      } elsif ($old) { next }
+      elsif ($t eq "X\t") {
+        chomp $l; my (undef, $id, @v) = split /\t/, $l, -1;   # time session tool what file answered failed length images
+        next unless $v[0] >= $start;
+        if (!$x{$id}) { $x{$id} = \@v } elsif (!$x{$id}[5] && $v[5]) { @{$x{$id}}[5 .. 8] = @v[5 .. 8] }
+      } elsif ($t eq "Y\t") {
+        chomp $l; my (undef, $id, @v) = split /\t/, $l, -1;
+        @{$x{$id}}[5 .. 8] = (1, @v) if $x{$id} && !$x{$id}[5];
+      } elsif ($t eq "N\t") {
+        chomp $l; my (undef, $ts, $kind, $name) = split /\t/, $l, -1;
+        next if $ts > 0 && ($ts < $start || $n{"$ts $name"}++);
+        $su{"$kind\t$name"}++;
+      } elsif ($l eq "F\n") { $fork = 1 }
     }
     close $h;
+    if ($f && !$fork && $calls >= 3 && $f->[1] >= $start && !$first{$f->[0]}++) { push @{$first{($f->[3] eq "" || $f->[3] eq "0" || $f->[3] eq "main") ? "setup" : "setup-agents"}}, $f->[2] }
   }
+  for my $v (values %x) {
+    my ($ts, $ses, $name, $what, $file, $res, $err, $len, $img) = @$v;
+    if ($name =~ /^mcp__(.*?)(?:__|$)/) { $su{"mcp\t$1"}++; $name = "mcp__$1" }
+    elsif ($what ne "") { $su{($name eq "Skill" ? "skill" : "agent") . "\t$what"}++ }
+    $r{"$ses\t$file"}++ if $file ne "";
+    next unless $res;
+    $e{$name}[0] += $err; $e{$name}[1]++; $i{$name} += $img if $img > 0;
+    print "O\t$ses\t$name\t$len\n" if $len > 20000;
+  }
+  print "R\t$_\t$r{$_}\n" for keys %r;
+  print "E\t$_\t$e{$_}[0]\t$e{$_}[1]\n" for keys %e;
+  print "I\t$_\t$i{$_}\n" for keys %i;
+  print "N\t$_\t$su{$_}\n" for keys %su;
+  print @k;
+  for my $s (qw(setup setup-agents)) { my @v = sort { $a <=> $b } @{$first{$s} // []}; print "W\t$s\t0\t", scalar @v, "\t$v[int(@v / 2 - .5)]\t\n" if @v }
   print $w{$_} for @ord;
   exit 0;
 }
@@ -2889,6 +2967,15 @@ if ($mode eq "pick") {
 for my $id (@ord) { my $r = $S{$id}; print "$r->[1]\n"; print "$r->[4]\n" if $r->[4] ne $r->[1] }
 exit 0;
 PL
+}
+# ls_gone <folder> <ext> <list>: the keys of logs read before (by burn or insights) that
+# are not on the list (deleted since) but were last written in the range, from the time
+# kept beside their results (<ext>).
+ls_gone() {
+  touch "$BD/index.tsv" "$SD/index.tsv"
+  awk -F '\t' -v d="$1" -v x="$2" -v cut="$(( now - (DAYS + 1) * 86400 ))" '
+    FILENAME == ARGV[1] { on[$2] = 1; next }
+    !($1 in on) && !seen[$2]++ { f = d "/" $2 "." x; if ((getline m < f) > 0 && m + 0 >= cut) print $2; close(f) }' "$3" "$BD/index.tsv" "$SD/index.tsv"
 }
 # ls_sync <todo>: brings every changed log ("C<TAB>meta<TAB>path<TAB>key" lines) up to date.
 ls_sync() { perl "$LSD/sync.pl" "$1" "$LD" "$BD" "$SD" "$LSD" "$HOME" "$$"; }
@@ -2958,7 +3045,7 @@ done
 own_fresh && { rmdir "$LK" 2>/dev/null; cat "$OWN"; exit 0; }
 # Stopped at the deadline (this Mac's own read gets SIGTERM): clean up on the way out.
 rows=""; sw=""; info=""; list=""; todo=""; keys=""; LSD=""
-trap 'rm -f ${rows:+"$rows"} ${sw:+"$sw"} ${info:+"$info"} ${list:+"$list"} ${todo:+"$todo" "$todo.n"} ${keys:+"$keys"} "$SD"/*.tsv.tmp.$$ "$BD"/*.f7.tmp.$$ "$OWN.tmp.$$" 2>/dev/null; rm -rf ${LSD:+"$LSD"}; rmdir "$LK" 2>/dev/null' EXIT
+trap 'rm -f ${rows:+"$rows"} ${sw:+"$sw"} ${info:+"$info"} ${list:+"$list"} ${todo:+"$todo" "$todo.n"} ${keys:+"$keys"} "$SD"/*.tsv.tmp.$$ "$BD"/*.f8.tmp.$$ "$OWN.tmp.$$" 2>/dev/null; rm -rf ${LSD:+"$LSD"}; rmdir "$LK" 2>/dev/null' EXIT
 trap 'exit 1' TERM INT
 now=$(date +%s); start=$(( now - DAYS * 86400 ))
 TD="${TMPDIR:-/tmp}"; rows=$(mktemp "$TD/oc-ins.XXXXXX") || exit 1; sw=$(mktemp "$TD/oc-ins.XXXXXX") || exit 1; info=$(mktemp "$TD/oc-ins.XXXXXX") || exit 1
@@ -2970,23 +3057,23 @@ IDX="$SD/index.tsv"; touch "$IDX"
 list=$(mktemp "$TD/oc-ins.XXXXXX") || exit 1; todo=$(mktemp "$TD/oc-ins.XXXXXX") || exit 1; keys=$(mktemp "$TD/oc-ins.XXXXXX") || exit 1
 ls_init || exit 1
 find "$HOME/.claude/projects" -name '*.jsonl' -type f -mtime "-$((DAYS + 1))" -exec stat -f '%m %z%t%N' {} + 2>/dev/null > "$list"
-awk -F '\t' -v sd="$SD" '
+awk -F '\t' -v sd="$SD" -v bd="$BD" '
   FILENAME == ARGV[1] { k[$1] = $2; next }
   { p = $2; m = $1
     if (!(p in k)) { print "N\t" m "\t" p; next }
     key = k[p]; cur = ""; f = sd "/" key ".meta"
     if ((getline cur < f) <= 0) cur = ""; close(f)
-    t = sd "/" key ".tsv"; n = sd "/" key ".title"
+    t = sd "/" key ".tsv"; n = sd "/" key ".title"; g = bd "/" key ".f8"
     # A log with no priced rows has no name file; that alone is no change.
     r = (getline x < t)
-    if (cur != m || r < 0 || (r > 0 && (getline y < n) < 0)) print "C\t" m "\t" p "\t" key
+    if (cur != m || r < 0 || (r > 0 && (getline y < n) < 0) || (getline y < g) < 0) print "C\t" m "\t" p "\t" key
     else print "K\t" m "\t" p "\t" key
-    close(t); close(n) }' "$IDX" "$list" > "$todo"
+    close(t); close(n); close(g) }' "$IDX" "$list" > "$todo"
 # New logs: hash once, remember.
 grep '^N' "$todo" | while IFS="$(printf '\t')" read -r _ meta f; do
   key=$(printf '%s' "$f" | /usr/bin/shasum | cut -c1-20)
   [ -n "$key" ] && printf '%s\t%s\n' "$f" "$key" >> "$IDX"
-  if [ "$meta" = "$(cat "$SD/$key.meta" 2>/dev/null)" ] && [ -f "$SD/$key.tsv" ] && { [ -f "$SD/$key.title" ] || [ ! -s "$SD/$key.tsv" ]; }; then
+  if [ "$meta" = "$(cat "$SD/$key.meta" 2>/dev/null)" ] && [ -f "$BD/$key.f8" ] && [ -f "$SD/$key.tsv" ] && { [ -f "$SD/$key.title" ] || [ ! -s "$SD/$key.tsv" ]; }; then
     printf 'K\t%s\t%s\t%s\n' "$meta" "$f" "$key"
   else
     printf 'C\t%s\t%s\t%s\n' "$meta" "$f" "$key"
@@ -2995,7 +3082,7 @@ done > "$todo.n"
 grep -v '^N' "$todo" >> "$todo.n"; mv "$todo.n" "$todo"
 # Changed or new logs: read what was added, price it, name the session (the shared reader).
 ls_sync "$todo"
-cut -f4 "$todo" > "$keys"
+{ cut -f4 "$todo"; ls_gone "$SD" meta "$list"; } > "$keys"
 # Every log in range, in one pass: its rows (each call once), and its session with folder and title.
 ls_ins "$start" "$info" < "$keys" > "$rows"
 # Sessions still open go by the name Claude Code shows for them now.
@@ -3263,10 +3350,10 @@ done
 [ "$got" = 1 ] || exit 1
 # A read that finished while this one waited for the lock is as good as a new one.
 own_fresh && { rmdir "$LK" 2>/dev/null; cat "$OWN"; exit 0; }
-# Facts from older versions (.f6 stays while another Mac's older kit may still read it).
-rm -f "$BD"/*.f1 "$BD"/*.f2 "$BD"/*.f3 "$BD"/*.f4 "$BD"/*.f5 2>/dev/null
+# Facts from older versions (sync.pl lets .f7 go when no older kit uses it).
+find "$BD" -maxdepth 1 -type f -name '*.f[1-6]' -delete 2>/dev/null
 list=""; todo=""; sf=""; ba=""; out=""; LSD=""
-trap 'rm -f ${list:+"$list"} ${todo:+"$todo" "$todo.n"} ${sf:+"$sf"} ${ba:+"$ba"} ${out:+"$out"} "$BD"/*.f7.tmp.$$ "$SD"/*.tsv.tmp.$$ "$OWN.tmp.$$" 2>/dev/null; rm -rf ${LSD:+"$LSD"}; rmdir "$LK" 2>/dev/null' EXIT
+trap 'rm -f ${list:+"$list"} ${todo:+"$todo" "$todo.n"} ${sf:+"$sf"} ${ba:+"$ba"} ${out:+"$out"} "$BD"/*.f8.tmp.$$ "$SD"/*.tsv.tmp.$$ "$OWN.tmp.$$" 2>/dev/null; rm -rf ${LSD:+"$LSD"}; rmdir "$LK" 2>/dev/null' EXIT
 trap 'exit 1' TERM INT
 now=$(date +%s); start=$(( now - DAYS * 86400 ))
 TD="${TMPDIR:-/tmp}"
@@ -3294,7 +3381,6 @@ cat > "$ba" <<'AWK'
     lo = 1; hi = zn; while (lo < hi) { md = int((lo + hi + 1) / 2); if (zt[md] <= t) lo = md; else hi = md - 1 }
     return za[lo]
   }
-  function isort(arr, len,   i, j, t) { for (i = 2; i <= len; i++) { t = arr[i]; for (j = i - 1; j >= 1 && arr[j] > t; j--) arr[j + 1] = arr[j]; arr[j + 1] = t } }
   $1 == "C" && $3 >= start && $4 != "<synthetic>" {
     id = $2
     if (!(id in o) || $9 > o[id]) {
@@ -3312,6 +3398,7 @@ cat > "$ba" <<'AWK'
   $1 == "E" { et[$2] += $4; ee[$2] += $3; next }
   $1 == "K" && $2 >= start { kn[$3]++; kpre[$3] += $4; kpost[$3] += $5; next }
   $1 == "N" { used[$2 "\t" $3] += $4; next }
+  $1 == "W" { print; next }
   END {
     for (i = 1; i <= n; i++) {
       id = ord[i]; c = usd(m[id], a[id], w5[id], w1[id], r[id], o[id]); ctx = a[id] + w5[id] + w1[id] + r[id]
@@ -3322,7 +3409,6 @@ cat > "$ba" <<'AWK'
       ac = acctat(ts[id] + 0); add("account", ac, c, ctx, o[id]); add("pacct", p "\t" ac, c, ctx, o[id]); add("bacct", p "\t" b "\t" ac, c, ctx, o[id])
       s = ses[id]; sac[s "\t" ac] += c; sq[s, ++sn[s]] = id; scost[s] += c; stokens[s] += ctx + o[id]; scalls[s]++; sproj[s] = p; sed[s] += ed[id]; srt[s] += rt[id]
       if (ctx > maxctx[s]) maxctx[s] = ctx
-      if (!(s in minctx) || ctx < minctx[s]) minctx[s] = ctx
       # Big context: what the calls over 200k cost, and the part spent re-reading above 200k.
       if (ctx > 200000) { hc += c; hn++; split(price(m[id], (m[id] ~ /:fast$/) ? "fast" : "standard", ctx), pr, " "); hx += (ctx - 200000) * pr[5] / 1e6 }
       # Paused over 5 minutes, then the whole context written to cache again.
@@ -3358,13 +3444,12 @@ cat > "$ba" <<'AWK'
     printf "W\tbig-context\t%.4f\t%d\t%.4f\t\n", hc, hn, hx
     printf "W\tcache-rewrite\t%.4f\t%d\t0\t\n", mc, mn
     # One-hour cache writes pay off only when the session next pauses for 5 to 60 minutes.
-    for (s in sn) for (j = 1; j <= sn[s]; j++) { id = sq[s, j]; if (w1[id] <= 0) continue
-      ok = 0; for (qq = j + 1; qq <= sn[s]; qq++) { g = ts[sq[s, qq]] - ts[sq[s, qq - 1]]; if (g > 300) { ok = (g <= 3600); break } }
-      if (!ok) { h1 += usd(m[id], 0, 0, w1[id], 0, 0) - usd(m[id], 0, w1[id], 0, 0, 0); h1n++ } }
+    # (From the last call back: ok says how the first pause over 5 minutes after a call went.)
+    for (s in sn) { ok = 0
+      for (j = sn[s]; j >= 1; j--) { id = sq[s, j]
+        if (j < sn[s]) { g = ts[sq[s, j + 1]] - ts[id]; if (g > 300) ok = (g <= 3600) }
+        if (w1[id] > 0 && !ok) { h1 += usd(m[id], 0, 0, w1[id], 0, 0) - usd(m[id], 0, w1[id], 0, 0, 0); h1n++ } } }
     printf "W\tone-hour-cache\t%.4f\t%d\t0\t\n", h1, h1n
-    # Fixed setup: the median of the smallest context each session (3+ calls) ever had.
-    ns = 0; for (s in minctx) if (scalls[s] >= 3) mins[++ns] = minctx[s]
-    if (ns > 0) { isort(mins, ns); printf "W\tsetup\t0\t%d\t%d\t\n", ns, mins[int((ns + 1) / 2)] }
     for (s in scost) if (scost[s] >= 3 && sed[s] == 0) { lw += scost[s]; lwn++ }
     printf "W\tno-edit-sessions\t%.4f\t%d\t0\t\n", lw, lwn
     for (s in kn) { kall += kn[s]; if (kn[s] >= 3) kk++ }
@@ -3389,7 +3474,7 @@ cat > "$ba" <<'AWK'
     for (s in scost) printf "S\t%s\t%s\t%.4f\t%d\t%d\t%d\t%d\t%d\t%s\t%.0f\n", s, sproj[s], scost[s], scalls[s], maxctx[s], kn[s] + 0, sed[s], srt[s], sacl[s], stokens[s] > sfile
   }
 AWK
-# Each log's facts are kept (BD/<key>.f7; the number goes up when the facts change) and brought up to date only when the log changed.
+# Each log's facts are kept (BD/<key>.f8; the number goes up when the facts change) and brought up to date only when the log changed.
 IDX="$BD/index.tsv"; touch "$IDX"
 find "$HOME/.claude/projects" -name '*.jsonl' -type f -mtime "-$((DAYS + 1))" -exec stat -f '%m %z%t%N' {} + 2>/dev/null > "$list"
 awk -F '\t' -v bd="$BD" '
@@ -3398,7 +3483,7 @@ awk -F '\t' -v bd="$BD" '
     if (!(p in k)) { print "N\t" mt "\t" p; next }
     key = k[p]; cur = ""; f = bd "/" key ".m"
     if ((getline cur < f) <= 0) cur = ""; close(f)
-    t = bd "/" key ".f7"
+    t = bd "/" key ".f8"
     if (cur != mt || (getline x < t) < 0) print "C\t" mt "\t" p "\t" key
     else print "K\t" mt "\t" p "\t" key
     close(t) }' "$IDX" "$list" > "$todo"
@@ -3406,7 +3491,7 @@ grep '^N' "$todo" | while IFS="$(printf '\t')" read -r _ meta f; do
   key=$(printf '%s' "$f" | /usr/bin/shasum | cut -c1-20)
   [ -n "$key" ] || continue
   printf '%s\t%s\n' "$f" "$key" >> "$IDX"
-  if [ "$meta" = "$(cat "$BD/$key.m" 2>/dev/null)" ] && [ -f "$BD/$key.f7" ]; then
+  if [ "$meta" = "$(cat "$BD/$key.m" 2>/dev/null)" ] && [ -f "$BD/$key.f8" ]; then
     printf 'K\t%s\t%s\t%s\n' "$meta" "$f" "$key"
   else
     printf 'C\t%s\t%s\t%s\n' "$meta" "$f" "$key"
@@ -3437,7 +3522,7 @@ offs=$(date +%z | awk '{ s = (substr($0, 1, 1) == "-") ? -1 : 1; print s * (subs
       | {t: (.ts | sub("\\.[0-9]+"; "") | try fromdateiso8601 catch 0), a: .acct}] | sort_by(.t)
     | . as $r | range(1; length) | select($r[.].a != $r[. - 1].a) | ["Z", $r[.].t, $r[. - 1].a, $r[.].a] | @tsv' "$SR/usage-history.jsonl" 2>/dev/null
   } | sort -t "$(printf '\t')" -k2,2n
-  cut -f4 "$todo" | perl "$LSD/merge.pl" burn "$BD" "$start"
+  { cut -f4 "$todo"; ls_gone "$BD" m "$list"; } | perl "$LSD/merge.pl" burn "$BD" "$start"
 } | awk -F '\t' -v start="$start" -v sfile="$sf" "$PRICE_AWK"" $(cat "$ba")" > "$out"
 cat "$out"
 cat "$sf"
@@ -4047,7 +4132,7 @@ _burn_json() {
         accounts: ((.[10] // "") | split(",") | map(select(. != ""))), tokens: (.[11] | num)}] | top(25)),
      # Waste: summed across Macs (the fixed setup takes the largest Mac median).
      waste: ($w | group_by(.id + "\t" + .name) | map({id: .[0].id, name: .[0].name, usd: (map(.usd) | add), count: (map(.count) | add),
-        aux: (if .[0].id == "setup" then (map(.aux) | max) else (map(.aux) | add) end), macs: (map(.mac) | unique)})
+        aux: (if (.[0].id | startswith("setup")) then ((map(.aux * .count) | add) / ([(map(.count) | add), 1] | max) | round) else (map(.aux) | add) end), macs: (map(.mac) | unique)})
         | sort_by(-.usd, -.count)),
      # Installed on a Mac but never used there in this period.
      unused: ([$g[] | select(.kind == "skill" or .kind == "agent" or .kind == "command" or .kind == "mcp")] | map(. as $x
@@ -4116,6 +4201,7 @@ _burn_out() { # _burn_out <json file> <text 0|1>
         elif .id == "no-edit-sessions" then "  " + (.usd | usd | lpad(9)) + "  sessions over $3 that changed no files (\(.count))"
         elif .id == "retries" then "  " + (.usd | usd | lpad(9)) + "  turns where an edit was redone after a failed run (\(.count) redos)"
         elif .id == "setup" then "             every session starts at about \(.aux | k) tokens of fixed setup (tools, skills, memory, CLAUDE.md)"
+        elif .id == "setup-agents" then "             a subagent starts at about \(.aux | k)"
         elif .id == "compaction-cost" then (if .count > 0 then "  " + (.usd | usd | lpad(9)) + "  compacting, estimated (\(.count) compactions: the whole context read once, summarised, then cached again)" else empty end)
         elif .id == "compactions" then "             \(.count) compactions; \(.aux) sessions compacted 3 or more times (a fresh session is cheaper)"
         elif .id == "repeat-reads" and .count > 0 then "             \(.count) files read 3 or more times in one session (\(.aux) extra reads)"

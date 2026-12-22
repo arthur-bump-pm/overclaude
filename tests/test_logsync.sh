@@ -93,12 +93,12 @@ done
 put "$I" 1.jsonl "$P1/s1.jsonl" "$s1"; put "$I" 2.jsonl "$P2/s2.jsonl" "$s2"
 assert_eq "$(raw "$I")" "$ref" "read in parts: the same answer as one read"
 k1=$(printf '%s' "$I/$P1/s1.jsonl" | /usr/bin/shasum | cut -c1-20)
-assert_eq "$(cut -f3 "$I/.claude-swap-backup/cache/logs/$k1.s" | head -n 1)" "$s1" "the kept place is the end of the last whole line"
+assert_eq "$(cut -f3 "$I/.claude-swap-backup/cache/logs2/$k1.s" | head -n 1)" "$s1" "the kept place is the end of the last whole line"
 # Nothing new: the same answer, nothing read again.
 assert_eq "$(raw "$I")" "$ref" "nothing new: the same answer"
 
 # 3 · caches rewritten by another writer (an older kit, spend): the next read puts back its own
-rm -f "$I/.claude-swap-backup/cache/burn/$k1.f7" "$I/.claude-swap-backup/cache/spend/$k1.title"
+rm -f "$I/.claude-swap-backup/cache/burn/$k1.f8" "$I/.claude-swap-backup/cache/spend/$k1.title"
 printf 'garbage\n' > "$I/.claude-swap-backup/cache/spend/$k1.tsv"; echo 0 > "$I/.claude-swap-backup/cache/spend/$k1.meta"
 assert_eq "$(raw "$I")" "$ref" "caches rewritten elsewhere: the same answer"
 
@@ -121,9 +121,9 @@ assert_eq "$(raw "$I")" "$(raw "$R3")" "changed before the kept place: read from
 
 # 7 · a read stopped half way (its mark left behind) is done again from the start
 call s1 m10 $((T0 + 310)) 5 >> "$I/$P1/s1.jsonl"; cp "$I/$P1/s1.jsonl" "$R3/$P1/s1.jsonl"
-: > "$I/.claude-swap-backup/cache/logs/$k1.dirty"; printf 'junk\n' >> "$I/.claude-swap-backup/cache/logs/$k1.fc"
+: > "$I/.claude-swap-backup/cache/logs2/$k1.dirty"; printf 'junk\n' >> "$I/.claude-swap-backup/cache/logs2/$k1.fc"
 assert_eq "$(raw "$I")" "$(raw "$R3")" "a read stopped half way: done again"
-[ -e "$I/.claude-swap-backup/cache/logs/$k1.dirty" ] && fail "the half-way mark is cleared" || pass
+[ -e "$I/.claude-swap-backup/cache/logs2/$k1.dirty" ] && fail "the half-way mark is cleared" || pass
 
 # 8 · a subagent's log takes its agent type from the meta file beside it, read in parts too
 A="$BASE/a"; mkhome "$A"; mkdir -p "$A/$P1/s1/subagents"
@@ -137,7 +137,7 @@ assert_eq "$got" "Explore" "a subagent's calls go to its agent type"
 D="$BASE/d"; mkhome "$D"; cp "$FULL/1.jsonl" "$D/$P1/s1.jsonl"; cp "$FULL/2.jsonl" "$D/$P2/s2.jsonl"
 out="$(SWAP_LOGS_MIN_FREE_MB=999999999 raw "$D")"
 assert_contains "$out" "END" "a nearly full disk: the read still answers"
-n=$(find "$D/.claude-swap-backup/cache" -type f \( -name '*.s' -o -name '*.f7' -o -name '*.tsv' \) ! -name index.tsv | wc -l | tr -d ' ')
+n=$(find "$D/.claude-swap-backup/cache" -type f \( -name '*.s' -o -name '*.f8' -o -name '*.tsv' \) ! -name index.tsv | wc -l | tr -d ' ')
 assert_eq "$n" "0" "a nearly full disk: nothing is written"
 assert_eq "$(raw "$D")" "$ref" "with room again: read as usual"
 
