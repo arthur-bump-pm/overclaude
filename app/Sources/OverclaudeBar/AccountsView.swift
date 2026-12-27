@@ -499,7 +499,7 @@ struct AccountsView: View {
         if !Rules.deadOn(u.email, org: u.organizationUuid, in: s, now: now).isEmpty { return ("Needs a login", DS.bad) }
         if !(u.suspectOn ?? []).isEmpty { return ("Switch didn't take", DS.bad) }
         let used = u.usesWindows ? u.codexWindow?.pct : u.sevenDay?.pct
-        if (used ?? 0) >= 99 { return ("Used up", DS.bad) }
+        if (used ?? 0) >= 99 || u.atLimit { return ("Used up", DS.bad) }
         if let e = Rules.loginEnds(u.email, org: u.organizationUuid, in: s), e.date.timeIntervalSince(now) < Rules.loginSoon {
             return ("\(e.mac) login ends \(Fmt.when(e.date, now: now))", DS.warn)
         }
@@ -611,9 +611,14 @@ struct AccountsView: View {
     private func windowCard(_ u: UsageEntry, _ s: FleetStatus) -> some View {
         let line: String = {
             if u.isGrok { return "Not tied to a Mac · " + u.grokFreshness(now: model.now, checkedAt: s.checkedAt?.date) }
-            let name = u.alias == "codex" ? "primary" : String(u.alias.dropFirst("codex-".count))
-            let set = s.allMacs.filter { ($0.codexProfiles ?? []).contains { $0.name == name } }.map(\.displayName)
-            return set.isEmpty ? "Set up on no Mac that answered" : "Set up on \(set.joined(separator: ", "))"
+            let seats = s.codexSeats(u)
+            let new = seats.filter { $0.seat.active == true }.map(\.mac.displayName)
+            let other = seats.filter { $0.seat.active != true }.map(\.mac.displayName)
+            let age = u.readAge(now: model.now, checkedAt: s.checkedAt?.date) ?? 0
+            let parts = [new.isEmpty ? nil : "New sessions on \(new.joined(separator: ", "))",
+                         other.isEmpty ? nil : "\(new.isEmpty ? "Signed" : "signed") in on \(other.joined(separator: ", "))",
+                         age > PanelList.oldReading ? "last read \(Fmt.age(age)) ago" : nil].compactMap { $0 }
+            return seats.isEmpty ? "Set up on no Mac that answered" : parts.joined(separator: " · ")
         }()
         return VStack(alignment: .leading, spacing: 12) {
             header(u, s, line: line, status: status(u, s))
@@ -675,10 +680,7 @@ struct AccountsView: View {
     }
 
     /// "week" → "Week", "5h" stays "5h".
-    static func windowName(_ l: String?) -> String {
-        guard let l, let f = l.first else { return "Limit" }
-        return f.isLetter ? l.prefix(1).uppercased() + l.dropFirst() : l
-    }
+    static func windowName(_ l: String?) -> String { UsageEntry.windowName(l) }
 
     static func pct(_ t: Double) -> String { "\(AppModel.number(t))%" }
 

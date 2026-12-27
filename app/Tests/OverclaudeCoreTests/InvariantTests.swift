@@ -428,7 +428,7 @@ final class InvariantTests: XCTestCase {
             let sorted = Rules.sortedAccounts(s)
             XCTAssertEqual(sorted.map(\.alias).sorted(), (s.usage ?? []).map(\.alias).sorted())
             for (x, y) in zip(sorted, sorted.dropFirst()) {
-                let ux = !s.macs(on: x.alias).isEmpty, uy = !s.macs(on: y.alias).isEmpty
+                let ux = !s.macsUsing(x).isEmpty, uy = !s.macsUsing(y).isEmpty
                 XCTAssertTrue(ux || !uy, "in use first")
                 if ux == uy {
                     if let rx = Rules.room(x), let ry = Rules.room(y) { XCTAssertGreaterThanOrEqual(rx, ry) }

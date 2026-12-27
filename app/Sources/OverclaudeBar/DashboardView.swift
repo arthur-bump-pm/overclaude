@@ -541,13 +541,9 @@ struct DashboardView: View {
     /// nil: not set up there; "unknown": the Mac didn't answer; otherwise a short
     /// note ("" when there's nothing to add).
     private func codexSetup(_ u: UsageEntry, _ mac: MacStatus) -> String? {
-        guard mac.online == true, let profiles = mac.codexProfiles else { return "unknown" }
-        let name = u.alias == "codex" ? "primary" : String(u.alias.dropFirst("codex-".count))
-        guard let p = profiles.first(where: { $0.name == name }) else { return nil }
-        var notes: [String] = []
-        if p.selected == true { notes.append("new sessions") }
-        if !mac.isThisMac { notes.append("not checked") }
-        return notes.joined(separator: ", ")
+        guard mac.online == true, mac.codexProfiles != nil, let s = model.status else { return "unknown" }
+        guard let seat = s.codexSeats(u).first(where: { $0.mac.id == mac.id })?.seat else { return nil }
+        return seat.active == true ? "new sessions" : ""
     }
 
     private func accountCard(_ u: UsageEntry, _ s: FleetStatus) -> some View {

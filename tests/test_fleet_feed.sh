@@ -69,10 +69,15 @@ chmod +x "$STUB/ssh" "$STUB/cswap"
 export PATH="$STUB:$PATH"
 B="$HOME/.claude-swap-backup"
 printf '[{"name":"primary","plan":"plus","asOf":%s,"windows":[{"pct":30,"resetsAt":%s,"label":"week"}]}]\n' "$NOW" "$(( NOW + 3600 ))" > "$B/cache/codex-usage.json"
+# worker1's own Codex reading: the same login as here under another folder name, 5 minutes
+# newer; and one only that Mac has, in its ~/.codex, named by codex-swap.
+W1CX="[{\"name\":\"team\",\"home\":\"$W1/.codex-accounts/team\",\"active\":true,\"identity\":\"aaa\",\"source\":\"live\",\"plan\":\"plus\",\"asOf\":$NOW,\"windows\":[{\"pct\":64,\"resetsAt\":$(( NOW + 3600 )),\"label\":\"week\"}]},{\"name\":\"primary\",\"home\":\"$W1/.codex\",\"active\":false,\"identity\":\"bbb\",\"source\":\"live\",\"plan\":\"pro\",\"asOf\":$(( NOW - 7200 )),\"limitReached\":\"rate_limit_reached\",\"windows\":[{\"pct\":100,\"resetsAt\":$(( NOW - 60 )),\"label\":\"week\"}]}]"
+printf '%s\n' "$W1CX" > "$WB/cache/codex-usage.json"
 printf '{"hosts":[{"name":"worker1"},{"name":"worker2"},{"name":"gone"}]}\n' > "$B/fleet.json"
 
 mkdir -p "$HOME/.codex" "$W1/.codex" "$W1/.codex-accounts/team" "$W1/.codex-accounts/bad.name"
 printf 'team\n' > "$W1/.codex-accounts/.active"
+printf 'codex-spare\n' > "$W1/.codex-accounts/.primary-name"
 
 mkdir -p "$W1/.codex-accounts/team/sessions/2026/12/02"
 printf '%s\n' 'PRIVATE PROMPT SHOULD NEVER LEAVE FILE' > "$W1/.codex-accounts/team/sessions/2026/12/02/rollout-test-session.jsonl"
@@ -102,7 +107,7 @@ assert_eq "$(printf '%s' "$st" | grep -c 'PRIVATE PROMPT SHOULD NEVER LEAVE FILE
 a1="$(printf '%s' "$w" | jq -c '.accounts[] | select(.email == "work@example.com")')"
 assert_eq "$(printf '%s' "$a1" | jq -r .plan)" "default_claude_max_20x" "remote account plan comes from its config metadata"
 assert_eq "$(printf '%s' "$st" | jq -r '.usage[] | select(.email == "work@example.com") | .plan')" "default_claude_max_20x" "fleet account retains available plan"
-assert_eq "$(printf '%s' "$st" | jq -r '.usage[] | select(.kind == "codex") | .plan')" "plus" "Codex plan comes from its usage cache"
+assert_eq "$(printf '%s' "$st" | jq -r '.usage[] | select(.alias == "codex") | .plan')" "plus" "Codex plan comes from its usage cache"
 assert_eq "$(printf '%s' "$st" | grep -c 'must-not-leak')" "0" "config secrets never appear in fleet output"
 assert_eq "$(printf '%s' "$a1" | jq -r '[.status, .source, .liveStatus] | join(",")')" "ok,self-report,token_expired" "a keychain-blind SSH read gives way to the Mac's own report"
 assert_eq "$(printf '%s' "$a1" | jq -r '[.sevenDay.pct, .fable.pct, .sevenDay.willLastToReset, .sevenDay.expectedPct] | join(",")')" "40,12,true,50" "week %, Fable % and pace from that report"
@@ -137,7 +142,7 @@ u="$(printf '%s' "$st" | jq -c '.usage[] | select(.email == "work@example.com")'
 assert_eq "$(printf '%s' "$u" | jq -r '[.sevenDay.pct, .usageFrom, .room, .best, .fable.pct] | join(",")')" "50,this Mac,50,true,20" "usage per account: the freshest reading wins; room and best"
 assert_eq "$(printf '%s' "$u" | jq -c .activeOn)" '["this Mac","worker1","worker2"]' "and the Macs it is active on"
 assert_eq "$(printf '%s' "$st" | jq -r '.usage[] | select(.email == "personal@example.com") | [.room, (.best // false)] | join(",")')" "10,false" "an account that will not last is not best while one that lasts has room"
-assert_eq "$(printf '%s' "$st" | jq -r '.usage[] | select(.kind == "codex") | [.alias, .room] | join(",")')" "codex,70" "Codex limits are listed too"
+assert_eq "$(printf '%s' "$st" | jq -r '.usage[] | select(.alias == "codex") | [.alias, .room] | join(",")')" "codex,70" "Codex limits are listed too"
 assert_eq "$(jq -r .schema "$B/cache/fleet.json")" "2" "the cache gets the new shape"
 
 txt="$(SWAP_FLEET_DEADLINE=10 "$SG" fleet status --text)"
@@ -165,13 +170,51 @@ sed -i '' 's/"willLastToReset":true/"willLastToReset":null/g' "$STUB/cswap"
 assert_eq "$(SWAP_FLEET_DEADLINE=10 "$SG" fleet status | jq -r '.macs[0].bestTarget')" "work" "an account with no projection counts as lasting"
 mv "$STUB/cswap.keep" "$STUB/cswap"
 
+# A long session's log is searched for its name fast enough that its Mac never misses the
+# deadline over it: 300 MB, with the title at the start, a quote in it, and look-alikes.
+BIG="$W1/.claude/projects/-p/s2.jsonl"
+printf '%s\n' '{"type":"ai-title","aiTitle":"Old","sessionId":"s2"}' '{"type":"ai-title","aiTitle":"Say \"go\" twice","sessionId":"s2"}' \
+  '{"type":"user","message":{"content":"text with \"aiTitle\":\"not this\" in it"}}' > "$BIG"
+perl -e 'my $l = "{\"type\":\"assistant\",\"text\":\"" . ("abc \\\"x\\\" " x 8000) . "\"}\n"; print $l for 1 .. int(3e8 / length $l)' >> "$BIG"
+rm -f "$WB/cache/session-titles/"*
+t0=$(date +%s)
+big="$(SWAP_FLEET_DEADLINE=10 "$SG" fleet status | jq -r '.macs[] | select(.name == "worker1") | "\(.online) \(.sessionList[] | select(.sessionId == "s2") | .name)"')"
+el=$(( $(date +%s) - t0 ))
+assert_eq "$big" 'true Say "go" twice' "a 300 MB session log keeps its Mac online, with the session's name"
+assert_eq "$([ "$el" -le 6 ] && echo yes || echo "no ($el s)")" "yes" "and is searched in a few seconds"
+printf '%s\n' '{"type":"ai-title","aiTitle":"Docs pass","sessionId":"s2"}' > "$BIG"; rm -f "$WB/cache/session-titles/"*
+
+# Codex accounts come from every Mac's own reading, one row per login.
+jq -c --argjson t "$(( NOW - 300 ))" '.[0] += {identity: "aaa", asOf: $t, active: true, source: "live"}' "$B/cache/codex-usage.json" > "$HOME/cx.t" && mv "$HOME/cx.t" "$B/cache/codex-usage.json"
+printf '%s\n' "$W1CX" > "$WB/cache/codex-usage.json"
+cx="$(SWAP_FLEET_DEADLINE=10 "$SG" fleet status | jq -c '[.usage[] | select(.kind == "codex")]')"
+assert_eq "$(printf '%s' "$cx" | jq -r '[.[].alias] | join(",")')" "codex,codex-codex-spare" "one row per Codex login, whatever its folder is called on each Mac"
+assert_eq "$(printf '%s' "$cx" | jq -r '.[0] | [.windows[0].pct, .room, .usageFrom, .plan] | map(tostring) | join(",")')" "64,36,worker1,plus" "the freshest reading wins, from any Mac"
+assert_eq "$(printf '%s' "$cx" | jq -r '.[0].codexOn | map("\(.mac)/\(.profile)/\(.active)") | join(",")')" "this Mac/primary/true,worker1/team/true" "and says where it is signed in"
+assert_eq "$(printf '%s' "$cx" | jq -r '.[1] | [.windows[0].pct, .windows[0].resetsAt, .limitReached, .room] | map(tostring) | join(",")')" "0,null,null,100" "a week whose reset has passed since the reading is empty again"
+assert_eq "$(SWAP_FLEET_DEADLINE=10 "$SG" fleet status | grep -c '"home"')" "0" "Codex folder paths stay on their Mac"
+# An old reading is refreshed by the read itself, not only by a statusline or History.
+mkdir -p "$HOME/.codex/sessions/2026/12/02"
+printf '{"timestamp":"%s","payload":{"rate_limits":{"primary":{"used_percent":77.0,"window_minutes":10080,"resets_at":%s},"secondary":null}}}\n' \
+  "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(( NOW + 3600 ))" > "$HOME/.codex/sessions/2026/12/02/rollout-new.jsonl"
+cp "$B/cache/codex-usage.json" "$HOME/codex.keep"
+jq -c --arg h "$HOME/.codex" --argjson t "$(( NOW - 90000 ))" '.[0] += {home: $h, asOf: $t}' "$HOME/codex.keep" > "$B/cache/codex-usage.json"
+touch -t 202601010000 "$B/cache/codex-usage.json"; rm -f "$B/cache/codex-usage.lock"; rm -f "$WB/cache/codex-usage.json"
+printf '[]' > "$WB/cache/codex-usage.json"
+assert_eq "$(SWAP_FLEET_DEADLINE=10 "$SG" fleet status | jq -r '.usage[] | select(.alias == "codex") | .windows[0].pct | floor')" "77" "fleet status refreshes an old Codex reading itself"
+mv "$HOME/codex.keep" "$B/cache/codex-usage.json"
+
 # A failure in the per-account part never blanks the answer or the cache: the old
 # (schema 1) object stands.
-cp "$B/cache/codex-usage.json" "$HOME/codex.keep"
-printf '[{"name":"primary","windows":"broken"}]\n' > "$B/cache/codex-usage.json"
+printf '[{"name":"primary","windows":"broken"}]\n' > "$B/cache/grok-usage.json"
 st3="$(SWAP_FLEET_DEADLINE=10 "$SG" fleet status)"; rc=$?
 assert_eq "$rc,$(printf '%s' "$st3" | jq -r '[(.macs | length), (.schema // "none"), (.macs[] | select(.name == "worker1") | .sessions)] | map(tostring) | join(",")')" "0,4,none,5" "a broken usage part falls back to the old shape"
 assert_eq "$(jq -r '.macs | length' "$B/cache/fleet.json")" "4" "and the cache is never emptied"
+rm -f "$B/cache/grok-usage.json"
+# A broken Codex cache costs only its own numbers.
+cp "$B/cache/codex-usage.json" "$HOME/codex.keep"
+printf '[{"name":"primary","windows":"broken"}]\n' > "$B/cache/codex-usage.json"
+assert_eq "$(SWAP_FLEET_DEADLINE=10 "$SG" fleet status | jq -r '[.schema, (.usage[] | select(.alias == "codex") | .room)] | map(tostring) | join(",")')" "2,null" "a broken Codex reading leaves the rest standing"
 mv "$HOME/codex.keep" "$B/cache/codex-usage.json"
 
 # fleet swap judges a worker's targets by what SSH saw, never by a self report: with

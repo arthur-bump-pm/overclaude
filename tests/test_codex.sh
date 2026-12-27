@@ -59,7 +59,30 @@ assert_eq "$(jq -sr '[.[] | select(.pct == 93)][0].r' "$HOME/.claude-swap-backup
 out="$(echo '{"model":{"display_name":"M"}}' | SWAP_NO_REFRESH=1 bash "$SL" | strip_ansi)"
 assert_contains "$out" "↳ codex week 93%" "the statusline shows the live figure"
 assert_absent "$(printf '%s\n' "$out" | grep '↳ codex week')" " old)" "a live figure is never marked old"
+# One failed live call: the last good reading stays, with its own time, not an older log
+# line; and it is not logged for History a second time.
+CXC="$HOME/.claude-swap-backup/cache/codex-usage.json"
+seen="$(jq -r '.[] | select(.name=="primary") | .asOf' "$CXC")"
 printf '#!/bin/bash\nexit 1\n' > "$LIVE/codex"
+u="$(PATH="$LIVE:$PATH" OVERCLAUDE_CODEX_LIVE=on "$SG" codex-usage --refresh)"
+assert_eq "$(printf '%s' "$u" | jq -r '.[] | select(.name=="primary") | "\(.source) \(.windows[0].pct) \(.asOf) \(.active)"')" "live 93 $seen true" "a failed live call keeps the last good reading and its time"
+assert_eq "$(jq -sc '[.[] | select(.account == "primary" and .pct == 93)] | length' "$HOME/.claude-swap-backup/cache/codex-history/"*.jsonl)" "1" "a kept reading is not a new one for History"
+jq -c --argjson old "$((NOW - 86400))" 'map(if .name == "primary" then .asOf = $old else . end)' "$CXC" > "$CXC.t" && mv "$CXC.t" "$CXC"
+u="$(PATH="$LIVE:$PATH" OVERCLAUDE_CODEX_LIVE=on "$SG" codex-usage --refresh)"
+assert_eq "$(printf '%s' "$u" | jq -r '.[] | select(.name=="primary") | "\(.source) \(.windows[0].pct | floor)"')" "log 18" "a log line newer than the last live reading wins"
+# Read from the logs, it still says whose login it is (a hash; no network, no token).
+CLAIMS="$(printf '{"https://api.openai.com/auth":{"chatgpt_user_id":"u1"}}' | base64 | tr -d '=\n' | tr '+/' '-_')"
+printf '{"tokens":{"account_id":"a1","id_token":"h.%s.sig"}}' "$CLAIMS" > "$HOME/.codex/auth.json"
+assert_eq "$("$SG" codex-usage --refresh | jq -r '.[] | select(.name=="primary") | "\(.source) \(.identity)"')" "log $(printf '["a1", "u1"]' | shasum -a 256 | cut -d' ' -f1)" "a reading from the logs carries the login's identity"
+rm -f "$HOME/.codex/auth.json"
+# At its limit Codex logs limits without any window: the last line with one counts.
+roll "$HOME/.codex-accounts/capped" "{\"primary\":{\"used_percent\":99.0,\"window_minutes\":10080,\"resets_at\":$((NOW + 3000))},\"secondary\":null}"
+printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":null,"secondary":null,"plan_type":null}}}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  >> "$HOME/.codex-accounts/capped/sessions/2026/10/09/rollout-2026-10-09T15-00-00-abc.jsonl"
+assert_eq "$("$SG" codex-usage --refresh | jq -r '.[] | select(.name=="capped") | .windows[0].pct | floor')" "99" "a log line with no window never blanks the account"
+rm -rf "$HOME/.codex-accounts/capped"
+assert_eq "$("$SG" codex-usage --refresh | jq -r '[.[].name] | index(["capped"])')" "null" "a Codex home that is gone is not kept"
+rm -f "$CXC"
 u="$(PATH="$LIVE:$PATH" OVERCLAUDE_CODEX_LIVE=on "$SG" codex-usage --refresh)"
 assert_eq "$(printf '%s' "$u" | jq -r '.[] | select(.name=="primary") | .source')" "log" "no answer from the server: the logs are used"
 # A notification before the reply, in the same write, is still read.
@@ -76,6 +99,7 @@ u="$(PATH="$LIVE:$PATH" OVERCLAUDE_CODEX_LIVE=on "$SG" codex-usage --refresh)"
 assert_eq "$(printf '%s' "$u" | jq -r '.[] | select(.name=="primary") | "\(.source) \(.windows[0].pct)"')" "live 41" "a notification sharing the reply's write does not hide it"
 assert_eq "$(printf '%s' "$u" | jq -r '.[] | select(.name=="primary") | has("resetCoupons")')" "false" "a server that says nothing about coupons: nothing said"
 # Not signed in: an error reply -> the logs.
+rm -f "$CXC"
 cat > "$LIVE/codex" <<'PY'
 #!/usr/bin/env python3
 import json, sys

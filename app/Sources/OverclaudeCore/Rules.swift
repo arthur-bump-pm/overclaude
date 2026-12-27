@@ -16,6 +16,7 @@ public enum Rules {
     /// 0–100 (a reading over 100% used is no room, not negative room).
     public static func room(_ u: UsageEntry) -> Double? {
         let r: Double
+        if u.atLimit { return 0 }
         if let v = u.room { r = v }
         else if u.usesWindows, let p = u.codexWindow?.pct { r = 100 - p }
         else if let p = u.sevenDay?.pct { r = 100 - p }
@@ -51,7 +52,7 @@ public enum Rules {
     public static func mood(_ u: UsageEntry, in s: FleetStatus, now: Date) -> Mood {
         if u.usesWindows {
             if let r = room(u), r <= 1 { return .sleepy }
-            return u.limitReached == true ? .sleepy : .happy
+            return .happy
         }
         if let r = room(u), r <= 1 { return .sleepy }
         if !deadOn(u.email, org: u.organizationUuid, in: s, now: now).isEmpty { return .worried }
@@ -219,7 +220,7 @@ public enum Rules {
     public static func sortedAccounts(_ s: FleetStatus) -> [UsageEntry] {
         let all = s.usage ?? []
         func key(_ u: UsageEntry) -> (Int, Double) {
-            (s.macs(on: u.alias).isEmpty ? 1 : 0, -(room(u) ?? -1))
+            (s.macsUsing(u).isEmpty ? 1 : 0, -(room(u) ?? -1))
         }
         return all.sorted { key($0) < key($1) }
     }
@@ -241,6 +242,13 @@ public enum Fmt {
         if let t = calendar.date(byAdding: .day, value: 1, to: now), calendar.isDate(date, inSameDayAs: t) { return "tomorrow \(hm)" }
         if abs(date.timeIntervalSince(now)) < 6 * 86400 { return "\(df("EEE").string(from: date)) \(hm)" }
         return df("d MMM").string(from: date)
+    }
+
+    /// `when` for a narrow column: "14:06" today, "Thu 14:06" within a week, else "6 Dec".
+    public static func short(_ date: Date?, now: Date, calendar: Calendar = .current) -> String {
+        guard let date else { return "–" }
+        if calendar.isDate(date, inSameDayAs: now) { return df("HH:mm").string(from: date) }
+        return abs(date.timeIntervalSince(now)) < 6 * 86400 ? df("EEE HH:mm").string(from: date) : df("d MMM").string(from: date)
     }
 
     public static func day(_ date: Date) -> String { df("d MMM").string(from: date) }

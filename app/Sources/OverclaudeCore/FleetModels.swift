@@ -112,6 +112,35 @@ public struct CodexWindow: Decodable, Sendable {
     @Lenient public var label: String?
 }
 
+/// Whether an account is at its limit: Codex names the reason ("rate_limit_reached"),
+/// a plain true/false is read too.
+public struct LimitMark: Decodable, Sendable, Equatable {
+    public let reached: Bool
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let b = try? c.decode(Bool.self) { reached = b } else { reached = !(try c.decode(String.self)).isEmpty }
+    }
+}
+
+/// One Mac's sign-in to a Codex account (`fleet status`'s codexOn).
+public struct CodexSeat: Decodable, Sendable, Equatable {
+    /// The Mac's fleet name (MacStatus.name), and the Codex folder's name there.
+    public let mac: String
+    @Lenient public var profile: String?
+    /// New Codex sessions on that Mac use this account.
+    @Lenient public var active: Bool?
+    /// Its last session's last write, when there was one in the last day.
+    @Lenient public var usedAt: FlexDate?
+
+    public init(mac: String, profile: String?, active: Bool?, usedAt: Date?) {
+        self.mac = mac; self.profile = profile; self.active = active; self.usedAt = usedAt.map(FlexDate.init)
+    }
+
+    public static func == (a: CodexSeat, b: CodexSeat) -> Bool {
+        a.mac == b.mac && a.profile == b.profile && a.active == b.active && a.usedAt == b.usedAt
+    }
+}
+
 /// One naming rule for Codex accounts everywhere: the primary account shows its set
 /// name (or "codex", the CLI's own default), a named profile shows as "codex-<name>".
 public enum CodexDisplayName {
@@ -176,7 +205,9 @@ public struct UsageEntry: Decodable, Sendable, Identifiable {
     @Lenient public var suspectOn: [String]?
     @Lenient public var best: Bool?
     @Lenient public var windows: [CodexWindow]?
-    @Lenient public var limitReached: Bool?
+    @Lenient public var limitReached: LimitMark?
+    /// Codex: the Macs signed in to it (nil from a swap-guard before 1.20.4).
+    @Lenient public var codexOn: [CodexSeat]?
     /// The last reset coupon or Fable reset of the running week (Claude), read off its
     /// week %: Claude does not say how many coupons are left.
     @Lenient public var earlyReset: EarlyReset?
@@ -239,6 +270,31 @@ public struct UsageEntry: Decodable, Sendable, Identifiable {
         }
     }
 
+    /// Its own service says it is at a limit, whatever the percentage reads.
+    public var atLimit: Bool { limitReached?.reached == true }
+
+    /// The % used of the window that counts: the week, or Codex's and Grok's fullest one.
+    public var usedPct: Double? { usesWindows ? codexWindow?.pct : sevenDay?.pct }
+
+    /// The account's other limit (Fable; Codex's 5-hour window), with its short name.
+    public var otherLimit: (label: String, pct: Double)? {
+        guard usesWindows else { return fable?.pct.map { ("Fable", $0) } }
+        let bind = codexWindow
+        guard let o = (windows ?? []).first(where: { $0.label != bind?.label }), let p = o.pct else { return nil }
+        return (Self.windowName(o.label), p)
+    }
+
+    /// "Week", "5h": a window's label as shown.
+    public static func windowName(_ label: String?) -> String {
+        guard let label, let c = label.first else { return "Limit" }
+        return c.isNumber ? label : label.capitalized
+    }
+
+    /// How old its reading is now.
+    public func readAge(now: Date, checkedAt: Date?) -> Double? {
+        usageAgeSeconds.map { $0 + (checkedAt.map { max(0, now.timeIntervalSince($0)) } ?? 0) }
+    }
+
     public var isCodex: Bool { kind == "codex" }
     public var isGrok: Bool { kind == "grok" }
     public var usesWindows: Bool { isCodex || isGrok }
@@ -256,20 +312,12 @@ public struct UsageEntry: Decodable, Sendable, Identifiable {
     /// Claude shows its Fable limit; Codex/Grok show their other window ("5h 12%"),
     /// or the binding window's name when there is only one ("Week").
     public var sideLabel: String {
-        guard usesWindows else { return fable?.pct.map { "Fable \(Fmt.int($0.rounded()))%" } ?? "" }
-        let bind = codexWindow
-        if let other = (windows ?? []).first(where: { $0.label != bind?.label }), let p = other.pct {
-            return "\((other.label ?? "Limit").capitalized) \(Fmt.int(p.rounded()))%"
-        }
-        return bind?.label?.capitalized ?? ""
+        if let o = otherLimit { return "\(o.label) \(Fmt.int(o.pct.rounded()))%" }
+        return usesWindows ? codexWindow?.label.map(Self.windowName) ?? "" : ""
     }
 
     /// The percentage the side label shows, for its colour (nil: a plain name).
-    public var sidePct: Double? {
-        guard usesWindows else { return fable?.pct }
-        let bind = codexWindow
-        return (windows ?? []).first(where: { $0.label != bind?.label })?.pct
-    }
+    public var sidePct: Double? { otherLimit?.pct }
 
     /// Grok readings are recorded snapshots; their age grows between fleet polls.
     public func grokFreshness(now: Date, checkedAt: Date?) -> String {
@@ -404,6 +452,33 @@ public struct FleetStatus: Decodable, Sendable {
     /// Macs currently on an account (by alias), from each Mac's own active account.
     public func macs(on alias: String) -> [MacStatus] {
         allMacs.filter { $0.online == true && $0.activeAlias == alias }
+    }
+
+    /// Macs whose work goes to an account now: the Claude account each is on, or the
+    /// Codex account its new sessions use.
+    public func macsUsing(_ u: UsageEntry) -> [MacStatus] {
+        guard u.usesWindows else { return macs(on: u.alias) }
+        return u.isCodex ? codexSeats(u).filter { $0.seat.active == true }.map(\.mac) : []
+    }
+
+    /// The Macs signed in to a Codex account, with how each uses it. An older swap-guard
+    /// only sends folder names, so there the name decides.
+    public func codexSeats(_ u: UsageEntry) -> [(mac: MacStatus, seat: CodexSeat)] {
+        guard u.isCodex else { return [] }
+        if let on = u.codexOn {
+            return allMacs.flatMap { m in on.filter { $0.mac == m.name }.map { (m, $0) } }
+        }
+        let name = u.alias == "codex" ? "primary" : String(u.alias.dropFirst("codex-".count))
+        return allMacs.compactMap { m in
+            (m.codexProfiles ?? []).first { $0.name == name }.map {
+                (m, CodexSeat(mac: m.name, profile: $0.name, active: $0.selected, usedAt: nil))
+            }
+        }
+    }
+
+    /// The Codex account new sessions on a Mac use.
+    public func codexAccount(on m: MacStatus) -> UsageEntry? {
+        codex.first { codexSeats($0).contains { $0.mac.id == m.id && $0.seat.active == true } }
     }
 
     public struct NoMacs: Error, CustomStringConvertible {

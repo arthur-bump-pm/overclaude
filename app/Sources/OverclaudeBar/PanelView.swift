@@ -7,10 +7,13 @@ struct PanelView: View {
     var openSettings: () -> Void = {}
     var openDashboard: () -> Void = {}
 
-    /// When set, the account list scrolls inside this height (a short screen).
+    /// When set, the Macs and accounts scroll inside this height (see `tallest`).
     var maxHeight: CGFloat? = nil
 
-    static let width: CGFloat = 320
+    static let width: CGFloat = 360
+    /// The panel never grows past this, however many Macs and accounts there are: the
+    /// lists scroll between the headline and the footer.
+    static let tallest: CGFloat = 620
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -45,9 +48,9 @@ struct PanelView: View {
                 .animation(Motion.soft, value: model.pendingMove)
                 .animation(Motion.soft, value: model.toast)
                 if let h = maxHeight {
-                    ScrollView(.vertical, showsIndicators: false) { accounts(s) }.frame(height: h)
+                    ScrollView(.vertical) { lists(s) }.frame(height: h)
                 } else {
-                    accounts(s)
+                    lists(s)
                 }
                 Divider().overlay(DS.line)
                 footer(s)
@@ -83,78 +86,57 @@ struct PanelView: View {
 
     // MARK: this Mac
 
-    @ViewBuilder
     private func summary(_ s: FleetStatus) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-        if let d = Rules.advice(s, now: model.now) { decision(d).padding(.horizontal, 4).padding(.bottom, 2) }
         let issues = Rules.loginIssues(s, now: model.now)
-        if let i = issues.first { loginLine(i, more: issues.count - 1) }
-        if let a = model.activeHere {
-            let c = model.character(a.alias)
-            let m = mood(a)
-            let st = status(a, s)
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("This Mac").font(DS.font(12.5, .heavy))
-                    Spacer()
-                    Text(model.thisMac?.displayName ?? "").font(DS.font(11, .semibold)).foregroundStyle(DS.muted)
-                }
-                HStack(spacing: 10) {
-                    Face(character: c, mood: m, size: 36, live: model.panelVisible)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(a.title).font(DS.font(15, .heavy)).lineLimit(1)
-                        HStack(spacing: 5) {
-                            Circle().fill(st.color).frame(width: 6, height: 6)
-                            Text(st.text).font(DS.font(11.5, .semibold)).foregroundStyle(st.color == DS.good ? DS.muted : st.color)
-                                .lineLimit(1)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
-                VStack(spacing: 7) {
-                    Meter(label: "Week", used: a.sevenDay?.pct, pace: a.sevenDay?.expectedPct, tint: DS.main(c), big: true)
-                    if let f = a.fable?.pct {
-                        Meter(label: "Fable", used: f, pace: nil, tint: DS.main(c), big: true, light: true)
-                    }
-                }
-                // The headline already gives the reset; say it here only when it doesn't.
-                let headlineSaysReset = Rules.advice(s, now: model.now).map { $0.kind != .stuck && $0.alias == a.alias } ?? false
-                let pace = (a.sevenDay?.expectedPct).map { "Even pace would be \(Int($0))% by now" }
-                let reset = headlineSaysReset ? nil : "Resets \(Fmt.when(a.sevenDay?.resetsAt?.date, now: model.now))"
-                if let line = [reset, pace, a.earlyResetText(now: model.now)].compactMap({ $0 }).joined(separator: " · ").nilIfEmpty {
-                    Text(line).font(DS.font(10.5, .medium)).foregroundStyle(DS.muted)
-                }
-            }
-            .panelCard()
-        } else {
-            Text("This Mac isn't on a Claude account Huddle knows.").font(DS.font(13, .bold))
-                .frame(maxWidth: .infinity, alignment: .leading).panelCard()
-        }
-
+        return VStack(alignment: .leading, spacing: 10) {
+            headline(s).padding(.horizontal, 4)
+            if let i = issues.first { loginLine(i, more: issues.count - 1) }
         }
         .padding(.horizontal, 10).padding(.top, 12)
     }
 
-    /// The lead: what to do with this Mac's account, and until when.
-    private func decision(_ d: Rules.Advice) -> some View {
+    /// The lead: what to do with this Mac's account, until when, and what is wrong with
+    /// it if something is. The numbers themselves are in its row below.
+    @ViewBuilder
+    private func headline(_ s: FleetStatus) -> some View {
         let now = model.now
-        let verb: String
-        let icon: String
-        let color: Color
-        switch d.kind {
-        case .stay: verb = "Stay on \(d.alias)"; icon = "checkmark.circle.fill"; color = DS.good
-        case .move: verb = "Move to \(d.alias)"; icon = "arrow.right.circle.fill"; color = DS.warn
-        case .stuck: verb = "No better account for \(model.thisMac?.displayName ?? "this Mac")"; icon = "exclamationmark.circle.fill"; color = DS.bad
+        if let a = model.activeHere {
+            let st = status(a, s)
+            let d = Rules.advice(s, now: now)
+            HStack(spacing: 11) {
+                Face(character: model.character(a.alias), mood: mood(a), size: 38, live: model.panelVisible)
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(verdict(d, a)).font(DS.font(14.5, .heavy)).lineLimit(1).minimumScaleFactor(0.85)
+                    Text(until(d, a)).font(DS.font(11.5, .semibold)).foregroundStyle(DS.muted).lineLimit(1)
+                    if st.color != DS.good {
+                        Text(st.text).font(DS.font(11, .bold)).foregroundStyle(st.color).lineLimit(1).minimumScaleFactor(0.85)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .accessibilityElement(children: .combine)
+        } else {
+            Text("This Mac isn't on a Claude account Huddle knows.").font(DS.font(13, .bold))
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        let parts = [verb]
-            + (d.kind == .stuck ? [] : [d.left.map { "\(Int($0.rounded()))% of week left" }].compactMap { $0 })
-            + [d.resets.map { (d.kind == .stuck ? "\(d.alias) resets " : "resets ") + Fmt.when($0, now: now) }].compactMap { $0 }
-        return HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Image(systemName: icon).font(.system(size: 11, weight: .bold)).foregroundStyle(color)
-            Text(parts.joined(separator: " · ")).font(DS.font(12.5, .heavy)).lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
+    }
+
+    private func verdict(_ d: Rules.Advice?, _ a: UsageEntry) -> String {
+        switch d?.kind {
+        case .stay: return "Stay on \(a.displayName)"
+        case .move: return "Move to \(d?.alias ?? "")"
+        case .stuck: return "No better account for \(model.thisMac?.displayName ?? "this Mac")"
+        case nil: return "On \(a.displayName)"
         }
+    }
+
+    private func until(_ d: Rules.Advice?, _ a: UsageEntry) -> String {
+        let now = model.now
+        if d?.kind == .stuck { return "\(a.displayName) resets \(Fmt.when(a.resetsAt, now: now))" }
+        let left = d?.left ?? Rules.room(a)
+        let resets = d?.resets ?? a.resetsAt
+        return [left.map { "\(Int($0.rounded()))% of week left" }, resets.map { "resets \(Fmt.when($0, now: now))" }]
+            .compactMap { $0 }.joined(separator: " · ")
     }
 
     /// The most urgent login problem: which Mac, which account, when, and the way to renew it.
@@ -315,126 +297,252 @@ struct PanelView: View {
         .panelCard(padding: 0)
     }
 
-    // MARK: accounts
+    // MARK: Macs and accounts
 
-    private func accounts(_ s: FleetStatus) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // One group per company, each in the usual order (most room first).
-            let all = Rules.sortedAccounts(s)
-            let groups: [(String, [UsageEntry])] = [
-                ("Claude", all.filter { !$0.isCodex && !$0.isGrok }),
-                ("Codex", all.filter(\.isCodex)),
-                ("Grok · via Cursor", all.filter(\.isGrok)),
-            ].filter { !$0.1.isEmpty }
-            ForEach(Array(groups.enumerated()), id: \.offset) { i, g in
-                let room = g.1.filter { u in ((u.usesWindows ? u.codexWindow?.pct : u.sevenDay?.pct) ?? 0) < 100 && u.limitReached != true }.count
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(g.0).font(DS.font(12.5, .heavy))
-                        Spacer()
-                        Text(g.1.count == 1 ? (room == 1 ? "has room" : "used up")
-                             : room == g.1.count ? "all \(g.1.count) have room" : "\(room) of \(g.1.count) \(room == 1 ? "has" : "have") room")
-                            .font(DS.font(11, .semibold)).foregroundStyle(room == 0 ? DS.warn : DS.muted)
+    private func lists(_ s: FleetStatus) -> some View {
+        VStack(spacing: 8) {
+            macsCard(s)
+            accountsCard(s)
+        }
+        .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 10)
+    }
+
+    /// Opens or closes a row's details; the panel then takes its new height.
+    private func toggle(_ item: AppModel.PanelItem) {
+        animate(Motion.soft) { model.panelOpen = model.panelOpen == item ? nil : item }
+        model.onChange?()
+    }
+
+    /// Every Mac of the fleet on one line: what it runs Claude and Codex on, and how
+    /// many of its sessions are working.
+    private func macsCard(_ s: FleetStatus) -> some View {
+        let codex = !s.codex.isEmpty
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: Col.gap) {
+                Text("Macs").font(DS.font(12, .heavy)).frame(maxWidth: .infinity, alignment: .leading)
+                colLabel("Claude").frame(width: Col.on, alignment: .leading)
+                if codex { colLabel("Codex").frame(width: Col.on, alignment: .leading) }
+                colLabel("Busy").frame(width: Col.busy, alignment: .trailing)
+            }
+            .padding(.horizontal, 12).padding(.top, 9).padding(.bottom, 3)
+            ForEach(s.allMacs) { m in macRow(m, s, codex: codex) }
+        }
+        .padding(.bottom, 5)
+        .panelCard(padding: 0)
+    }
+
+    private func macRow(_ m: MacStatus, _ s: FleetStatus, codex: Bool) -> some View {
+        let open = model.panelOpen == .mac(m.id)
+        let age = m.dataAge(now: model.now, checkedAt: s.checkedAt?.date)
+        return VStack(alignment: .leading, spacing: 0) {
+            Button { toggle(.mac(m.id)) } label: {
+                HStack(spacing: Col.gap) {
+                    HStack(spacing: 6) {
+                        Circle().fill(m.online == false ? DS.bad : DS.good).frame(width: 6, height: 6)
+                        Text(m.displayName).font(DS.font(12, m.isThisMac ? .heavy : .bold)).lineLimit(1)
                     }
-                    .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 2)
-                    ForEach(g.1) { u in accountRow(u, s).padding(.horizontal, -2) }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if m.online == false {
+                        Text("Not answering" + (age.map { " · read \(Fmt.age($0)) ago" } ?? ""))
+                            .font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted).lineLimit(1)
+                    } else {
+                        onAccount(m.activeAlias.flatMap { s.usage(alias: $0) }, s).frame(width: Col.on, alignment: .leading)
+                        if codex { onAccount(s.codexAccount(on: m), s).frame(width: Col.on, alignment: .leading) }
+                        Text("\(m.busy ?? 0)/\(m.sessions ?? 0)").font(DS.font(11, .bold)).monospacedDigit()
+                            .foregroundStyle((m.busy ?? 0) > 0 ? DS.ink : DS.muted)
+                            .frame(width: Col.busy, alignment: .trailing)
+                    }
                 }
-                .padding(.bottom, 4)
-                .panelCard(padding: 0)
-                .padding(.horizontal, 10).padding(.top, 8)
+                .padding(.horizontal, 12).frame(height: 25).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).hoverRow(radius: 7, inset: -5).pointingHand()
+            .help(m.online == false ? "\(m.displayName) isn't answering" : "\(Fmt.count(m.sessions ?? 0, "Claude session")), \(m.busy ?? 0) busy · click for the list")
+            if open {
+                SessionList(mac: m, age: age, codex: codexLine(m, s)).padding(.horizontal, 12).padding(.top, 2).padding(.bottom, 6)
+                    .transition(.opacity)
             }
         }
-        .padding(.bottom, 10)
+    }
+
+    /// The account a Mac is on: its face and name.
+    @ViewBuilder
+    private func onAccount(_ u: UsageEntry?, _ s: FleetStatus) -> some View {
+        if let u {
+            HStack(spacing: 4) {
+                Face(character: model.character(u.alias), mood: mood(u), size: 16)
+                // The column already says Codex.
+                Text(u.isCodex && u.displayName.hasPrefix("codex-") ? String(u.displayName.dropFirst(6)) : u.displayName)
+                    .font(DS.font(11, .semibold)).lineLimit(1)
+                    .foregroundStyle(!PanelList.hasRoom(u) ? DS.bad : DS.ink)
+            }
+        } else {
+            Text("–").font(DS.font(11, .semibold)).foregroundStyle(DS.faint)
+        }
+    }
+
+    /// "Codex: codex-work last used today 14:06" for a Mac's details.
+    private func codexLine(_ m: MacStatus, _ s: FleetStatus) -> String? {
+        let last = s.codex.compactMap { u in
+            s.codexSeats(u).filter { $0.mac.id == m.id }.compactMap(\.seat.usedAt?.date).max().map { (u.displayName, $0) }
+        }.max { $0.1 < $1.1 }
+        return last.map { "Codex: \($0.0) last used \(Fmt.when($0.1, now: model.now))" }
+    }
+
+    /// Every account of every company in one table: how much is used and when it resets.
+    private func accountsCard(_ s: FleetStatus) -> some View {
+        let groups = PanelList.groups(s, fullAt: model.fullAt, open: model.panelUnfolded)
+        return VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(groups.enumerated()), id: \.element.id) { i, g in
+                if i > 0 { Divider().overlay(DS.line).padding(.horizontal, 12).padding(.top, 5) }
+                // A company with one account needs no heading: its row says it all.
+                if i == 0 || g.total > 1 { HStack(spacing: Col.gap) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(g.title).font(DS.font(12, .heavy))
+                        Text(g.roomText).font(DS.font(10.5, .semibold)).foregroundStyle(g.withRoom == 0 ? DS.warn : DS.muted).lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if i == 0 {
+                        colLabel("Used").frame(width: Col.pct, alignment: .trailing)
+                        colLabel("Resets").frame(width: Col.reset, alignment: .trailing)
+                    }
+                }
+                .padding(.horizontal, 12).padding(.top, i == 0 ? 9 : 8).padding(.bottom, 3) } else { Color.clear.frame(height: 4) }
+                ForEach(g.rows) { u in accountRow(u, s) }
+                if !g.folded.isEmpty { foldLine(g) }
+            }
+        }
+        .padding(.bottom, 5)
+        .panelCard(padding: 0)
     }
 
     private func accountRow(_ u: UsageEntry, _ s: FleetStatus) -> some View {
         let c = model.character(u.alias)
-        let macs = u.usesWindows ? [] : s.macs(on: u.alias)
-        let idle = macs.isEmpty && !u.usesWindows
-        let m = Rules.mood(u, in: s, now: model.now)
-        let used = u.usesWindows ? u.codexWindow?.pct : u.sevenDay?.pct
-        let note = rowNote(u, s, macs)
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .center, spacing: 9) {
-                Face(character: c, mood: m, size: 26)
-                VStack(alignment: .leading, spacing: 4) {
-                    // Chips beside the name when they fit; otherwise on their own line,
-                    // so every Mac stays clickable.
-                    ViewThatFits(in: .horizontal) {
-                        nameLine(u, note) { chips(macs, dots: true) }
-                        nameLine(u, note) { chips(macs, dots: false) }
-                        VStack(alignment: .leading, spacing: 4) {
-                            nameLine(u, note) { EmptyView() }
-                            ViewThatFits(in: .horizontal) {
-                                chips(macs, dots: true)
-                                chips(macs, dots: false)
+        let using = s.macsUsing(u)
+        let here = u.alias == model.activeHere?.alias
+        let dead = !Rules.deadOn(u.email, org: u.organizationUuid, in: s, now: model.now).isEmpty
+        let old = isOld(u, s)
+        return VStack(alignment: .leading, spacing: 0) {
+            Button { toggle(.account(u.alias)) } label: {
+                HStack(spacing: Col.gap) {
+                    Face(character: c, mood: mood(u), size: 20)
+                    HStack(spacing: 5) {
+                        Text(u.displayName).font(DS.font(12, here ? .heavy : .bold)).lineLimit(1)
+                        if !using.isEmpty {
+                            HStack(spacing: 2) {
+                                Image(systemName: "laptopcomputer").font(.system(size: 8.5, weight: .semibold))
+                                if using.count > 1 { Text("\(using.count)").font(DS.font(9.5, .bold)) }
                             }
+                            .foregroundStyle(DS.muted).fixedSize()
+                            .help("In use on \(using.map(\.displayName).joined(separator: ", "))")
                         }
                     }
-                    // Every row reads the same: one meter (the week for Claude, the binding
-                    // window for Codex and Grok) and one short label beside it.
-                    HStack(spacing: 8) {
-                        Meter(label: nil, used: used, pace: nil, tint: DS.main(c), big: false)
-                        Text(u.sideLabel).font(DS.font(10, .semibold))
-                            .foregroundStyle(Meter.color(u.sidePct, tint: DS.muted))
-                            .frame(width: 58, alignment: .leading)
-                    }
-                    .help(u.isGrok ? u.grokFreshness(now: model.now, checkedAt: s.checkedAt?.date) : "")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    TwinBar(used: u.usedPct, other: u.otherLimit?.pct, pace: using.isEmpty ? nil : u.sevenDay?.expectedPct, tint: DS.main(c))
+                        .frame(width: Col.bar)
+                        .opacity(old ? 0.45 : 1)
+                    Text(u.usedPct.map { "\(Int($0.rounded()))%" } ?? "–").font(DS.font(12, .heavy)).monospacedDigit()
+                        .foregroundStyle(old ? DS.faint : !PanelList.hasRoom(u) ? DS.bad : DS.ink)
+                        .frame(width: Col.pct, alignment: .trailing)
+                    Text(dead ? "Sign in" : Fmt.short(u.resetsAt, now: model.now))
+                        .font(DS.font(10.5, dead ? .heavy : .semibold)).monospacedDigit().lineLimit(1)
+                        .foregroundStyle(dead ? DS.bad : DS.muted)
+                        .frame(width: Col.reset, alignment: .trailing)
                 }
+                .padding(.horizontal, 12).frame(height: 27)
+                // This Mac's account, picked out in its own colour.
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(here ? DS.wash(c) : .clear).padding(.horizontal, 5))
+                .contentShape(Rectangle())
             }
-            if let open = macs.first(where: { $0.id == model.expandedMac }) {
-                SessionList(mac: open, age: open.dataAge(now: model.now, checkedAt: model.status?.checkedAt?.date)).padding(.leading, 35)
-                    .transition(.asymmetric(insertion: .opacity.combined(with: .scale(scale: 0.96, anchor: .topLeading)),
-                                            removal: .opacity))
+            .buttonStyle(.plain).hoverRow(radius: 8, inset: -5).pointingHand()
+            .help(rowHelp(u))
+            if model.panelOpen == .account(u.alias) {
+                details(u, s, using).padding(.horizontal, 12).padding(.top, 3).padding(.bottom, 6).transition(.opacity)
             }
-        }
-        .padding(.horizontal, 14).padding(.vertical, 6)
-        .opacity(idle ? 0.6 : 1)
-        // A row with Macs on it opens its first Mac's sessions (the chips pick others);
-        // a row with none has nothing to open, so it doesn't light up.
-        .modifier(RowOpen(on: macs.first.map { first in {
-            animate(Motion.soft) {
-                model.expandedMac = macs.contains { $0.id == model.expandedMac } ? nil : first.id
-            }
-        } }))
-    }
-
-    private func nameLine<C: View>(_ u: UsageEntry, _ note: (text: String, color: Color), @ViewBuilder chips: () -> C) -> some View {
-        HStack(spacing: 5) {
-            Text(u.title).font(DS.font(12.5, .bold)).lineLimit(1)
-            chips()
-            Spacer(minLength: 4)
-            Text(note.text).font(DS.font(10.5, note.color == DS.muted ? .medium : .bold))
-                .foregroundStyle(note.color).lineLimit(1).fixedSize()
         }
     }
 
-    private func chips(_ macs: [MacStatus], dots: Bool) -> some View {
-        HStack(spacing: 4) {
-            ForEach(macs) { mac in
-                Button {
-                    animate(Motion.soft) { model.expandedMac = model.expandedMac == mac.id ? nil : mac.id }
-                } label: {
-                    MacChip(mac: mac, selected: model.expandedMac == mac.id, dots: dots)
-                }.buttonStyle(PressStyle(scale: 0.93))
-            }
-        }.fixedSize()
+    private func isOld(_ u: UsageEntry, _ s: FleetStatus) -> Bool {
+        !u.isGrok && (u.readAge(now: model.now, checkedAt: s.checkedAt?.date) ?? 0) > PanelList.oldReading
     }
 
-    /// The one date that matters for a row: when it runs out (red), when it's back,
-    /// or when it resets.
-    private func rowNote(_ u: UsageEntry, _ s: FleetStatus, _ macs: [MacStatus]) -> (text: String, color: Color) {
+    /// The two bars in words.
+    private func rowHelp(_ u: UsageEntry) -> String {
+        let main = u.usesWindows ? UsageEntry.windowName(u.codexWindow?.label) : "Week"
+        return ["\(main) \(Fmt.pct(u.usedPct)) used", u.otherLimit.map { "\($0.label) \(Fmt.pct($0.pct)) (the thin bar)" }]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// What a row leaves out: the plan, both limits, how long it lasts, where it is used,
+    /// its reset coupon, and how old an old reading is.
+    private func details(_ u: UsageEntry, _ s: FleetStatus, _ using: [MacStatus]) -> some View {
+        let c = model.character(u.alias)
         let now = model.now
-        if u.usesWindows {
-            if let r = Rules.room(u), r <= 1 { return ("Back \(Fmt.when(u.resetsAt, now: now))", DS.muted) }
-            return (u.resetsAt.map { "Resets \(Fmt.when($0, now: now))" } ?? "Reset unknown", DS.muted)
+        let st = u.usesWindows ? nil : status(u, s)
+        let seats = s.codexSeats(u).map(\.mac)
+        let idle = seats.filter { m in !using.contains { $0.id == m.id } }.map(\.displayName)
+        let usedOn = using.isEmpty ? nil : (u.isCodex ? "New sessions on " : "In use on ") + using.map(\.displayName).joined(separator: ", ")
+        let lines: [String] = [
+            usedOn,
+            idle.isEmpty ? nil : "Signed in on " + idle.joined(separator: ", "),
+            u.earlyResetText(now: now) ?? u.couponsLeftText(now: now),
+            u.isGrok ? u.grokFreshness(now: now, checkedAt: s.checkedAt?.date)
+                : isOld(u, s) ? u.readAge(now: now, checkedAt: s.checkedAt?.date).map { "Last read \(Fmt.age($0)) ago" } : nil,
+        ].compactMap { $0 }
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text((u.plan ?? "").isEmpty ? "Plan unknown" : u.planLabel).font(DS.font(11, .heavy))
+                Spacer()
+                Text(u.resetsAt.map { "Resets \(Fmt.when($0, now: now))" } ?? "Reset unknown").foregroundStyle(DS.muted)
+            }
+            Meter(label: u.usesWindows ? UsageEntry.windowName(u.codexWindow?.label) : "Week", used: u.usedPct,
+                  pace: u.sevenDay?.expectedPct, tint: DS.main(c), big: false, track: DS.card)
+            if let o = u.otherLimit {
+                Meter(label: o.label, used: o.pct, pace: nil, tint: DS.main(c), big: false, light: true, track: DS.card)
+            }
+            if let st, st.color != DS.good || !using.isEmpty { Text(st.text).foregroundStyle(st.color == DS.good ? DS.muted : st.color) }
+            ForEach(lines, id: \.self) { Text($0).foregroundStyle(DS.muted).fixedSize(horizontal: false, vertical: true) }
         }
-        if !Rules.deadOn(u.email, org: u.organizationUuid, in: s, now: now).isEmpty { return ("Needs a login", DS.bad) }
-        if let r = Rules.room(u), r <= 1 { return ("Back \(Fmt.when(u.sevenDay?.resetsAt?.date, now: now))", DS.muted) }
-        if u.sevenDay?.willLastToReset == false, let o = u.sevenDay?.projectedExhaustionAt?.date, !macs.isEmpty {
-            return ("Out \(Fmt.roughly(o, now: now))", DS.bad)
+        .font(DS.font(10.5, .semibold))
+        .padding(.horizontal, 9).padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: DS.radiusChip, style: .continuous).fill(DS.row))
+    }
+
+    /// The used-up accounts of a company on one line; a click shows their rows.
+    private func foldLine(_ g: PanelList.Group) -> some View {
+        let open = model.panelUnfolded.contains(g.id)
+        return Button {
+            animate(Motion.soft) { if open { model.panelUnfolded.remove(g.id) } else { model.panelUnfolded.insert(g.id) } }
+            model.onChange?()
+        } label: {
+            HStack(spacing: 8) {
+                HStack(spacing: -7) {
+                    ForEach(g.folded.prefix(4)) { u in
+                        Face(character: model.character(u.alias), mood: .sleepy, size: 18)
+                            .overlay(Circle().strokeBorder(DS.card, lineWidth: 1.5))
+                    }
+                }
+                Text(open ? "Hide \(g.folded.count) used up"
+                     : "\(g.folded.count) used up" + (g.firstBack.map { " · first back \(Fmt.when($0, now: model.now))" } ?? ""))
+                    .font(DS.font(11, .semibold)).foregroundStyle(DS.muted).lineLimit(1)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .bold)).foregroundStyle(DS.faint)
+                    .rotationEffect(.degrees(open ? 180 : 0))
+            }
+            .padding(.horizontal, 12).frame(height: 27).contentShape(Rectangle())
         }
-        return ("Resets \(Fmt.when(u.sevenDay?.resetsAt?.date, now: now))", DS.muted)
+        .buttonStyle(.plain).hoverRow(radius: 8, inset: -5).pointingHand()
+        .help(g.folded.map(\.displayName).joined(separator: ", "))
+    }
+
+    private func colLabel(_ t: String) -> some View {
+        Text(t).font(DS.font(10, .semibold)).foregroundStyle(DS.faint).lineLimit(1)
+    }
+
+    /// The tables' columns.
+    private enum Col {
+        static let gap: CGFloat = 8
+        static let bar: CGFloat = 60, pct: CGFloat = 40, reset: CGFloat = 60
+        static let on: CGFloat = 88, busy: CGFloat = 32
     }
 
     // MARK: footer
@@ -515,6 +623,8 @@ struct Meter: View {
     let big: Bool
     /// A lighter fill, for the bar under the main one (Fable under Week).
     var light = false
+    /// The empty part: DS.row, or a lighter one on a grey card.
+    var track: Color = DS.row
 
     static func color(_ used: Double?, tint: Color) -> Color {
         guard let u = used else { return tint }
@@ -535,7 +645,7 @@ struct Meter: View {
             }
             GeometryReader { g in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(DS.row)
+                    Capsule().fill(track)
                     Capsule().fill(Self.color(used, tint: tint).opacity(light ? 0.5 : 1)).frame(width: used == nil ? 0 : max(big ? 6 : 4, g.size.width * u))
                     if let p = pace, p > 0 {
                         Capsule().fill(DS.ink.opacity(0.55)).frame(width: 2, height: big ? 12 : 8)
@@ -557,32 +667,37 @@ struct Meter: View {
     }
 }
 
-/// A small Mac chip: name and one dot per session (filled = busy).
-struct MacChip: View {
-    let mac: MacStatus
-    var selected = false
-    var dots = true
+/// A row's bar: the limit that counts, and its other limit as a thin line under it
+/// (Fable, or Codex's 5-hour window), each in the usual colours.
+struct TwinBar: View {
+    let used: Double?
+    let other: Double?
+    let pace: Double?
+    let tint: Color
 
     var body: some View {
-        let list = mac.sessionList ?? []
-        HStack(spacing: 3) {
-            Text(mac.displayName).font(DS.font(9.5, .bold))
-            if dots {
-                ForEach(Array(list.prefix(5).enumerated()), id: \.offset) { _, s in
-                    Circle().strokeBorder(DS.ink.opacity(0.7), lineWidth: 1)
-                        .background(Circle().fill(s.isBusy ? DS.ink.opacity(0.7) : .clear))
-                        .frame(width: 5, height: 5)
+        VStack(spacing: 2) {
+            line(used, height: 5, faded: false)
+            if other != nil { line(other, height: 2, faded: true) }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func line(_ v: Double?, height: CGFloat, faded: Bool) -> some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                Capsule().fill(DS.ink.opacity(0.09))
+                if let v, v > 0 {
+                    Capsule().fill(Meter.color(v, tint: tint.opacity(faded ? 0.6 : 1)))
+                        .frame(width: max(height, g.size.width * min(1, v / 100)))
                 }
-                if list.count > 5 { Text("+\(list.count - 5)").font(DS.font(9, .bold)).foregroundStyle(DS.muted) }
-            } else if !list.isEmpty {
-                Text("\(list.filter(\.isBusy).count)/\(list.count)").font(DS.font(9, .bold)).foregroundStyle(DS.muted)
+                if !faded, let p = pace, p > 0 {
+                    Capsule().fill(DS.ink.opacity(0.55)).frame(width: 1.5, height: height + 3)
+                        .offset(x: g.size.width * min(1, p / 100) - 0.75)
+                }
             }
         }
-        .padding(.horizontal, 5).frame(height: 15)
-        .background(Capsule().fill(selected ? DS.ink.opacity(0.12) : DS.row))
-        .foregroundStyle(mac.online == false ? DS.bad : DS.ink)
-        .opacity(mac.online == false ? 0.6 : 1)
-        .help(mac.online == false ? "\(mac.displayName) isn't answering" : "\(mac.sessions ?? 0) sessions · click for details")
+        .frame(height: height)
     }
 }
 
@@ -591,6 +706,8 @@ struct SessionList: View {
     let mac: MacStatus
     /// How old its data is now (MacStatus.dataAge), for "last read X ago".
     var age: Double? = nil
+    /// Its last Codex use, in words.
+    var codex: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -607,8 +724,9 @@ struct SessionList: View {
             if (mac.sessionList ?? []).isEmpty {
                 Text(mac.online == false
                      ? "Not answering" + ((age ?? mac.dataAgeSec).map { " · last read \(Fmt.age($0)) ago" } ?? "")
-                     : "No sessions open").foregroundStyle(DS.faint)
+                     : "No Claude sessions open").foregroundStyle(DS.faint)
             }
+            if let codex { Text(codex).foregroundStyle(DS.muted).padding(.top, 2) }
         }
         .font(DS.font(10.5, .medium))
         .padding(7)
@@ -617,22 +735,6 @@ struct SessionList: View {
 }
 
 
-/// A row that does something when clicked: it tints under the pointer and shows the
-/// pointing hand. Without an action it is left plain.
-private struct RowOpen: ViewModifier {
-    let on: (() -> Void)?
-    func body(content: Content) -> some View {
-        if let on {
-            content.hoverRow(radius: 10, inset: -6)
-                .contentShape(Rectangle())
-                .onTapGesture(perform: on)
-                .pointingHand()
-        } else {
-            content
-        }
-    }
-}
-
 extension View {
     /// A white card on the panel's grey canvas: the panel's one card style.
     func panelCard(padding: CGFloat = 12) -> some View {
@@ -640,8 +742,4 @@ extension View {
             .background(RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous).fill(DS.card))
             .overlay(RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous).strokeBorder(DS.line))
     }
-}
-
-private extension String {
-    var nilIfEmpty: String? { isEmpty ? nil : self }
 }

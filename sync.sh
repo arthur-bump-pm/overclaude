@@ -4,7 +4,8 @@
 # With --release: also bump the patch version, build and upload to PyPI from
 # this Mac, then push and cut a GitHub release. No GitHub Actions (owner's rule).
 # macOS /bin/bash 3.2 compatible.
-# Usage: ./sync.sh [--dry-run] [--release] [commit message]
+# Usage: ./sync.sh [--dry-run] [--release] [--skip-skills] [commit message]
+#   --skip-skills  leave the live skills out: this Mac's copies hold rules of its own
 set -u
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -13,12 +14,14 @@ cd "$SCRIPT_DIR" || exit 1
 PKG=overclaude
 DRY_RUN=no
 RELEASE=no
+SKIP_SKILLS=no
 MSG=""
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=yes ;;
     --release) RELEASE=yes ;;
-    -h|--help) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --skip-skills) SKIP_SKILLS=yes ;;
+    -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "sync: unknown option $arg (see --help)" >&2; exit 2 ;;
     *) MSG="$arg" ;;
   esac
@@ -62,6 +65,14 @@ old_ifs="$IFS"; IFS='
 for pair in $PAIRS; do
   IFS="$old_ifs"
   live="${pair%%:*}"; repo="${pair#*:}"
+  case "$SKIP_SKILLS:$repo" in
+    yes:skills/*)
+      if cmp -s "$live" "$repo" 2>/dev/null; then echo "  [=] unchanged: $repo"
+      else echo "  [-] left out:  $repo (--skip-skills; the live copy differs)"; fi
+      IFS='
+'
+      continue ;;
+  esac
   if [ ! -f "$live" ]; then
     echo "  [!] live file missing, skipped: $live" >&2
     continue

@@ -288,13 +288,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func layoutPanel() {
         let (a, sc) = anchor()
         let visible = sc?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let room = a.minY - 6 - visible.minY - 8
+        let room = min(a.minY - 6 - visible.minY - 8, PanelView.tallest)
         let natural = NSHostingView(rootView: PanelView(model: model)).fittingSize.height
         let open: () -> Void = { [weak self] in self?.openSettings() }
         let dash: () -> Void = { [weak self] in self?.openDashboard() }
         var maxH: CGFloat? = nil
         if natural > room {
-            // Everything but the account list stays; the list scrolls in what's left.
+            // The headline and the footer stay; the Macs and accounts scroll in what's left.
             let chrome = NSHostingView(rootView: PanelView(model: model, maxHeight: 0)).fittingSize.height
             maxH = max(120, room - chrome)
         }
@@ -324,6 +324,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A confirm opened in the panel goes with it (one already switching keeps going).
         model?.cancelMove(origin: .panel)
         if model?.panelVisible == true { model.panelVisible = false }
+        model?.panelOpen = nil
+        model?.panelUnfolded = []
         item?.button?.highlight(false)
         if let m = outsideClick { NSEvent.removeMonitor(m); outsideClick = nil }
     }
@@ -439,6 +441,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The panel sits on a backdrop like the desktop under it, so its edge shows.
         func panel() -> some View { PanelView(model: model).padding(16).background(Color(light: 0xDADDE3, dark: 0x0C0D10)) }
         png(panel(), "")
+        // More than fits: the panel at its full height, as the menu bar shows it (a scrolling
+        // list isn't drawn by ImageRenderer, so this one comes from an off-screen view).
+        let natural = NSHostingView(rootView: PanelView(model: model)).fittingSize.height
+        if natural > PanelView.tallest {
+            let chrome = NSHostingView(rootView: PanelView(model: model, maxHeight: 0)).fittingSize.height
+            let v = NSHostingView(rootView: PanelView(model: model, maxHeight: PanelView.tallest - chrome).environment(\.motionOff, true))
+            v.frame = NSRect(x: 0, y: 0, width: PanelView.width, height: PanelView.tallest)
+            let w = NSWindow(contentRect: v.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            w.contentView = v
+            v.layoutSubtreeIfNeeded()
+            if let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
+                v.cacheDisplay(in: v.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir).appendingPathComponent("full.png"))
+            }
+        }
+        // A row's details: this Mac's account, a Codex account, this Mac.
+        for (name, item) in [("open-account", model.activeHere.map { AppModel.PanelItem.account($0.alias) }),
+                             ("open-codex", s.codex.last.map { .account($0.alias) }), ("open-mac", s.thisMac.map { .mac($0.id) })] {
+            guard let item else { continue }
+            model.panelOpen = item
+            png(panel(), name)
+        }
+        model.panelOpen = nil
         if let here = s.thisMac, let sug = model.suggestion, let u = s.usage(alias: sug.to) {
             var r = MoveRequest(origin: .panel, mac: here, to: u)
             r.verdict = "busy"; r.detail = MoveCheck.plain("busy", raw: nil, busy: r.busy)

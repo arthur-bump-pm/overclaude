@@ -18,6 +18,8 @@ struct UndoRecord: Equatable {
 
 @MainActor
 final class AppModel: ObservableObject {
+    enum PanelItem: Equatable { case mac(String), account(String) }
+
     @Published var status: FleetStatus? {
         // The full point comes from the Macs' auto-swap thresholds: History's numbers built
         // before the status arrived used the default, so build them again when it moves.
@@ -33,7 +35,10 @@ final class AppModel: ObservableObject {
     @Published var toastIsError = false
     /// The panel is on screen (its character only moves then).
     @Published var panelVisible = false
-    @Published var expandedMac: String?
+    /// The panel row whose details are open, and the companies whose used-up accounts
+    /// are shown; both close with the panel, so it always opens short.
+    @Published var panelOpen: PanelItem?
+    @Published var panelUnfolded: Set<String> = []
     /// The dashboard page showing (the sidebar's pick; ⌘1–⌘5, ⌘, for Settings).
     @Published var page: DashboardPage = DashboardPage.fromArguments()
     /// This Mac's switching settings (auto-swap, instant swap, checkpoint, burn guard).

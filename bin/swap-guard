@@ -1074,6 +1074,25 @@ finally:
 PYCODE
 }
 
+# _codex_identity <home> — the same opaque identity, from the login on disk alone (no
+# network): a reading from the logs then still says whose it is. Only the hash is printed.
+_codex_identity() {
+  CODEX_HOME="$1" python3 - <<'PYID' 2>/dev/null
+import base64, hashlib, json, os, stat
+fd = os.open(os.path.join(os.environ["CODEX_HOME"], "auth.json"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+with os.fdopen(fd, "rb") as f:
+    meta = os.fstat(f.fileno())
+    if not stat.S_ISREG(meta.st_mode) or meta.st_size > 1048576:
+        raise SystemExit
+    auth = json.loads(f.read(1048577))["tokens"]
+seg = auth["id_token"].split(".")[1]
+claims = json.loads(base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4)))
+ids = [auth["account_id"], claims["https://api.openai.com/auth"]["chatgpt_user_id"]]
+if all(isinstance(x, str) and x for x in ids):
+    print(hashlib.sha256(json.dumps(ids).encode()).hexdigest())
+PYID
+}
+
 # _codex_usage_one <name> <home> — JSON for one home's rate limits, or nothing: live from
 # Codex's server when it answers (source "live"), else the newest session log ("log").
 _codex_usage_one() {
@@ -1093,11 +1112,11 @@ _codex_usage_one() {
            {resetCoupons: {left: .availableCount, expiresAt: ([.credits[]? | select((.status // "available") == "available") | .expiresAt | numbers // ep | numbers] | min)}} else {} end)' 2>/dev/null && return 0
   fi
   [ -d "$home/sessions" ] || return 0
-  # Newest session log that actually carries rate limits: a just-started session has
-  # none yet, and one that hit the limit early may log rate_limits: null.
+  # Newest session log line that carries a window: a just-started session has none yet,
+  # and one at its limit may log rate_limits: null, or an object with both windows null.
   line=""
   while IFS= read -r f; do
-    line="$(tail -n 400 "$f" 2>/dev/null | /usr/bin/grep '"rate_limits":{' | tail -n 1)"
+    line="$(tail -n 400 "$f" 2>/dev/null | /usr/bin/grep '"rate_limits":{' | /usr/bin/grep -E '"(primary|secondary)":\{' | tail -n 1)"
     [ -n "$line" ] && break
   done <<EOF
 $(find "$home/sessions" -name 'rollout-*.jsonl' -type f -mtime -8 -exec stat -f '%m %N' {} + 2>/dev/null |
@@ -1105,7 +1124,7 @@ $(find "$home/sessions" -name 'rollout-*.jsonl' -type f -mtime -8 -exec stat -f 
 EOF
   [ -n "$line" ] || return 0
   mt="$(stat -f %m "$f" 2>/dev/null || echo 0)"
-  printf '%s' "$line" | jq -c --arg n "$name" --arg h "$home" --argjson mt "$mt" \
+  printf '%s' "$line" | jq -c --arg n "$name" --arg h "$home" --argjson mt "$mt" --arg id "$(_codex_identity "$home")" \
     --arg active "$(_codex_active_home)" "$JQ_EPOCH"'
     (.payload.rate_limits // .rate_limits // empty) as $rl
     | def win($w; $id): if $w == null then null
@@ -1113,6 +1132,7 @@ EOF
               label: (($w.window_minutes // 0) as $m | if $m == 300 then "5h" elif $m == 10080 then "week"
                       elif $m >= 1440 then "\($m / 1440 | floor)d" elif $m > 0 then "\($m / 60 | floor)h" else "?" end)} end;
     {name: $n, home: $h, active: ($h == $active), plan: ($rl.plan_type // null), asOf: ((.timestamp // "") | ep), source: "log",
+     identity: (if $id == "" then null else $id end),
      limitReached: ($rl.rate_limit_reached_type // null),
      windows: ([win($rl.primary; "primary"), win($rl.secondary; "secondary")] | map(select(. != null)))}' 2>/dev/null
 }
@@ -5470,8 +5490,21 @@ for path in glob.glob(os.path.join(sys.argv[1], '.claude-config-*.json')):
 PYPLAN
 printf 'now\t%s\n' "$(date +%s)"
 printf 'home\t%s\n' "$HOME"
+# This Mac's Codex limits (codex-usage's cache). Nothing else keeps it fresh on a Mac
+# without a terminal statusline, so an old one is refreshed here, beside the rest of the
+# probe, and waited for briefly at the end. The lock is the statusline's.
+CU="$B/cache/codex-usage.json"; CUL="$B/cache/codex-usage.lock"; CUW=""
+cu_old() { [ $(( $(date +%s) - $(stat -f %m "$CU" 2>/dev/null || echo 0) )) -ge 120 ]; }
+if { [ -d "$HOME/.codex" ] || [ -d "$HOME/.codex-accounts" ]; } && command -v swap-guard >/dev/null 2>&1 && cu_old; then
+  CUW=1
+  if [ -z "$(find "$CUL" -mmin -1 2>/dev/null)" ]; then
+    mkdir -p "$B/cache" 2>/dev/null; touch "$CUL" 2>/dev/null
+    ( swap-guard codex-usage --refresh </dev/null >/dev/null 2>&1 & )
+  fi
+fi
 # Profile names are configuration evidence only; no credentials or sessions are read.
 CP="$HOME/.codex-accounts"
+printf 'codexprimary\t%s\n' "$(head -n 1 "$CP/.primary-name" 2>/dev/null | tr -cd 'A-Za-z0-9_-')"
 selected="$(head -n 1 "$CP/.active" 2>/dev/null)"
 case "$selected" in ''|*[!A-Za-z0-9_-]*) selected="";; esac
 if [ -d "$HOME/.codex" ]; then
@@ -5525,15 +5558,22 @@ PYRECENT
 # Every session is looked up, named or not: the name Claude Code keeps for a session
 # is often an automatic "<folder>-<2 characters>", which the title should beat.
 # Cached per session and looked up again at most every 10 minutes (transcripts can
-# be large). Sent as "sname <id> <rename title><US><own title>".
-NC="$B/cache/session-titles"; mkdir -p "$NC" 2>/dev/null
+# be large), and for at most a few seconds per read: the rest keep the name they had
+# until the next read. Sent as "sname <id> <rename title><US><own title>".
+NC="$B/cache/session-titles"; mkdir -p "$NC" 2>/dev/null; NT0=$SECONDS
 for sid in $(printf '%s' "$SES" | grep -oE '"sessionId":"[A-Za-z0-9-]+"' | sed 's/^"sessionId":"//; s/"$//' | sort -u); do
   c="$NC/$sid"
-  if [ ! -f "$c" ] || [ -n "$(find "$c" -mmin +10 2>/dev/null)" ]; then
+  if [ $((SECONDS - NT0)) -lt 4 ] && { [ ! -f "$c" ] || [ -n "$(find "$c" -mmin +10 2>/dev/null)" ]; }; then
     f=$(ls -t "$HOME"/.claude/projects/*/"$sid".jsonl 2>/dev/null | head -n 1)
     [ -n "$f" ] || continue
-    u=$(grep -oE '"customTitle":"([^"\\]|\\.)*"' "$f" 2>/dev/null | tail -n 1 | sed 's/^"customTitle"://')
-    t=$(grep -oE '"aiTitle":"([^"\\]|\\.)*"' "$f" 2>/dev/null | tail -n 1 | sed 's/^"aiTitle"://')
+    # Both in one pass, by plain string search first: logs reach 1 GB, and grep -oE took
+    # 7 s for each title there, so a few long sessions put a healthy Mac past the
+    # deadline (shown as offline) every 10 minutes. This reads 1 GB in under half a second.
+    ut=$(perl -ne '
+      if (index($_, q("customTitle":")) >= 0) { $u = $1 while /"customTitle":("(?:[^"\\]++|\\.)*+")/g }
+      if (index($_, q("aiTitle":")) >= 0) { $t = $1 while /"aiTitle":("(?:[^"\\]++|\\.)*+")/g }
+      END { print $u // "", "\n", $t // "", "\n" }' "$f" 2>/dev/null)
+    u=$(printf '%s\n' "$ut" | sed -n 1p); t=$(printf '%s\n' "$ut" | sed -n 2p)
     if command -v jq >/dev/null 2>&1; then
       u=$(printf '%s' "$u" | jq -r . 2>/dev/null); t=$(printf '%s' "$t" | jq -r . 2>/dev/null)
     else
@@ -5549,8 +5589,13 @@ for sid in $(printf '%s' "$SES" | grep -oE '"sessionId":"[A-Za-z0-9-]+"' | sed '
     fi
     { printf '%s\n' "$u" | tr -d '\t\r\037' | head -n 1; printf '%s\n' "$t" | tr -d '\t\r\037' | head -n 1; } > "$c"
   fi
+  [ -f "$c" ] || continue
   printf 'sname\t%s\t%s\037%s\n' "$sid" "$(sed -n 1p "$c")" "$(sed -n 2p "$c")"
 done
+if [ -n "$CUW" ]; then
+  i=0; while cu_old && [ "$i" -lt 25 ]; do sleep 0.2; i=$((i + 1)); done
+fi
+printf 'codexusage\t%s\n' "$(tr -d '\n\t' < "$CU" 2>/dev/null)"
 printf 'done\t1\n'
 EOF
 }
@@ -5567,7 +5612,7 @@ EOF
 _fleet_snapshot_json() {
   local name="$1" raw="$2" rsrc="${3:-ssh}" k v
   local host="" kit="" cl="" sgp="" ses="[]" acc="{}" ka="{}" load="" mem="" cpus=""
-  local pnow="" phome="" self="{}" logins="{}" instoff="" aargs="" alog="" ctx="" snames="" cprofiles="" csessions="" plans=""
+  local pnow="" phome="" self="{}" logins="{}" instoff="" aargs="" alog="" ctx="" snames="" cprofiles="" csessions="" plans="" cusage="null" cprimary=""
   while IFS="$(printf '\t')" read -r k v; do
     case "$k" in
       host) host="$v";; kit) kit="$v";; claude) cl="$v";; swapguard) sgp="$v";;
@@ -5588,6 +5633,8 @@ _fleet_snapshot_json() {
 ";;
       codexsession) csessions="$csessions$v
 ";;
+      codexprimary) cprimary="$v";;
+      codexusage) printf '%s' "$v" | jq -e 'type == "array"' >/dev/null 2>&1 && cusage="$v";;
       plan) plans="$plans$v
 ";;
     esac
@@ -5597,7 +5644,7 @@ EOF
   jq -cn --arg name "$name" --arg host "$host" --arg kit "$kit" --arg cl "$cl" --arg sg "$sgp" \
     --argjson ses "$ses" --argjson acc "$acc" --argjson ka "$ka" --arg load "$load" --arg mem "$mem" --arg cpus "$cpus" \
     --arg rsrc "$rsrc" --arg pnow "$pnow" --arg home "$phome" --argjson self "$self" --argjson logins "$logins" \
-    --arg cprofiles "$cprofiles" --arg csessions "$csessions" --arg plans "$plans" --arg instoff "$instoff" --arg aargs "$aargs" --arg alog "$alog" --arg ctxraw "$ctx" --arg snraw "$snames" --argjson hubnow "$(date +%s)" \
+    --arg cprofiles "$cprofiles" --arg csessions "$csessions" --argjson cusage "$cusage" --arg cprimary "$cprimary" --arg plans "$plans" --arg instoff "$instoff" --arg aargs "$aargs" --arg alog "$alog" --arg ctxraw "$ctx" --arg snraw "$snames" --argjson hubnow "$(date +%s)" \
     --argjson maxage "$SELF_REPORT_MAX_AGE" \
     "$JQ_EPOCH"'
     def lc: ascii_downcase;
@@ -5659,6 +5706,16 @@ EOF
         | select(length == 2 and (.[0] | test("^[A-Za-z0-9_-]+$")) and (.[1] == "0" or .[1] == "1"))
         | {name: .[0], selected: (.[1] == "1")}],
       codexSessions: [$csessions | split("\n")[] | fromjson? | select(type == "object")],
+      # Its own reading of each Codex home (the folder names stay there). null: none sent.
+      # asOf is on that Mac'"'"'s clock: a clock that is off is put right here.
+      codexUsage: (if $cusage == null then null else
+        ((if $readat == null then 0 else $hubnow - $readat end) | if fabs > 30 then . else 0 end) as $skew
+        | [$cusage[] | select(type == "object" and (.name | type) == "string")
+          | {name, identity: ((.identity | strings) // null), active: (.active == true), plan: (.plan // null), source: (.source // null),
+             asOf: (if (.asOf | type) == "number" then ([.asOf + $skew, $hubnow] | min) else null end), limitReached: (.limitReached // null),
+             windows: [(.windows | arrays)[] | select(type == "object") | {pct, resetsAt, label}]}
+            + (if (.resetCoupons | type) == "object" then {resetCoupons} else {} end)] end),
+      codexPrimaryName: (if $cprimary == "" then null else $cprimary end),
       dead:[$accts[] | select(.status == "relogin_required") | .email],
       keepalive:($ka.loaded // false),
       load:($load | tonumber? // null), memGB:($mem | tonumber? // null), cpus:($cpus | tonumber? // null),
@@ -5805,8 +5862,10 @@ _fleet_outlook() {
 # among the accounts logged in THERE with status ok and over 6 h left on THAT Mac's
 # login (LOGINS_MIN), the one with the most room that lasts to its reset (no
 # projection yet counts as lasting; a capped one never does), else the most room. `best` in
-# `usage` marks this Mac's bestTarget. Codex limits (this Mac's codex-usage cache)
-# follow as kind "codex". The week's run-out time and willLastToReset come from
+# `usage` marks this Mac's bestTarget. Codex accounts follow as kind "codex", from every
+# Mac's own reading: the same login on two Macs (its opaque identity, whatever its folder
+# is called) is one account with the freshest reading, and `codexOn` says where it is
+# signed in and where new sessions use it. The week's run-out time and willLastToReset come from
 # OUTLOOK_JQ (cswap's own are kept as linearExhaustionAt / linearWillLastToReset).
 _fleet_usage() {
   local codex grok
@@ -5873,13 +5932,37 @@ _fleet_usage() {
         then . + {bestTarget: (target(.) as $t | if $t == null then null else (first($u[] | select(.zk == $t)) | .alias) end)}
         else . end] as $macs
     | ((first(($o.macs // [])[] | select(.self == true and .online == true)) // null) | if . == null then null else target(.) end) as $be
+    # Codex. This Mac'"'"'s cache stands in when its own row brought no reading.
+    | [($o.macs // [])[] | select(.online == true) | . as $m
+        | (.codexUsage // (if .self == true then $codex else [] end))[] | select(type == "object") | (.name // "primary") as $n
+        | . + {name: $n, mac: $m.name, here: ($m.self == true), pn: ($m.codexPrimaryName // null),
+               used: ([($m.codexSessions // [])[] | select(.profile == $n) | .updatedAt | numbers] | max)}] as $cx
+    # A reading with no identity (an older kit reading its logs) joins, from another Mac,
+    # the login with its folder name; with no window either it says nothing.
+    | ([$cx[] | select(.identity != null)] | group_by(.name) | map({key: .[0].name, value: .[0].identity}) | from_entries) as $cid
+    | ([$cx[] | select(.here or .identity != null or ((.windows // []) | length > 0))
+         | . + {ck: (.identity // (if .here then null else $cid[.name] end) // ("name:" + .name))}] | group_by(.ck)
+        | map(. as $r
+          | (first($r[] | select(.here and .name == "primary")) // first($r[] | select(.here)) // $r[0]) as $me
+          | ([$r[] | select((.windows // []) | length > 0)] | max_by(.asOf // 0) // $me) as $b
+          # A window whose reset has passed since the reading is empty again.
+          | [($b.windows // [])[] | {pct, resetsAt, label}
+              | if (.resetsAt | type) == "number" and .resetsAt <= $now and ($b.asOf // 0) < .resetsAt then . + {pct: 0, resetsAt: null} else . end] as $w
+          | {sk: [($me.here | not), ($me.name != "primary"), $me.name], mac: $me.mac,
+             alias: (if $me.here and $me.name == "primary" then "codex"
+                     elif $me.name == "primary" then "codex-" + ($me.pn // $me.mac) else "codex-" + $me.name end),
+             kind: "codex", plan: ($b.plan // null), windows: $w, asOf: ($b.asOf // null),
+             limitReached: (if ($w | any(.pct == 0 and .resetsAt == null)) and (($w | map(.pct // 0) | max) < 100) then null else $b.limitReached end),
+             usageAgeSeconds: (if ($b.asOf | type) == "number" then ([$now - $b.asOf, 0] | max) else null end), usageFrom: $b.mac,
+             room: ([$w[] | .pct | numbers] | if length == 0 then null else 100 - max end),
+             codexOn: [$r[] | {mac, profile: .name, active: (.active == true), usedAt: .used}]}
+            + (if (($b.resetCoupons // {}).left // 0) > 0 then {resetCoupons: $b.resetCoupons} else {} end))
+        | sort_by(.sk)
+        # Two logins under one name (two Macs, two accounts): the later one names its Mac.
+        | reduce .[] as $a ([]; ([.[].alias] | index([$a.alias])) as $dup | . + [$a | if $dup != null then .alias += "-" + .mac else . end])
+        | map(del(.sk, .mac))) as $cxu
     | ($u | map(. + (if $be != null and .zk == $be then {best: true} else {} end) | del(.zk)))
-      + [$codex[] | select(type == "object")
-        | {alias: (if (.name // "primary") == "primary" then "codex" else "codex-" + .name end), kind: "codex", plan: (.plan // null),
-           windows: [(.windows // [])[] | {pct, resetsAt, label}], asOf: (.asOf // null), limitReached: .limitReached,
-           usageAgeSeconds: (if (.asOf | type) == "number" then ([$now - .asOf, 0] | max) else null end),
-           room: ([(.windows // [])[] | .pct | numbers] | if length == 0 then null else 100 - max end)}
-          + (if (.resetCoupons.left // 0) > 0 then {resetCoupons} else {} end)]
+      + $cxu
       + [$grok[] | select(type == "object") | . as $g
         | {alias: (if (.name // "primary") == "primary" then "grok" else "grok-" + .name end), kind: "grok", plan: (.plan // null),
            windows: (.windows // []), sevenDay: (first((.windows // [])[] | select(.id == "weekly")) // null),
@@ -8599,10 +8682,25 @@ EOF
     out="$(_codex_homes | while IFS=$'\t' read -r name home; do _codex_usage_one "$name" "$home"; done | jq -sc '.')"
   fi
   [ -n "$out" ] || out="[]"
+  # One failed live call must not put an older log line (or nothing) in place of the
+  # last good reading: a home keeps its newest reading, with that reading's own time.
+  if [ -s "$cache" ]; then
+    local homes kept
+    homes="$(_codex_homes | cut -f2)"
+    kept="$(printf '%s' "$out" | jq -c --slurpfile prev "$cache" --arg homes "$homes" --argjson now "$now" '
+      def ok: type == "object" and ((.windows | type) == "array") and (.windows | length) > 0 and (.asOf | type) == "number";
+      ($homes | split("\n")) as $hs | . as $new
+      | [$prev[0][]? | select(ok and .source == "live" and .asOf > $now - 691200) | .home as $h | select($hs | index([$h]))
+          | select(any($new[]; .home == $h and .source == "live") | not)] as $old
+      | [$new[] | . as $n | (first($old[] | select(.home == $n.home)) // null) as $o
+          | if $o != null and ((ok | not) or $o.asOf > .asOf) then $o + {active: .active, kept: true} else . end]
+        + [$old[] | .home as $h | select(any($new[]; .home == $h) | not) | . + {kept: true}]' 2>/dev/null)"
+    [ -n "$kept" ] && out="$kept"
+  fi
   mkdir -p "$STATE_ROOT/cache" && printf '%s\n' "$out" > "$cache.tmp.$$" && mv "$cache.tmp.$$" "$cache"
   local journal="$STATE_ROOT/cache/codex-history"
   if mkdir -p "$journal"; then
-    printf '%s' "$out" | jq -c '.[] | select(.source == "live") as $a | .windows[] |
+    printf '%s' "$out" | jq -c '.[] | select(.source == "live" and .kept != true) as $a | .windows[] |
       select((.pct | type) == "number" and (.windowMinutes | type) == "number") |
       {account:$a.name,identity:$a.identity,t:$a.asOf,minutes:.windowMinutes,pct:.pct}
       + (if (.resetsAt | type) == "number" then {r:.resetsAt} else {} end)' >> "$journal/$(date -u +%Y-%m-%d).jsonl"
