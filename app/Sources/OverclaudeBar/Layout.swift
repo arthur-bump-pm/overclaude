@@ -57,13 +57,24 @@ extension DS {
     /// One colour per model family, everywhere (History's model mix, Burn's model rows),
     /// so a model never changes colour between pages or when a filter re-ranks it.
     /// Picked so neighbours in a stack stay apart for colour-blind eyes.
+    static func modelColor(_ raw: String, among: [String]) -> Color {
+        // "Other Codex", beside Codex models with a name: grey, not one of theirs.
+        CodexModels.name(raw, among: among) == "Other Codex" ? chartColor(5) : modelColor(raw)
+    }
     static func modelColor(_ raw: String) -> Color {
         switch modelFamily(raw) {
         case "fable": return chartColor(2)
         case "opus": return chartColor(0)
         case "sonnet": return chartColor(1)
         case "haiku": return chartColor(4)
-        case "codex": return chartColor(3)
+        case "codex":
+            // One red for Codex, a shade per size of model: the exact ones stay apart.
+            let m = raw.lowercased()
+            if m.contains("astra") { return chartColor(3) }
+            if m.contains("sol") { return Color(light: 0xF0A3AE, dark: 0xF2A9B4) }
+            if m.contains("terra") { return Color(light: 0xA33A4C, dark: 0xA84A5A) }
+            if m.contains("luna") { return Color(light: 0xC98AA8, dark: 0xB97A9A) }
+            return m == "codex" ? chartColor(3) : chartColor(5)
         default: return chartOther
         }
     }

@@ -7,10 +7,104 @@ extension Insights {
         public let tokens: Int
         /// What the hour would cost at API list prices; nil when the model has no price.
         public var usd: Double? = nil
+        /// The hour by exact model ("gpt-6.3-astra"); nil from a kit before 1.21.
+        public var models: [String: CodexUse]? = nil
+        /// The hour's value by model. Without a split it is all "codex".
+        public var valueByModel: [String: Double] {
+            guard let models else { return usd.map { ["codex": $0] } ?? [:] }
+            return models.compactMapValues(\.usd)
+        }
         public var alias: String { account == "primary" ? "codex" : "codex-\(account)" }
         public var displayName: String {
             CodexDisplayName.forProfile(account)
         }
+    }
+}
+
+/// What one Codex model used. `input` includes `cached`; `usd` is nil without a list price.
+public struct CodexUse: Decodable, Equatable, Sendable {
+    public var tokens = 0
+    public var input = 0
+    public var cached = 0
+    public var output = 0
+    public var usd: Double? = nil
+
+    public init(tokens: Int = 0, input: Int = 0, cached: Int = 0, output: Int = 0, usd: Double? = nil) {
+        self.tokens = tokens; self.input = input; self.cached = cached; self.output = output; self.usd = usd
+    }
+    enum Keys: String, CodingKey { case tokens, input, cached, output, usd }
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: Keys.self)
+        tokens = try c.decodeIfPresent(Int.self, forKey: .tokens) ?? 0
+        input = try c.decodeIfPresent(Int.self, forKey: .input) ?? 0
+        cached = try c.decodeIfPresent(Int.self, forKey: .cached) ?? 0
+        output = try c.decodeIfPresent(Int.self, forKey: .output) ?? 0
+        usd = try c.decodeIfPresent(Double.self, forKey: .usd)
+    }
+}
+
+/// Codex by exact model over a stretch: every model, the most tokens first.
+public struct CodexModels: Sendable {
+    public struct Row: Identifiable, Equatable, Sendable {
+        public var id: String { model }
+        public let model: String
+        public var use = CodexUse()
+        public var sessions = Set<String>()
+    }
+    public private(set) var rows: [Row] = []
+    /// Tokens from a Mac whose kit doesn't say which model they were.
+    public private(set) var unsplit = 0
+    public private(set) var unsplitUsd = 0.0
+
+    public init(_ insights: Insights, filter: HistoryFilter = HistoryFilter(), calendar: Calendar = .current) {
+        var by: [String: Row] = [:]
+        for r in insights.codexActivity ?? [] where filter.keeps(account: r.alias, mac: r.mac, h: r.h, calendar: calendar) {
+            guard let models = r.models else { unsplit += r.tokens; unsplitUsd += r.usd ?? 0; continue }
+            for (m, u) in models {
+                var row = by[m] ?? Row(model: m)
+                row.use.tokens += u.tokens; row.use.input += u.input; row.use.cached += u.cached; row.use.output += u.output
+                if let v = u.usd { row.use.usd = (row.use.usd ?? 0) + v }
+                row.sessions.insert(r.session)
+                by[m] = row
+            }
+        }
+        rows = by.values.sorted { $0.use.tokens == $1.use.tokens ? $0.model < $1.model : $0.use.tokens > $1.use.tokens }
+    }
+
+    public var tokens: Int { rows.reduce(unsplit) { $0 + $1.use.tokens } }
+    public var usd: Double { rows.reduce(unsplitUsd) { $0 + ($1.use.usd ?? 0) } }
+    public var unpriced: [Row] { rows.filter { $0.use.usd == nil } }
+
+    static let claude: Set<String> = ["fable", "opus", "sonnet", "haiku", "other"]
+
+    /// For a chart: Codex models under 1% of Codex's value there go together as "codex"
+    /// ("Other Codex"), so the legend holds the ones that can be seen. The table has all.
+    public static func fold(_ columns: [[String: Double]]) -> [[String: Double]] {
+        var sums: [String: Double] = [:]
+        for c in columns { for (k, v) in c where !claude.contains(k) { sums[k, default: 0] += v } }
+        let floor = sums.values.reduce(0, +) * 0.01
+        let small = Set(sums.filter { $0.key != "codex" && $0.value < floor }.keys)
+        guard !small.isEmpty else { return columns }
+        return columns.map { c in
+            c.reduce(into: [:]) { $0[small.contains($1.key) ? "codex" : $1.key, default: 0] += $1.value }
+        }
+    }
+
+    /// The order a chart stacks models in: Claude's, then Codex's by value, then the rest.
+    public static func order(_ columns: [[String: Double]]) -> [String] {
+        var sums: [String: Double] = [:]
+        for c in columns { for (k, v) in c where v > 0 { sums[k, default: 0] += v } }
+        let codex = sums.keys.filter { !claude.contains($0) && $0 != "codex" }.sorted { sums[$0] == sums[$1] ? $0 < $1 : sums[$0]! > sums[$1]! }
+        return (["fable", "opus", "sonnet", "haiku"] + codex + ["codex", "other"]).filter { sums[$0] != nil }
+    }
+
+    /// "gpt-6.3-astra" → "GPT-6.3 Astra", "opus" → "Opus". `among`: the names shown with it.
+    public static func name(_ raw: String, among: [String] = []) -> String {
+        if raw == "codex" { return among.contains { !claude.contains($0) && $0 != "codex" } ? "Other Codex" : "Codex" }
+        if raw == "codex-auto-review" { return "Codex auto-review" }
+        let parts = raw.split(separator: "-").map(String.init)
+        guard parts.count > 1, parts[0].lowercased() == "gpt" else { return raw.prefix(1).uppercased() + raw.dropFirst() }
+        return (["GPT-" + parts[1]] + parts.dropFirst(2).map { $0.prefix(1).uppercased() + $0.dropFirst() }).joined(separator: " ")
     }
 }
 
@@ -82,7 +176,7 @@ public struct ActivitySummary {
         public let date: Date
         public var byAccount: [String: Int] = [:]
         public var byMac: [String: Int] = [:]
-        /// Value by model family; Codex hours count as "codex".
+        /// Value by model: Claude's by family, Codex's by exact model.
         public var models: [String: Double] = [:]
     }
     public struct Session: Identifiable {
@@ -123,7 +217,7 @@ public struct ActivitySummary {
         }
         for r in insights.codexActivity ?? [] where r.tokens > 0 {
             names[r.alias] = r.displayName
-            records.append((r.alias, r.mac, "codex|\(r.session)", r.folder, "", r.h, r.usd, r.tokens, r.usd.map { ["codex": $0] } ?? [:]))
+            records.append((r.alias, r.mac, "codex|\(r.session)", r.folder, "", r.h, r.usd, r.tokens, r.valueByModel))
         }
         var daily: [Date: Day] = [:]
         var grouped: [String: Session] = [:]

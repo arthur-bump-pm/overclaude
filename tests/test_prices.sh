@@ -16,6 +16,7 @@ assert_eq "$(p claude-opus-4-6)" "5 25 6.25 10 0.50" "Opus 4.6"
 py="$(sed -n '/^CODEX_PRICES = {/,/}$/p' "$SRC")"
 c() { python3 -c "$py"'
 import sys; print(CODEX_PRICES.get(sys.argv[1]))' "$1"; }
+assert_eq "$(c gpt-6.3-astra)" "(8.0, 0.4, 40.0)" "gpt-6.3-astra"
 assert_eq "$(c gpt-6.2-astra)" "(8.0, 0.4, 40.0)" "gpt-6.2-astra"
 assert_eq "$(c gpt-6-astra)" "(10.0, 1.0, 50.0)" "gpt-6-astra"
 assert_eq "$(c gpt-5.6-sol)" "(5.0, 0.5, 30.0)" "gpt-5.6-sol"

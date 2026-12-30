@@ -173,6 +173,18 @@ if [ -n "$CSWAP_BIN" ] && command -v jq >/dev/null 2>&1; then
     if [ "$n" -eq 0 ]; then
       _warn "no accounts registered" "cswap add   (while logged in), then cswap alias 1 work"
     fi
+    # A locked keychain hides every login: nothing is dead, so no re-login is offered. The
+    # account in use then reads "no credentials", which is the lock too, not a lost login
+    # (another account reads so only when its login really is missing).
+    if printf '%s' "$list" | jq -e '[.accounts[]? | .usageStatus // "" | ascii_downcase | select(test("keychain.unavailable"))] | length > 0' >/dev/null; then
+      KEYCHAIN_LOCKED=1
+      if [ -n "${SSH_CONNECTION:-}" ]; then
+        warn "the macOS keychain is locked in this SSH session, so the logins can't be read (normal over SSH; the logins are not lost)" "security unlock-keychain ~/Library/Keychains/login.keychain-db   (type this Mac's login password; no new Claude login needed)"
+      else
+        warn "the macOS keychain is locked, so Claude looks logged out here; the logins are not lost" "security unlock-keychain ~/Library/Keychains/login.keychain-db   (type this Mac's login password; no new Claude login needed. Run it in the terminal of the app Claude runs in, like T3's)"
+      fi
+      list=$(printf '%s' "$list" | jq -c '.accounts |= map((.active == true) as $a | if (.usageStatus // "" | ascii_downcase | test("keychain.unavailable") or (test("no.credentials") and $a)) then .usageStatus = ("not readable while the keychain is locked" + (if (.usageStatus // "" | test("no.credentials")) then "; check again after unlocking" else "" end)) else . end)')
+    fi
     # \x1f, not tab: read collapses consecutive tabs, so an account without an alias
     # would shift every field left and hide its status.
     printf '%s' "$list" | jq -r '.accounts[] | [(.number|tostring), (.alias // ""), (.email // ""), (.usageStatus // ""), ((.active // false) | tostring)] | join("\u001f")' |
@@ -187,6 +199,7 @@ if [ -n "$CSWAP_BIN" ] && command -v jq >/dev/null 2>&1; then
             echo "  [warn] account $num ($label): token dead ($us)"
             echo "         fix: swap-guard login $num   (a plain /login would kill the live account's token)"
           fi ;;
+        *"keychain is locked"*) echo "  [--]   account $num ($label): $us" ;;
         *) echo "  [ok]   account $num ($label): ${us:-ok}" ;;
       esac
     done

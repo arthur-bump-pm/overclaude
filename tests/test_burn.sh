@@ -138,14 +138,22 @@ CX2="$HOME/.codex-accounts/work/sessions/2020/01/01"; mkdir -p "$CX2"
   jq -cn '{type:"turn_context", payload:{model:"gpt-other"}}'
   jq -cn --arg ts "$(iso $((NOW - 8 * 86400)))" '{type:"event_msg", timestamp:$ts, payload:{type:"token_count", info:{total_token_usage:{input_tokens:100, cached_input_tokens:30, output_tokens:10}}}}'
   jq -cn --arg ts "$(iso $((NOW - 86400)))" '{type:"event_msg", timestamp:$ts, payload:{type:"token_count", info:{total_token_usage:{input_tokens:350, cached_input_tokens:80, output_tokens:30}}, rate_limits:{primary:{window_minutes:300,used_percent:99},secondary:{window_minutes:10080,used_percent:33}}}}'
+  # Then another model, and a counter that starts over.
+  jq -cn '{type:"turn_context", payload:{model:"gpt-second"}}'
+  jq -cn --arg ts "$(iso $((NOW - 86300)))" '{type:"event_msg", timestamp:$ts, payload:{type:"token_count", info:{total_token_usage:{input_tokens:200, cached_input_tokens:90, output_tokens:40}}}}'
+  jq -cn '{type:"turn_context", payload:{model:"gpt-other"}}'
+  # A reading with no limits in it (Codex writes some): the session and its week % stay.
+  jq -cn --arg ts "$(iso $((NOW - 86000)))" '{type:"event_msg", timestamp:$ts, payload:{type:"token_count", info:{total_token_usage:{input_tokens:200, cached_input_tokens:90, output_tokens:40}}, rate_limits:{limit_id:"codex",primary:null,secondary:null}}}'
 } > "$CX2/rollout-old.jsonl"
 mkdir -p "$HOME/.codex-accounts/work/archived_sessions"
 cp "$CX2/rollout-old.jsonl" "$HOME/.codex-accounts/work/archived_sessions/rollout-old.jsonl"
 mv "$CX2/rollout-old.jsonl" "$HOME/.codex-accounts/work/archived_sessions/rollout-archived-only.jsonl"
 cp "$CX/rollout-2030-01-01T00-00-00-x.jsonl" "$HOME/.codex-accounts/work/archived_sessions/rollout-2030-01-01T00-00-00-x.jsonl"
 o="$("$SG" burn --days 7 --fresh)"
-assert_eq "$(j '.codex.byAccount[] | select(.name == "work") | [.input,.output,.sessions] | join(",")')" "250,20,1" "Codex account counts only token increments inside the range"
+assert_eq "$(j '.codex.byAccount[] | select(.name == "work") | [.input,.output,.sessions] | join(",")')" "450,60,1" "Codex account counts only token increments inside the range"
 assert_eq "$(j '.codex.byModel[] | select(.name == "gpt-other") | .input')" "250" "Codex model breakdown includes other homes"
+assert_eq "$(j '.unified.byModel[] | select(.name == "gpt-second") | .tokens')" "240" "a session on two models counts for each, and a counter that starts over is all new"
+assert_eq "$(j '[.unified.sessions[] | select(.session == "old-session") | .tokens] | join(",")')" "510" "and is one session with all its tokens"
 assert_eq "$(j '.codex.sessions')" "2" "mirrored Codex sessions count once across homes and archived logs"
 assert_eq "$(j '.codex.weekPct')" "33" "weekly rate limit is selected by duration, not the primary slot"
 assert_contains "$t" "wrote its whole context to cache again" "text: the cache-rewrite finding in words"

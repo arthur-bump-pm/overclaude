@@ -16,7 +16,8 @@ enum SwapGuard {
     /// timeout the process and every process under it (ssh, cswap, jq) are stopped
     /// by PID and the call returns what it has. `onLine` gets each whole line of stdout
     /// as it arrives (for the progress snapshots of `--stream`), off the main thread.
-    static func run(_ args: [String], timeout: TimeInterval = 60, started: (@Sendable (pid_t) -> Void)? = nil,
+    /// `input` is all its stdin (a password goes in this way, never as an argument).
+    static func run(_ args: [String], timeout: TimeInterval = 60, input: Data? = nil, started: (@Sendable (pid_t) -> Void)? = nil,
                     onLine: (@Sendable (Data) -> Void)? = nil) async throws -> Data {
         // Debug: with actions off, anything that changes something is printed, not run.
         if dryRun && !isRead(args) { return dryRunResult(args) }
@@ -31,7 +32,8 @@ enum SwapGuard {
             let out = Pipe()
             p.standardOutput = out
             p.standardError = FileHandle.nullDevice
-            p.standardInput = FileHandle.nullDevice
+            let stdin = input.map { _ in Pipe() }
+            p.standardInput = stdin ?? FileHandle.nullDevice
 
             let st = RunState()
             let finish: @Sendable (Result<Data, Error>) -> Void = { result in
@@ -53,6 +55,12 @@ enum SwapGuard {
             do { try p.run() } catch {
                 finish(.failure(Failure(description: "swap-guard not found at \(binary)")))
                 return
+            }
+            if let stdin, let input {
+                // A process that is gone already must not take the app down with SIGPIPE.
+                _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+                try? stdin.fileHandleForWriting.write(contentsOf: input)
+                try? stdin.fileHandleForWriting.close()
             }
             let pid = p.processIdentifier
             started?(pid)
@@ -77,7 +85,7 @@ enum SwapGuard {
     /// The calls that only read: allowed with actions off. Everything else is denied.
     static func isRead(_ a: [String]) -> Bool {
         switch a.first ?? "" {
-        case "fleet": return a.count >= 2 && a[1] == "status"
+        case "fleet": return a.count >= 2 && (a[1] == "status" || a[1] == "restart" && a.contains("--check"))
         case "usage-history", "insights", "preflight": return true
         case "burn": return !a.contains("fix")
         case "auto": return a.count == 2 && a[1] == "status" || a == ["auto", "instant", "status"]

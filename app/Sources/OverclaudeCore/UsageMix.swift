@@ -77,7 +77,7 @@ extension Burn {
 }
 
 /// API value or tokens per day (or per hour, for the last 24 hours), from History's read
-/// of the same days: cost stacked by model family (Codex as "codex"), tokens by provider
+/// of the same days: cost stacked by model (Claude's families, Codex's exact models), tokens by provider
 /// ("claude", "codex").
 public struct UsageTimeline: Sendable {
     public enum Metric: Sendable { case cost, tokens }
@@ -92,7 +92,6 @@ public struct UsageTimeline: Sendable {
     /// Hours of Claude work that came without a model split (an older kit): counted as "other".
     public let unsplitUsd: Double
 
-    public static let modelOrder = ["fable", "opus", "sonnet", "haiku", "codex", "other"]
     public static let providerOrder = ["claude", "codex"]
 
     public init(_ ins: Insights, metric: Metric, hourly: Bool, now: Date, calendar: Calendar = .current) {
@@ -125,14 +124,16 @@ public struct UsageTimeline: Sendable {
         }
         for r in ins.codexActivity ?? [] {
             switch metric {
-            case .cost: add(r.h, "codex", r.usd ?? 0)
+            case .cost: for (m, v) in r.valueByModel { add(r.h, m, v) }
             case .tokens: add(r.h, "codex", Double(r.tokens))
             }
         }
-        columns = byDate.map { Column(date: $0.key, values: $0.value) }.sorted { $0.date < $1.date }
+        let dated = byDate.sorted { $0.key < $1.key }
+        let values = metric == .cost ? CodexModels.fold(dated.map(\.value)) : dated.map(\.value)
+        columns = zip(dated, values).map { Column(date: $0.key, values: $1) }
         let present = Set(columns.flatMap { $0.values.filter { $0.value > 0 }.keys })
-        let order = metric == .cost ? Self.modelOrder : Self.providerOrder
-        keys = order.filter(present.contains) + present.subtracting(order).sorted()
+        keys = metric == .cost ? CodexModels.order(values)
+            : Self.providerOrder.filter(present.contains) + present.subtracting(Self.providerOrder).sorted()
         unsplitUsd = unsplit
     }
 

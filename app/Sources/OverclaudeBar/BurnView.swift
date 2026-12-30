@@ -46,6 +46,7 @@ struct BurnView: View {
                 } else {
                 summary(b).arrive(0)
                 timeline(b, .cost).arrive(1)
+                codexCard(b).arrive(1)
                 if let mix = b.byType { mixCard(mix, b).arrive(1) }
                 percentCard(b).arrive(1)
                 DashCard(title: "What to fix first", sub: "Claude habits to change, ordered by what could be avoided. Dollars are API-price equivalents, not money billed.") { findings(b) }.arrive(1)
@@ -136,7 +137,7 @@ struct BurnView: View {
             switch unifiedBy {
             case .project: name = short(raw)
             case .account: name = accountName(raw, codex: row.source == "Codex")
-            case .model: name = raw
+            case .model: name = CodexModels.name(raw)
             }
             let values: [String] = [pct(value, max(total, 1)), Burn.tokens(value)]
             // The bar shows the Share column: of the whole, not of the largest row.
@@ -151,11 +152,11 @@ struct BurnView: View {
         let codexTok = accountsAll.filter { $0.source == "Codex" }.reduce(0) { $0 + ($1.tokens ?? 0) }
         let byAcct: [Part] = accountsAll.prefix(7).map { r in
             Part(name: accountName(r.name ?? "?", codex: r.source == "Codex"), share: (r.tokens ?? 0) / max(total, 1),
-                 color: color(accountName(r.name ?? "?", codex: r.source == "Codex")))
+                 color: color(accountAlias(r.name ?? "?", codex: r.source == "Codex")))
         }
         let models = u.byModel ?? []
         let byModel: [Part] = models.prefix(5).enumerated().map { i, r in
-            Part(name: Fmt.model(r.name), share: (r.tokens ?? 0) / max(total, 1), color: DS.modelColor(r.name ?? ""))
+            Part(name: CodexModels.name(r.name ?? "?"), share: (r.tokens ?? 0) / max(total, 1), color: DS.modelColor(r.name ?? ""))
         }
         let peak: Double = max(sessions.first?.tokens ?? 0, 1)
         let sessionRows: [RankRow] = sessions.enumerated().map { (i: Int, session: Burn.Unified.Session) -> RankRow in
@@ -173,7 +174,8 @@ struct BurnView: View {
                 StatTile(label: "Tokens", value: Burn.tokens(total), sub: "Claude and Codex, cached input included")
                 StatTile(label: "Claude", value: Burn.tokens(claudeTok), sub: "\(pct(claudeTok, max(total, 1))) of tokens")
                 StatTile(label: "Codex", value: Burn.tokens(codexTok), sub: "\(pct(codexTok, max(total, 1))) of tokens")
-                StatTile(label: "Sessions", value: "\(sessions.count)", sub: "with recorded tokens")
+                // `sessions` is only the top of the list: the count comes from every hour read.
+                StatTile(label: "Sessions", value: sessionCount(b).map { Burn.count($0) } ?? "–", sub: "with recorded tokens")
             }
             DashCard(title: "Share of the usage", sub: "Of \(Burn.tokens(total)) tokens · click a bar to list it in full below") {
                 VStack(alignment: .leading, spacing: Space.stack) {
@@ -186,6 +188,7 @@ struct BurnView: View {
                 }
             }
             timeline(b, .tokens)
+            codexCard(b)
             percentCard(b)
             DashCard(title: "Where usage went", sub: "Tokens by provider and \(unifiedBy.rawValue.lowercased())") {
                 Segmented(options: UnifiedBy.allCases.map { ($0, $0.rawValue) }, selection: $unifiedBy, height: 26, track: DS.row)
@@ -365,8 +368,8 @@ struct BurnView: View {
             if let t, !t.keys.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     DayStack(columns: t.columns.map { DayStack.Column(date: $0.date, values: $0.values) }, keys: t.keys, domain: t.domain,
-                             color: metric == .cost ? DS.modelColor : { $0 == "codex" ? DS.modelColor("codex") : DS.chartColor(0) },
-                             name: { $0 == "claude" ? "Claude" : $0 == "codex" ? "Codex" : Fmt.model($0) },
+                             color: metric == .cost ? { DS.modelColor($0, among: t.keys) } : { $0 == "codex" ? DS.modelColor("codex") : DS.chartColor(0) },
+                             name: { metric == .cost ? CodexModels.name($0, among: t.keys) : $0 == "claude" ? "Claude" : "Codex" },
                              value: fmt, height: 200, picked: [], range: nil, onRange: { _ in }, unit: hourly ? .hour : .day, formatAxis: true, lines: true)
                     if metric == .cost, t.unsplitUsd >= 0.5 {
                         Text("\(Fmt.money(t.unsplitUsd)) came from a Mac on an older kit that doesn't split it by model; it shows as Other.")
@@ -379,6 +382,16 @@ struct BurnView: View {
                 EmptyLine(text: hourly ? "Nothing recorded in the last 24 hours." : "Nothing recorded in this range.")
             }
         }
+    }
+
+    private func sessionCount(_ b: Burn) -> Int? {
+        guard let ins = model.insights, ins.days == b.days else { return nil }
+        return Set((ins.claudeActivity ?? []).filter { ($0.tokens ?? 0) > 0 }.map { "c" + $0.session }
+            + (ins.codexActivity ?? []).filter { $0.tokens > 0 }.map { "x" + $0.session }).count
+    }
+
+    @ViewBuilder private func codexCard(_ b: Burn) -> some View {
+        if let ins = model.insights, ins.days == b.days { CodexModelsCard(models: CodexModels(ins), days: b.days, width: width) }
     }
 
     // MARK: what it is made of
@@ -751,8 +764,13 @@ struct BurnView: View {
 
     private func color(_ alias: String) -> Color { DS.main(model.character(alias)) }
 
+    /// The key an account's colour goes by (Codex by its profile, not its shown name).
+    private func accountAlias(_ name: String, codex: Bool) -> String {
+        codex ? (name == "primary" ? "codex" : "codex-" + name) : name
+    }
+
     private func accountName(_ name: String, codex: Bool) -> String {
-        let alias = codex ? (name == "primary" ? "codex" : "codex-" + name) : name
+        let alias = accountAlias(name, codex: codex)
         if let entry = model.status?.usage?.first(where: { $0.alias == alias && $0.isCodex == codex }) {
             return entry.displayName
         }

@@ -77,6 +77,7 @@ struct HistoryView: View {
                             Segmented(options: MixView.allCases.map { ($0, $0.rawValue) }, selection: $mixView, height: 26, track: DS.row)
                         } content: { modelMix(ins) }
                     }.arrive(3)
+                    CodexModelsCard(models: CodexModels(ins, filter: filter), days: ins.days, width: width).arrive(3)
                     DashCard(title: filter.accounts.isEmpty ? "Accounts" : "Every account, compared", sub: "Left at reset: the week still unused when it reset. Time full: hours at \(Int(model.fullAt))% or more. Per 1%: work value for each 1% of the week.") {
                         accounts(ins)
                     }.arrive(4)
@@ -423,8 +424,7 @@ struct HistoryView: View {
         }
     }
 
-    static let modelOrder = ["fable", "opus", "sonnet", "haiku", "codex", "other"]
-    static func modelName(_ m: String) -> String { m == "other" ? "Other" : m.prefix(1).uppercased() + m.dropFirst() }
+    static func modelName(_ m: String) -> String { CodexModels.name(m) }
     /// Fixed per model, so a filter never repaints one; picked so neighbours in the
     /// stack stay apart for colour-blind eyes (checked with the dataviz validator).
     static func modelColor(_ m: String) -> Color { DS.modelColor(m) }
@@ -442,9 +442,8 @@ struct HistoryView: View {
             cols = a.days.map { DayStack.Column(date: $0.date, values: $0.models) }
             domain = dayDomain(ins)
         }
-        let present = Set(cols.flatMap { $0.values.filter { $0.value > 0 }.keys })
-        let keys = Self.modelOrder.filter(present.contains) + present.subtracting(Self.modelOrder).sorted()
-        return (cols, keys, domain)
+        let folded = CodexModels.fold(cols.map(\.values))
+        return (zip(cols, folded).map { DayStack.Column(date: $0.date, values: $1) }, CodexModels.order(folded), domain)
     }
 
     private func modelMixSub(_ ins: Insights) -> String {
@@ -474,7 +473,7 @@ struct HistoryView: View {
                 EmptyLine(text: hourly ? "No model split in the last 24 hours." : "No model split yet: each Mac sends it from its next read.")
             } else {
                 DayStack(columns: d.cols, keys: d.keys, domain: d.domain, share: mixView == .share,
-                         color: Self.modelColor, name: Self.modelName, value: { Fmt.money($0) }, height: 220,
+                         color: { DS.modelColor($0, among: d.keys) }, name: { CodexModels.name($0, among: d.keys) }, value: { Fmt.money($0) }, height: 220,
                          picked: [], range: hourly ? nil : range, onRange: hourly ? { _ in } : setRange,
                          unit: hourly ? .hour : .day, formatAxis: mixView != .share, lines: mixView != .share)
                 .id(mixView)

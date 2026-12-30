@@ -60,6 +60,15 @@ struct DashboardView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: fixedWidth == nil ? .center : .top)
                 .transition(.opacity)
+            } else if let r = model.restart {
+                ZStack {
+                    Color.black.opacity(0.18).ignoresSafeArea().onTapGesture { animate(Motion.soft) { model.closeRestart() } }
+                    RestartCard(model: model, run: r).id(r.id)
+                        .padding(.top, fixedWidth == nil ? 0 : 140)
+                        .frame(maxHeight: fixedWidth == nil ? .infinity : nil, alignment: .center)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: fixedWidth == nil ? .center : .top)
+                .transition(.opacity)
             } else if let i = model.renewing {
                 ZStack {
                     Color.black.opacity(0.18).ignoresSafeArea().onTapGesture {
@@ -77,6 +86,7 @@ struct DashboardView: View {
         }
         .animation(Motion.soft, value: model.pendingMove?.id)
         .animation(Motion.soft, value: model.renewing)
+        .animation(Motion.soft, value: model.restart?.id)
         // After the overlay, so the confirm and renew cards get the page's ink and look too.
         .foregroundStyle(DS.ink)
     }
@@ -755,6 +765,11 @@ struct DashboardView: View {
                 }
                 Spacer(minLength: 4)
                 Text("\(list.filter(\.isBusy).count)/\(list.count) busy").font(DS.font(10.5, .semibold)).foregroundStyle(DS.muted)
+                if !m.isThisMac, m.online != false {
+                    SmallButton("Restart…") { animate(Motion.soft) { model.askRestart(m) } }
+                        .disabled(model.restart?.running == true)
+                        .help("Restart \(m.displayName) and follow it until Claude works there again")
+                }
             }
             .padding(.bottom, 8)
             Divider().overlay(DS.line)

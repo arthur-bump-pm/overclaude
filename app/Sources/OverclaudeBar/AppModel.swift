@@ -53,6 +53,8 @@ final class AppModel: ObservableObject {
     @Published var renewing: LoginIssue? {
         didSet { if let r = remoteLogin, r.issue != renewing { cancelRemoteLogin() } }
     }
+    /// Another Mac being restarted from here (the Restart card); it goes on when the window closes.
+    @Published var restart: RestartRun?
     /// Another Mac's login being renewed from here ("Sign in from this Mac").
     @Published var remoteLogin: RemoteLoginState?
     /// The swap-guard process running it (Cancel stops it).

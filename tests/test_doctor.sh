@@ -45,5 +45,24 @@ assert_contains "$out" "[warn] hub: overclaude 1.14.2 (this Mac: 1.15.0)" "and i
 assert_contains "$out" "[warn] mini: overclaude 1.14.2 (this Mac: 1.15.0)" "an older kit alone is flagged"
 assert_contains "$out" "[ok]   fine: online, overclaude 1.15.0" "a current Mac with live logins is ok"
 assert_absent "$out" "[ok]   hub:" "a Mac with warnings gets no ok line"
+# --- a locked keychain is not a dead login ---------------------------------------------
+cat > "$STUB/cswap" <<'EOF'
+#!/bin/bash
+case "$1" in
+  --version) echo "claude-swap 0.26.0" ;;
+  list) echo '{"activeAccountNumber":1,"accounts":[
+    {"number":1,"alias":"work","email":"work@example.com","active":true,"usageStatus":"no_credentials"},
+    {"number":2,"email":"personal@example.com","active":false,"usageStatus":"keychain_unavailable"},
+    {"number":3,"alias":"gone","email":"gone@example.com","active":false,"usageStatus":"no_credentials"}]}' ;;
+esac
+EOF
+out="$(SSH_CONNECTION='' bash "$REPO/doctor.sh" 2>&1)"
+assert_contains "$out" "the macOS keychain is locked, so Claude looks logged out here" "a locked keychain is named"
+assert_contains "$out" "security unlock-keychain" "with the unlock as the fix"
+assert_absent "$out" "account in use): token dead" "and the one in use is not called dead"
+assert_contains "$out" "account 3 (gone): token dead" "an account whose login really is missing still is"
+assert_absent "$out" "swap-guard login 2 " "nor is a new login offered"
+out="$(SSH_CONNECTION='1 2 3 4' bash "$REPO/doctor.sh" 2>&1)"
+assert_contains "$out" "normal over SSH" "over SSH it says that this is normal"
 rm -rf "$HOME"
 finish

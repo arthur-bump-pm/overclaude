@@ -122,6 +122,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     default: break
                     }
                 }
+                // --dashboard-restart <ask|running|login|done|failed>: the Restart card for a
+                // made-up Mac, in that phase (nothing is run).
+                if let j = args.firstIndex(of: "--dashboard-restart"), j + 1 < args.count {
+                    model.restart = Self.sampleRestart(args[j + 1])
+                }
                 if fake { model.burnShown = true; model.burn = nil; model.loadingBurn = true; model.burnSince = Date().addingTimeInterval(-12.4) }
                 // --dashboard-failed: the tab's read came back empty (no numbers at all);
                 // --dashboard-failed-range: a new range failed while the old one is on screen;
@@ -627,13 +632,41 @@ MainActor.assumeIsolated {
 }
 
 extension AppDelegate {
+    static func sampleRestart(_ phase: String) -> RestartRun {
+        var r = RestartRun(host: "studio.sample", name: "studio")
+        r.check = RestartCheck(host: "studio", ok: true, user: "name", filevault: true, busy: 2, backup: "hub", ask: "The team said it is ready")
+        if phase == "ask" { return r }
+        var lines = [("check", "done", "studio can be restarted and unlocks its own disk."), ("password", "done", "The password is right."),
+                     ("restart", "done", "The restart was sent.")]
+        switch phase {
+        case "running": lines.append(("wait", "running", "Waiting for studio to come back (up to 10 minutes)…"))
+        case "failed": lines.append(("wait", "failed", "studio did not come back within 10 minutes. On hub (same network), sign in to studio over SSH and type the password."))
+        default:
+            lines += [("wait", "done", "studio is back after 79 seconds."), ("claude", "needs-user", "The keychain on studio is still locked. In a terminal there (T3's, if Claude runs in T3), run the unlock command."),
+                      phase == "login" ? ("login", "needs-user", "Log in on the screen of studio: its scheduled jobs and apps start with that.") : ("login", "done", "name is logged in on the screen.")]
+            if phase == "done" { lines.append(("summary", "done", "studio restarted. Back: T3, Scheduled jobs (40 of 40). Not back yet: Docker.")) }
+        }
+        var p = RestartProgress()
+        for (s, st, d) in lines {
+            var o: [String: Any] = ["step": s, "state": st, "detail": d]
+            if s == "claude" { o["copy"] = "security unlock-keychain" }
+            if s == "login" && st == "needs-user" { o["open"] = "vnc://name@studio" }
+            if s == "summary" { o["back"] = ["T3"]; o["missing"] = ["Docker"] }
+            if let j = try? JSONSerialization.data(withJSONObject: o), let e = RestartEvent.decode(j) { p.apply(e) }
+        }
+        if phase == "done" || phase == "failed" { p.end() }
+        r.progress = p
+        return r
+    }
+
     /// `--actions-selftest`: runs each Accounts-page action with actions off and prints
     /// what it would have run, then the four read-only switch readings.
     static func actionsSelftest(_ model: AppModel) async {
         print("actions off: \(SwapGuard.dryRun)")
         for a in [["fleet", "status"], ["fleet", "move", "local", "--to", "x"], ["burn", "--days", "7"], ["burn", "fix", "apply"],
                   ["auto", "status"], ["auto", "install"], ["auto", "instant", "status"], ["auto", "instant", "off"],
-                  ["checkpoint", "status"], ["checkpoint", "off"], ["burn-guard", "status"], ["burn-guard", "off"], ["login", "3"], ["preflight", "x"]] {
+                  ["checkpoint", "status"], ["checkpoint", "off"], ["burn-guard", "status"], ["burn-guard", "off"], ["login", "3"], ["preflight", "x"],
+                  ["fleet", "restart", "x", "--check"], ["fleet", "restart", "x", "--yes", "--json", "--password-stdin"]] {
             print("  reads only? \(SwapGuard.isRead(a) ? "yes" : "no ")  swap-guard \(a.joined(separator: " "))")
         }
         guard SwapGuard.dryRun else { return }
@@ -651,6 +684,12 @@ extension AppDelegate {
         model.setBurnGuard(false); await pause()
         model.setBurnGuard(true); await pause()
         SwapGuard.openInTerminal("swap-guard login 3")
+        // Seals a made-up password for Touch ID, and takes it away again (never opened: no prompt).
+        do {
+            try RestartVault.save("not a real password", for: "selftest.invalid", owner: "nobody|none")
+            print("  Touch ID: available=\(RestartVault.available) sealed=\(RestartVault.has("selftest.invalid"))")
+        } catch { print("  Touch ID: could not seal: \(error)") }
+        RestartVault.forget("selftest.invalid")
         print("reads (real):")
         for a in [["auto", "status"], ["auto", "instant", "status"], ["checkpoint", "status"], ["burn-guard", "status"]] {
             let j = await SwapGuard.json(a)

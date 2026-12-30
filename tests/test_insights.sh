@@ -59,10 +59,22 @@ CX="$HOME/.codex-accounts/work/sessions/rollout-activity.jsonl"
   done
   jq -cn --arg ts "$(iso "$((NOW - D / 2))")" '{timestamp:$ts,type:"event_msg",payload:{type:"token_count",info:{total_token_usage:{total_tokens:190.5}}}}'
 } > "$CX"
+# One session on two models, the second one without a list price.
+{ jq -cn '{type:"session_meta",payload:{id:"cx-models",cwd:"/tmp/x",creator_account_id:"work",creator_user_id:"user"}}'
+  use() { jq -cn --arg ts "$(iso "$((NOW - D))")" --argjson i "$1" --argjson c "$2" --argjson o "$3" \
+    '{timestamp:$ts,type:"event_msg",payload:{type:"token_count",info:{total_token_usage:{input_tokens:$i,cached_input_tokens:$c,output_tokens:$o,total_tokens:($i+$o)}}}}'; }
+  echo '{"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}'; use 2000000 1000000 100000
+  echo '{"type":"turn_context","payload":{"model":"codex-auto-review"}}'; use 2500000 1000000 100000
+  # The counter starts over: the new count is all new, part by part.
+  echo '{"type":"turn_context","payload":{"model":"gpt-6.1-terra"}}'; use 1200000 1000000 50000
+} > "$HOME/.codex-accounts/work/sessions/rollout-models.jsonl"
 export OVERCLAUDE_MAC_NAME=test-mac
 o="$("$SG" insights --days 7)"
 assert_eq "$(printf '%s' "$o" | jq -r '[.codexActivity[] | select(.session == "cx-session") | .tokens] | add')" "90" "Codex counts only new in-range tokens and deduplicates snapshots"
 assert_eq "$(printf '%s' "$o" | jq -r '.codexActivity[] | select(.session == "cx-session") | [.account,.mac,.folder] | join("|")' | sort -u)" "work|test-mac|~/project" "Codex activity keeps account, fleet Mac and folder"
+assert_eq "$(printf '%s' "$o" | jq -c '.codexActivity[] | select(.session == "cx-models") | [.models["gpt-6.1-terra"].usd, .models["gpt-6.3-astra"], .models["codex-auto-review"]]')" \
+  '[0.5,{"tokens":2100000,"input":2000000,"cached":1000000,"output":100000,"usd":12.4},{"tokens":500000,"input":500000,"cached":0,"output":0}]' \
+  "Codex split by model: exact tokens, a value where there is a price ($8 + $0.40 + $4), and one without a price hides nothing"
 assert_eq "$(printf '%s' "$o" | jq -c '[.grokQuota[] | [.account,.pct]]')" '[["primary",63]]' "Grok weekly readings collected and out-of-range and short windows ignored"
 assert_eq "$(printf '%s' "$o" | jq -c '[.codexQuota[] | [.account,.minutes,.pct]] | sort')" '[["primary",300,42],["primary",10080,0],["work",300,42],["work",10080,0]]' "both quota windows for each Codex home"
 assert_eq "$(printf '%s' "$o" | jq -c '[.codexQuota[] | [.minutes, .r]] | unique')" '[[300,null],[10080,1893456000]]' "a reading keeps when its week resets, where the log says it"

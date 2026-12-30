@@ -22,7 +22,8 @@
 #   prewarm on|off|status|tick      start idle accounts' 5-hour windows early (opt-in; long-lived tokens)
 #   token add|list|rm|run           one-year setup-tokens for headless jobs (keychain; never shown)
 #   fleet add|rm|list|status|swap|move|auto  other Macs over Tailscale SSH: sessions, accounts, logins;
-#                                  move <mac> --to <account> switches one Mac (the menu bar app's Move)
+#                                  move <mac> --to <account> switches one Mac (the menu bar app's Move);
+#                                  restart <mac> restarts it and follows it until Claude works there again
 #   usage-history [--days N] [--mac NAME] [--text]  per-account usage log (keepalive/auto ticks write it)
 #   remote start|list|logs|stop|attach  Remote Control sessions on another Mac (claude --bg)
 #   artifacts [--session <id>] [--cwd <dir>]
@@ -3045,10 +3046,13 @@ SR="$HOME/.claude-swap-backup"; SD="$SR/cache/spend"; BD="$SR/cache/burn"; mkdir
 # As burn does: this Mac's last read (OWN) is sent as is while it is under 10 minutes
 # old; FORCE=1 (insights --fresh, and the tick that keeps OWN fresh) reads again; a
 # request (not the tick) leaves a stamp, so the tick knows insights is in use.
+# VER 2, the line before END: a read with Codex split by model. One an older kit's tick
+# left here has no such line and is read again.
 OWN="$SR/cache/insights-own.$DAYS.raw"
 [ "$TICK" = 1 ] || date +%s > "$SR/cache/insights-wanted.$DAYS" 2>/dev/null
 own_fresh() {
   [ "$FORCE" != 1 ] && [ -f "$OWN" ] && [ "$(tail -n 1 "$OWN" 2>/dev/null)" = END ] &&
+    [ "$(tail -n 2 "$OWN" 2>/dev/null | head -n 1)" = "VER	2" ] &&
     [ $(( $(date +%s) - $(stat -f %m "$OWN" 2>/dev/null || echo 0) )) -lt 600 ]
 }
 own_fresh && { cat "$OWN"; exit 0; }
@@ -3226,9 +3230,10 @@ def record(account, identity, t, minutes, pct, reset=None):
     readings[key] = (pct, reset)
 
 # API list prices per 1M tokens (input, cached input, output), standard tier, up to
-# 272K of context (developers.openai.com/api/docs/pricing, 2026-12-03). A model not
+# 272K of context (developers.openai.com/api/docs/pricing, 2026-12-30). A model not
 # listed here gets no dollar value.
-CODEX_PRICES = {"gpt-6.2-astra": (8.0, 0.40, 40.0), "gpt-6.2-sol": (2.0, 0.10, 10.0),
+CODEX_PRICES = {"gpt-6.3-astra": (8.0, 0.40, 40.0),
+                "gpt-6.2-astra": (8.0, 0.40, 40.0), "gpt-6.2-sol": (2.0, 0.10, 10.0),
                 "gpt-6.1-sol": (2.0, 0.10, 10.0), "gpt-6.1-terra": (1.0, 0.05, 5.0),
                 "gpt-6-astra": (10.0, 1.00, 50.0), "gpt-6-sol": (2.0, 0.20, 10.0),
                 "gpt-6-luna": (0.10, 0.01, 0.50), "gpt-5.6-sol": (5.0, 0.50, 30.0),
@@ -3258,8 +3263,7 @@ for account, root in homes:
                 hourly = {}
                 model = None
                 last_parts = (0, 0, 0)
-                hourly_usd = {}
-                unpriced = set()
+                hourly_models = {}   # hour → model → its tokens, and its value where it has a price
                 with path.open("rb") as log:
                     for line in log:
                         if b'"token_count"' not in line and b'"session_meta"' not in line and b'"turn_context"' not in line:
@@ -3284,6 +3288,8 @@ for account, root in homes:
                             usage = info.get("total_token_usage") or {}
                             total = usage.get("total_tokens")
                             if type(total) is int and 0 <= total <= 9223372036854775807:
+                                if total < previous:   # the counter started over: all of it did
+                                    last_parts = (0, 0, 0)
                                 delta = total - previous if total >= previous else total
                                 previous = total
                                 parts = tuple(usage.get(k) if type(usage.get(k)) is int else 0
@@ -3293,12 +3299,16 @@ for account, root in homes:
                                 if cut <= t <= end and delta > 0:
                                     hour = int(t // 3600) * 3600
                                     hourly[hour] = hourly.get(hour, 0) + delta
+                                    name = model if isinstance(model, str) and model else "unknown"
+                                    use = hourly_models.setdefault(hour, {}).setdefault(
+                                        name, {"tokens": 0, "input": 0, "cached": 0, "output": 0})
+                                    use["tokens"] += delta
+                                    for k, v in zip(("input", "cached", "output"), step):
+                                        use[k] += v
                                     rates = codex_price(model)
-                                    if rates is None:
-                                        unpriced.add(hour)
-                                    else:
+                                    if rates is not None:
                                         fresh = max(0, step[0] - step[1])
-                                        hourly_usd[hour] = hourly_usd.get(hour, 0.0) + (
+                                        use["usd"] = use.get("usd", 0.0) + (
                                             fresh * rates[0] + step[1] * rates[1] + step[2] * rates[2]) / 1e6
                             limits = payload.get("rate_limits") or {}
                             if limits.get("limit_id") not in (None, "codex"):
@@ -3315,8 +3325,15 @@ for account, root in homes:
                     cwd = "~" + cwd[len(str(home)):]
                 for hour, tokens in hourly.items():
                     row = dict(account=account, identity=identity, session=session, folder=cwd, h=hour, tokens=tokens)
-                    if hour not in unpriced:
-                        row["usd"] = round(hourly_usd.get(hour, 0.0), 5)
+                    models = hourly_models.get(hour, {})
+                    priced = [m["usd"] for m in models.values() if "usd" in m]
+                    # An hour's value is what could be priced; none at all: no value.
+                    if priced:
+                        row["usd"] = round(sum(priced), 5)
+                    for m in models.values():
+                        if "usd" in m:
+                            m["usd"] = round(m["usd"], 5)
+                    row["models"] = models
                     activity.append(row)
             except OSError:
                 continue
@@ -3341,6 +3358,7 @@ for (account, identity, minutes, t), (pct, reset) in readings.items():
         row["r"] = reset
     print("Q", json.dumps(row), sep="\t")
 PYQUOTA
+printf 'VER\t2\n'
 echo 'END'
 } > "$OWN.tmp.$$" && mv "$OWN.tmp.$$" "$OWN" && cat "$OWN"
 EOF
@@ -3366,6 +3384,7 @@ OWN="$SR/cache/burn-own.$DAYS.raw"
 [ "$TICK" = 1 ] || date +%s > "$SR/cache/burn-wanted.$DAYS" 2>/dev/null
 own_fresh() {
   [ "$FORCE" != 1 ] && [ -f "$OWN" ] && [ "$(tail -n 1 "$OWN" 2>/dev/null)" = END ] &&
+    [ "$(tail -n 2 "$OWN" 2>/dev/null | head -n 1)" = "VER	2" ] &&   # not one an older kit left (it dropped Codex sessions)
     [ $(( $(date +%s) - $(stat -f %m "$OWN" 2>/dev/null || echo 0) )) -lt 600 ]
 }
 own_fresh && { cat "$OWN"; exit 0; }
@@ -3581,18 +3600,21 @@ for ch in "$HOME/.codex" "$HOME"/.codex-accounts/*; do
     [split("\n")[] | fromjson? | select(type == "object")] as $l
     | ([$l[] | select(.type == "session_meta") | .payload][0] // {}) as $m
     | ((($m.timestamp // ([$l[] | .timestamp] | first) // "") | sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch 0)) as $started
-    | (reduce ($l[] | select(.payload.type == "token_count" and .payload.info.total_token_usage != null)) as $e
-       ({prev: [0,0,0], sums: [0,0,0], ts: 0, week: ""};
+    # Each reading goes to the model in use then: one session can run on several.
+    | (reduce ($l[] | select(.type == "turn_context" or (.payload.type == "token_count" and .payload.info.total_token_usage != null))) as $e
+       ({prev: [0,0,0], model: "codex", sums: {}, ts: 0, week: ""};
+        if $e.type == "turn_context" then .model = ($e.payload.model // .model) else
         [$e.payload.info.total_token_usage | .input_tokens // 0, .cached_input_tokens // 0, .output_tokens // 0] as $v
         | (($e.timestamp // "") | sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch $started) as $ts
-        | .sums = [range(0;3) as $i | .sums[$i] + (if $ts >= $cut then (if $v[$i] >= .prev[$i] then $v[$i] - .prev[$i] else $v[$i] end) else 0 end)]
+        | (if $v[0] + $v[2] < .prev[0] + .prev[2] then [0,0,0] else .prev end) as $prev   # the counter started over
+        | .model as $mo
+        | (if $ts >= $cut then .sums[$mo] = [range(0;3) as $i | (.sums[$mo][$i] // 0) + (if $v[$i] >= $prev[$i] then $v[$i] - $prev[$i] else $v[$i] end)] else . end)
         | .prev = $v | if $ts >= $cut then .ts = $ts
-          | .week = ([$e.payload.rate_limits.primary, $e.payload.rate_limits.secondary] | map(select(.window_minutes == 10080) | .used_percent // empty) | first //
-              (if $e.payload.rate_limits.primary.window_minutes == null and $e.payload.rate_limits.secondary.window_minutes == null then $e.payload.rate_limits.primary.used_percent else null end) // .week)
-          else . end)) as $t
-    | select($t.ts > 0)
-    | ([$l[] | select(.type == "turn_context") | .payload.model // empty] | group_by(.) | max_by(length) | first // "codex") as $model
-    | ["D", $t.ts, ($m.cwd // "unknown"), $model, $t.sums[0], $t.sums[1], $t.sums[2], (if $t.week == "" then "-" else ($t.week | tostring) end), $account, ($m.id // $session)] | @tsv' 2>/dev/null
+          | .week as $was | .week = ([$e.payload.rate_limits.primary, $e.payload.rate_limits.secondary] | map(select(.window_minutes == 10080) | .used_percent // empty) | first //
+              (if $e.payload.rate_limits.primary.window_minutes == null and $e.payload.rate_limits.secondary.window_minutes == null then $e.payload.rate_limits.primary.used_percent else null end) // $was)
+          else . end end)) as $t
+    | select($t.ts > 0) | $t.sums | to_entries[] | .key as $model | .value as $s
+    | ["D", $t.ts, ($m.cwd // "unknown"), $model, $s[0], $s[1], $s[2], (if $t.week == "" then "-" else ($t.week | tostring) end), $account, ($m.id // $session)] | @tsv' 2>/dev/null
 done | while IFS="$(printf '\t')" read -r _ ts cwd model ci cc co wp account session; do
   r="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)"; r="${r#/private}"
   printf 'D\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$ts" "${r:-$cwd}" "$model" "$ci" "$cc" "$co" "${wp:--}" "$account" "$session"
@@ -3604,7 +3626,7 @@ jq -R -r --argjson cut "$start" 'fromjson? | select(type == "object" and (.ts | 
   | ["H", $t, .acct, (if .active == true then 1 else 0 end), (.w // ""), ((.resetsAt // "") | .[0:16]), (.fable // "")] | @tsv' "$SR/usage-history.jsonl" 2>/dev/null
 } | awk -v h="$HOME" 'BEGIN { FS = OFS = "\t"; gsub(/\/\/+/, "/", h); sub(/\/$/, "", h); n = length(h) }
   { for (i = 2; i <= NF; i++) if (index($i, h) == 1 && (length($i) == n || substr($i, n + 1, 1) == "/")) $i = "~" substr($i, n + 1); print }' > "$OWN.tmp.$$"
-echo END >> "$OWN.tmp.$$"
+printf 'VER\t2\nEND\n' >> "$OWN.tmp.$$"
 mv "$OWN.tmp.$$" "$OWN" && cat "$OWN"
 EOF
 }
@@ -4145,22 +4167,23 @@ _burn_json() {
               | sort_by(-(.usd | .input + .cacheRead + .cacheWrite + .output)))} end),
      # Codex: tokens per project (no prices in its logs) and its week % as last seen.
      codex: (([$l[] | select(.[1] == "D") | {mac: .[0], ts: (.[2] | num), project: .[3], model: .[4], input: (.[5] | num), cached: (.[6] | num), output: (.[7] | num), week: .[8], account: .[9], session: .[10]}]
-        | group_by(.session // [.mac, .ts, .project, .model]) | map(max_by((.input + .output), .ts, (.account == "primary")))) as $d
-        | if ($d | length) == 0 then null else
-          {sessions: ($d | length), input: ([$d[].input] | add), cached: ([$d[].cached] | add), output: ([$d[].output] | add),
+        | group_by([(.session // [.mac, .ts, .project]), .model]) | map(max_by((.input + .output), .ts, (.account == "primary")))) as $d
+        | def nses: map(.session // [.mac, .ts, .project]) | unique | length;   # a session has a row per model
+        if ($d | length) == 0 then null else
+          {sessions: ($d | nses), input: ([$d[].input] | add), cached: ([$d[].cached] | add), output: ([$d[].output] | add),
            weekPct: ([$d[] | select(.week != "-" and .week != "")] | sort_by(.ts) | last | .week | num? // null),
-           byProject: ($d | group_by(.project) | map({name: .[0].project, sessions: length, input: ([.[].input] | add), output: ([.[].output] | add)}) | sort_by(-.input)),
-           byModel: ($d | group_by(.model) | map({name: .[0].model, sessions: length, input: ([.[].input] | add), output: ([.[].output] | add)}) | sort_by(-.input)),
-           byAccount: ($d | group_by(.account) | map({name: .[0].account, sessions: length, input: ([.[].input] | add), output: ([.[].output] | add)}) | sort_by(-.input))} end),
+           byProject: ($d | group_by(.project) | map({name: .[0].project, sessions: nses, input: ([.[].input] | add), output: ([.[].output] | add)}) | sort_by(-.input)),
+           byModel: ($d | group_by(.model) | map({name: .[0].model, sessions: nses, input: ([.[].input] | add), output: ([.[].output] | add)}) | sort_by(-.input)),
+           byAccount: ($d | group_by(.account) | map({name: .[0].account, sessions: nses, input: ([.[].input] | add), output: ([.[].output] | add)}) | sort_by(-.input))} end),
      unified: (([$l[] | select(.[1] == "D") | {mac: .[0], ts: (.[2] | num), project: .[3], model: .[4], input: (.[5] | num), output: (.[7] | num), account: .[9], session: .[10]}]
-       | group_by(.session // [.mac, .ts, .project, .model]) | map(max_by((.input + .output), .ts, (.account == "primary")))) as $d
+       | group_by([(.session // [.mac, .ts, .project]), .model]) | map(max_by((.input + .output), .ts, (.account == "primary")))) as $d
        | def combined($dim):
            ([$b[] | select(.dim == $dim) | {name, source: "Claude", tokens: (.ctx + .out)}] +
             [$d[] | {name: (if $dim == "project" then .project elif $dim == "model" then .model else .account end), source: "Codex", tokens: (.input + .output)}])
            | group_by(.name + "\t" + .source) | map({name: .[0].name, source: .[0].source, tokens: (map(.tokens) | add)}) | sort_by(-.tokens);
        {byProject: combined("project"), byModel: combined("model"), byAccount: combined("account"),
         sessions: (([$l[] | select(.[1] == "S") | {source: "Claude", mac: .[0], session: .[2], project: .[3], tokens: (.[11] | num), accounts: ((.[10] // "") | split(",") | map(select(. != "")))}] +
-          [$d[] | {source: "Codex", mac, session, project, tokens: (.input + .output), accounts: [.account]}]) | sort_by(-.tokens) | .[:25])}),
+          ($d | group_by(.session // [.mac, .ts, .project]) | map({source: "Codex", mac: .[0].mac, session: .[0].session, project: .[0].project, tokens: (map(.input + .output) | add), accounts: (map(.account) | unique)}))) | sort_by(-.tokens) | .[:25])}),
      byBranch: ([$b[] | select(.dim == "branch")] | group_by(.name + "\t" + .branch)
         | map({project: .[0].name, branch: .[0].branch, macs: (map(.mac) | unique)} + sumrows) | top(40)
         | map(.project as $p | .branch as $r | . + {where: where([$ba[] | select(.name == $p and .branch == $r)])})),
@@ -4429,10 +4452,10 @@ cmd_insights() {
   cache="$STATE_ROOT/cache/insights.$days.json"
   if [ -f "$cache" ] && jq -e --argjson d "$days" '.days == $d and (.codexActivity | type == "array") and (.claudeActivity | type == "array") and (.grokQuota | type == "array")' "$cache" >/dev/null 2>&1; then
     if [ "$cached" -eq 1 ]; then cat "$cache"; return 0; fi
-    # A cache from before per-model splits (claudeActivity[].models) still shows at once
+    # A cache from before per-model splits (claudeActivity[].models, codexActivity[].models) still shows at once
     # (--cached) but is never fresh enough to skip a new read.
     if [ "$fresh" -eq 0 ] && [ -z "$(find "$cache" -mmin +10 2>/dev/null)" ] \
-       && jq -e '([.macs[]? | select(.answered == false)] | length == 0) and ([.claudeActivity[] | select(has("models") | not)] | length == 0)' "$cache" >/dev/null 2>&1; then
+       && jq -e '([.macs[]? | select(.answered == false)] | length == 0) and ([(.claudeActivity + .codexActivity)[] | select(has("models") | not)] | length == 0)' "$cache" >/dev/null 2>&1; then
       cat "$cache"; return 0
     fi
   fi
@@ -4452,7 +4475,15 @@ cmd_insights() {
     pids="$pids $!"
     n=$((n + 1))
   done
-  alias_map="$(jq -c '[.accounts // {} | to_entries[] | select(.value.email != null) | {key: (.value.email | ascii_downcase), value: (.value.alias // (.value.email | split("@")[0]))}] | from_entries' "$STATE_ROOT/sequence.json" 2>/dev/null)"
+  # Email → the name used here. A Mac whose accounts had no alias yet logged them by the
+  # part before the @: that name leads to the account too, but only when it can mean no
+  # other one (not two addresses, not somebody's alias).
+  alias_map="$(jq -c '[.accounts // {} | to_entries[] | select(.value.email != null)
+      | {key: (.value.email | ascii_downcase), value: (.value.alias // (.value.email | split("@")[0]))}] as $m
+    | ([$m[].value | ascii_downcase]) as $taken
+    | ($m | group_by(.key | split("@")[0]) | map(select((map(.value) | unique | length) == 1)
+        | {key: (.[0].key | split("@")[0]), value: .[0].value} | select(.key as $k | $taken | index($k) | not))) + $m
+    | from_entries' "$STATE_ROOT/sequence.json" 2>/dev/null)"
   [ -n "$alias_map" ] || alias_map="{}"
   local keep="$STATE_ROOT/cache/insights-macs"
   _fleet_gather_wait "$d" "$pids" "$([ "$stream" -eq 1 ] && echo _insights_snapshot)"
@@ -4489,7 +4520,8 @@ _insights_json() {
     | ($si0 | with_entries(if $live[.key] then .value.title = $live[.key] else . end)) as $si
     # A Mac names itself in its rows by its own host name; use the fleet name it was read as.
     | [$l[] | select(.[1] == "H") | {fleet: .[0], row: (.[2:] | join("\t") | fromjson?)} | select(.row | type == "object")
-        | .row + {t: (.row._t // (.row.ts | ep)), mac: .fleet}] as $hist
+        | .row + {t: (.row._t // (.row.ts | ep)), mac: .fleet}
+        | reduce ("acct", "from", "to") as $k (.; if .[$k] | type == "string" then .[$k] |= al else . end)] as $hist
     | ($r | hsum) as $tot
     | ([$l[] | select(.[1] == "Q") | (.[2] | fromjson?) | select(.t >= ($now - $days * 86400))]) as $quota
     | ([$l[] | select(.[1] == "A") | .[0] as $mac | (.[2] | fromjson?) | select(.h >= (($now - $days * 86400) / 3600 | floor * 3600)) | . + {mac:$mac}]) as $activity
@@ -4503,7 +4535,7 @@ _insights_json() {
     {days: $days, generatedAt: $now, totalUsd: $tot,
        codexQuota: ($quota | map(canonical) | group_by(.identity // ("profile:" + .account),.minutes,.t) | map(last) | sort_by(.t)),
        codexActivity: ($activity | map(canonical | if $namecounts[.account] > 1 then .account += " (" + ((.identity // "unknown")[:8]) + ")" else . end) | group_by(.account,.session,.h)
-         | map(max_by(.tokens) | del(.identity)) | sort_by(.h,.account,.session)),
+         | map(max_by([.tokens, (if .models then 1 else 0 end)]) | del(.identity)) | sort_by(.h,.account,.session)),
        grokQuota: ([$l[] | select(.[1] == "G") | (.[2] | fromjson?) | select(.t >= ($now - $days * 86400) and .t <= $now)] | group_by(.account,.t) | map(last) | sort_by(.t)),
        claudeActivity: ($r | group_by(.mac,.acct,.ses,.h) | map({mac: .[0].mac, account: .[0].acct, session: .[0].ses, h: .[0].h,
          folder: ($si[.[0].ses].folder // ""), title: ($si[.[0].ses].title // ""), usd: hsum,
@@ -6552,7 +6584,8 @@ EOF
   mkdir -p "$STATE_ROOT" || return 1
   tmp="$(mktemp "$STATE_ROOT/fleet.XXXXXX")" || return 1
   { [ -f "$FLEET_JSON" ] && cat "$FLEET_JSON" || echo '{"hosts":[]}'; } |
-    jq --arg h "$h" --argjson now "$(date +%s)" '.hosts = ([.hosts[]? | select(.name != $h)] + [{name:$h, addedAt:$now}])' > "$tmp" &&
+    jq --arg h "$h" --argjson now "$(date +%s)" '([.hosts[]? | select(.name == $h) | {restartAsk} | select(.restartAsk)] | first // {}) as $keep
+      | .hosts = ([.hosts[]? | select(.name != $h)] + [{name:$h, addedAt:$now} + $keep])' > "$tmp" &&
     mv "$tmp" "$FLEET_JSON" || { rm -f "$tmp"; return 1; }
   if [ "$(printf '%s' "$row" | jq -r .overclaude)" != true ]; then
     echo "Added $h, but overclaude is not installed there. On $h: pipx install overclaude && overclaude install" >&2
@@ -6742,6 +6775,381 @@ EOF
 
 FLEET_SWAP_OFF="$STATE_ROOT/fleet-swap.off"
 
+# --- restarting another Mac, end to end ----------------------------------------------
+# `fleet restart <mac>` checks the Mac, restarts it (with FileVault on: fdesetup
+# authrestart, which unlocks the disk for that one start), waits until it answers again,
+# opens the Claude login's keychain, waits for the login on its screen and says what came
+# back. Every step is one line on stdout: JSON ({step,state,detail,...}) with --json,
+# else text. States: running, done, needs-user, failed, skipped.
+#   --check           only the checks (reads, changes nothing); one JSON object
+#   --yes             don't ask to confirm (Huddle's own card asked)
+#   --password-stdin  that Mac's login password is the first line of stdin
+# The password lives in one shell variable, goes to the other Mac only through ssh's
+# stdin (printf is a builtin: it is never an argument of any process), is never printed
+# or written to a file (so no here-strings: bash 3.2 puts them in one), and is dropped
+# after the keychain step.
+RESTART_JSON=0
+RESTART_PW=""
+RESTART_PIN=""   # a known_hosts file with the one key of the Mac the user said yes to
+
+_rs_say() { # <step> <state> <detail> [<extra json object>]
+  if [ "$RESTART_JSON" = 1 ]; then
+    local x="${4:-}"; [ -n "$x" ] || x='{}'
+    jq -cn --arg s "$1" --arg st "$2" --arg d "$3" --argjson x "$x" '{step:$s, state:$st, detail:$d} + $x'
+  else
+    local mark
+    case "$2" in done) mark="✓";; failed) mark="✗";; needs-user) mark="→";; skipped) mark="–";; *) mark="…";; esac
+    printf '%s %s\n' "$mark" "$3"
+  fi
+}
+
+# ssh for a restart: only to a Mac whose key this one already knows (a password goes over
+# it), and never through a shared connection, which would outlive the Mac it led to.
+_rs_ssh() { # <host> <remote command...>
+  local h="$1"; shift
+  if [ -n "$RESTART_PIN" ]; then
+    # Whatever the name leads to by now, only that key is let in.
+    set -- -o HostKeyAlias=pinned -o UserKnownHostsFile="$RESTART_PIN" -o GlobalKnownHostsFile=/dev/null \
+      -o VerifyHostKeyDNS=no -o KnownHostsCommand=none -o UpdateHostKeys=no -- "$h" "$@"
+  else set -- -- "$h" "$@"; fi
+  ssh -o BatchMode=yes -o ConnectTimeout="${SWAP_FLEET_TIMEOUT:-5}" -o ServerAliveInterval=2 \
+      -o ServerAliveCountMax=2 -o StrictHostKeyChecking=yes -o ControlPath=none "$@"
+}
+
+# The key the Mac behind this name shows now: which Mac it is, whatever the name says.
+_rs_hostkey() {
+  ssh -v -o BatchMode=yes -o ConnectTimeout="${SWAP_FLEET_TIMEOUT:-5}" -o StrictHostKeyChecking=yes -o ControlPath=none -- "$1" true \
+    2>&1 </dev/null | sed -n 's/^debug1: Server host key: [^ ]* \(SHA256:[A-Za-z0-9+/=]*\).*/\1/p' | tail -n 1
+}
+
+# _rs_pin <probe> <fingerprint>: that Mac's public key, as it says itself, but only when it
+# is the one with the fingerprint ssh has just verified. Prints "type base64".
+_rs_pubkey() {
+  printf '%s\n' "$1" | awk -F '\t' '$1 == "hostpub" {print $2}' | while read -r t k _; do
+    [ "$(printf '%s %s\n' "$t" "$k" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}')" = "$2" ] && { printf '%s %s\n' "$t" "$k"; break; }
+  done
+}
+
+# What a Mac says about itself, before and after: key<TAB>value lines.
+_rs_probe_script() {
+  cat <<'PROBE'
+p() { printf '%s\t%s\n' "$1" "$2"; }
+u="$(id -un)"; n="$(id -u)"
+p os "$(uname -s)"
+p version "$(sw_vers -productVersion 2>/dev/null)"
+p boot "$(sysctl -n kern.bootsessionuuid 2>/dev/null)"
+p user "$u"
+p console "$(stat -f %Su /dev/console 2>/dev/null)"
+for f in /etc/ssh/ssh_host_*_key.pub; do [ -r "$f" ] && p hostpub "$(cut -d " " -f 1,2 "$f")"; done
+p localname "$(scutil --get LocalHostName 2>/dev/null)"
+case "$(fdesetup status 2>/dev/null)" in *"FileVault is On"*) p filevault on;; *"FileVault is Off"*) p filevault off;; *) p filevault unknown;; esac
+p authrestart "$(fdesetup supportsauthrestart 2>/dev/null)"
+case "$(pmset -g batt 2>/dev/null)" in *"Battery Power"*) p power battery;; *) p power ac;; esac
+if pgrep -x t3 >/dev/null 2>&1; then p t3 yes; else p t3 no; fi
+if pgrep -x limactl >/dev/null 2>&1 || pgrep -x com.docker.backend >/dev/null 2>&1 || pgrep -x OrbStack >/dev/null 2>&1; then p docker yes; else p docker no; fi
+j=0
+for f in "$HOME"/Library/LaunchAgents/*.plist; do
+  [ -f "$f" ] || continue
+  l="$(plutil -extract Label raw "$f" 2>/dev/null)" || continue
+  launchctl print "gui/$n/$l" >/dev/null 2>&1 && j=$((j + 1))
+done
+p jobs "$j"
+p done 1
+PROBE
+}
+_rs_probe() { _rs_ssh "$1" bash -s < <(_rs_probe_script) 2>/dev/null; }
+_rs_get() { printf '%s\n' "$1" | awk -F '\t' -v k="$2" '$1 == k {print $2; exit}'; }
+
+# Which start this Mac is on: cheap enough for the wait loop. Nothing but a real id (a
+# shell there may print a greeting, or the read may fail half-way).
+_rs_boot() {
+  local o
+  o="$(_rs_ssh "$1" 'sysctl -n kern.bootsessionuuid' </dev/null 2>/dev/null)" || return 1
+  o="$(printf '%s\n' "$o" | tail -n 1)"
+  _rs_valid_boot "$o" && printf '%s' "$o"
+}
+_rs_valid_boot() { printf '%s\n' "$1" | grep -Eqx '[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}'; }
+
+# The first other Mac of the fleet that answers: the way in when the restarted one doesn't.
+_rs_backup() {
+  local h
+  for h in $(_fleet_hosts); do
+    [ "$h" = "$1" ] && continue
+    _fleet_ssh "$h" true </dev/null >/dev/null 2>&1 && { printf '%s' "$h"; return 0; }
+  done
+  return 1
+}
+
+# fleet restart --check: may this Mac be restarted from here, and what should be known first.
+_rs_check() { # <host> → JSON {host, ok, ...}
+  local h="$1" raw os fv ar busy backup ask key pub user ln err="" detail=""
+  raw="$(_rs_probe "$h")"
+  if [ "$(_rs_get "$raw" done)" != 1 ]; then
+    jq -cn --arg h "$h" '{host:$h, ok:false, error:"no-answer", detail:($h + " does not answer over SSH, so it can not be restarted from here.")}'
+    return 1
+  fi
+  os="$(_rs_get "$raw" os)"; fv="$(_rs_get "$raw" filevault)"; ar="$(_rs_get "$raw" authrestart)"
+  key="$(_rs_hostkey "$h")"; pub=""; [ -n "$key" ] && pub="$(_rs_pubkey "$raw" "$key")"; user="$(_rs_get "$raw" user)"; ln="$(_rs_get "$raw" localname)"
+  case "$ln" in *[!A-Za-z0-9-]*|-*) ln="";; esac   # it goes into a command the user may copy
+  if [ "$os" != Darwin ]; then err="not-a-mac"; detail="$h is not a Mac."
+  elif [ "$(_rs_get "$raw" boot)" = "$(sysctl -n kern.bootsessionuuid 2>/dev/null)" ]; then err="this-mac"; detail="$h is this Mac. Restart it from the Apple menu."
+  elif [ -z "$pub" ]; then err="no-host-key"; detail="Could not tell which Mac answers as $h, so no password goes there."
+  # The user name goes into the plist and into commands: only plain names.
+  elif case "$user" in ''|-*|*[!A-Za-z0-9._-]*) true;; *) false;; esac; then err="bad-user"; user=""; detail="The user name on $h has characters this can't handle."
+  elif ! _rs_valid_boot "$(_rs_get "$raw" boot)"; then err="no-boot-id"; detail="$h did not say when it started, so a restart could not be confirmed."
+  elif [ "$fv" = unknown ]; then err="filevault-unknown"; detail="Could not read whether FileVault is on. A plain restart could leave $h locked, so nothing is done."
+  elif [ "$fv" = on ] && [ "$ar" != true ]; then err="no-authrestart"; detail="FileVault is on and $h can not unlock itself after a restart. Restart it while you are next to it."
+  fi
+  busy="$(jq -r --arg h "$h" '[.macs[]? | select(.name == $h) | .busy // 0] | first // 0' "$FLEET_CACHE" 2>/dev/null)"
+  case "$busy" in ''|*[!0-9]*) busy=0;; esac
+  backup="$(_rs_backup "$h")"
+  ask="$(jq -r --arg h "$h" '[.hosts[]? | select(.name == $h) | .restartAsk // empty] | first // empty' "$FLEET_JSON" 2>/dev/null)"
+  jq -cn --arg h "$h" --arg err "$err" --arg d "$detail" --arg v "$(_rs_get "$raw" version)" --arg fv "$fv" --arg u "$user" --arg key "$key" --arg pub "$pub" \
+    --arg ap "$(printf '%s\n' "$h" "$user" "$key" "$fv" "$ask" | /usr/bin/shasum -a 256 | cut -c1-32)" \
+    --arg pw "$(_rs_get "$raw" power)" --argjson busy "$busy" --arg b "$backup" --arg ask "$ask" --arg ln "$ln" \
+    --arg boot "$(_rs_get "$raw" boot)" --arg t3 "$(_rs_get "$raw" t3)" --arg dk "$(_rs_get "$raw" docker)" --arg j "$(_rs_get "$raw" jobs)" '
+    {host:$h, ok:($err == ""), version:$v, filevault:($fv == "on"), user:$u, hostKey:$key, hostPub:$pub, approval:$ap, onBattery:($pw == "battery"), busy:$busy,
+     backup:(if $b == "" then null else $b end), ask:(if $ask == "" then null else $ask end), localName:$ln, boot:$boot,
+     before:{t3:($t3 == "yes"), docker:($dk == "yes"), jobs:($j | tonumber? // 0)}}
+    + (if $err == "" then {} else {error:$err, detail:$d} end)'
+  [ -z "$err" ]
+}
+
+# How to reach a Mac that did not come back: through another Mac on its network.
+_rs_rescue() { # <check json>
+  printf '%s' "$1" | jq -r '
+    (.localName + ".local") as $l | ((.version | split(".")[0] | tonumber?) // 0) as $v |
+    if .localName == "" then "Go to the Mac, or look at its screen, to see where it stopped."
+    elif .filevault and $v >= 26 then
+      (if .backup then "On " + .backup + " (same network)" else "On another Mac on the same network" end)
+      + ", run: ssh " + .user + "@" + $l + " and type the password. That unlocks the disk; the connection then drops while the Mac finishes starting. Try again after 2 minutes."
+    else (if .backup then "On " + .backup else "On another Mac on the same network" end) + ", try: ssh " + .user + "@" + $l end'
+}
+
+# The scripts below run there in bash, whatever the login shell. Each takes the password
+# off its stdin into a variable first, so no other program there can be handed it by
+# accident, and passes it on only through a pipe from printf (a builtin).
+_rs_there() { local h="$1"; _rs_ssh "$h" "/bin/bash -c '$2'"; }   # the script has no single quotes
+
+# One word: right, wrong, no-admin, no-password-needed, logs-input, or nothing (no answer,
+# or sudo refused for another reason). "right" means sudo -v really looked at it: with a
+# password in play for any rule, -v always asks. sudo -l then shows the rules in force:
+# where sudo records what is typed into the commands it runs, the FileVault login would
+# end up in its log.
+_rs_password_check() {
+  printf '%s\n' "$RESTART_PW" | _rs_there "$1" 'IFS= read -r p; export LC_ALL=C
+if sudo -k -n -v </dev/null >/dev/null 2>&1; then said=no-password-needed
+else
+  o="$(printf "%s\n" "$p" | sudo -k -S -p "" -v 2>&1)" && said=right || case "$o" in
+    *"not in the sudoers"*|*"not allowed"*|*"may not run"*) said=no-admin;;
+    *"try again"*|*"incorrect password"*) said=wrong;;
+    *) said="";;
+  esac
+fi
+if [ "$said" = right ] || [ "$said" = no-password-needed ]; then
+  l="$(printf "%s\n" "$p" | sudo -k -S -p "" -l 2>/dev/null)" || said=""
+  case "$(printf "%s" "$l" | sed -e "s/!log_[a-z]*//g" -e "s/NOLOG_[A-Z]*//g")" in *log_input*|*log_stdin*|*LOG_INPUT*|*LOG_STDIN*) said=logs-input;; esac
+fi
+unset p; echo "$said"' 2>/dev/null | tail -n 1
+}
+
+# The password, then (FileVault) the plist fdesetup reads its own login from.
+_rs_restart_input() { # <user> <filevault: true|false>
+  printf '%s\n' "$RESTART_PW"
+  [ "$2" = true ] || return 0
+  printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+    '<plist version="1.0"><dict><key>Username</key>'
+  printf '%s' "<string>$1</string><key>Password</key><string>"
+  printf '%s' "$RESTART_PW" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+  printf '%s\n' '</string></dict></plist>'
+}
+# sudo signs in first, by itself; the command then gets the plist alone. Where sudo
+# doesn't remember that sign-in, -n refuses and nothing restarts.
+_rs_restart() { # <host> <user> <filevault>; nothing it prints is passed on
+  local cmd="shutdown -r now"
+  [ "$3" = true ] && cmd="fdesetup authrestart -inputplist"
+  _rs_restart_input "$2" "$3" | _rs_there "$1" 'IFS= read -r p
+sudo -k; printf "%s\n" "$p" | sudo -S -p "" -v 2>/dev/null; unset p
+sudo -n '"$cmd"'; rc=$?; sudo -k; exit $rc' >/dev/null 2>&1
+}
+
+# Opens the login keychain in one SSH connection and asks Claude there who is logged in.
+# An opened keychain counts for that connection: T3 runs in its own.
+_rs_keychain() { # <host> → keychain<TAB>open|locked, claude<TAB>yes|no|missing
+  printf '%s\n' "$RESTART_PW" | _rs_there "$1" 'IFS= read -r p
+printf "%s\n" "$p" | security unlock-keychain login.keychain-db >/dev/null 2>&1; unset p
+exec </dev/null
+if security show-keychain-info login.keychain-db >/dev/null 2>&1; then printf "keychain\topen\n"; else printf "keychain\tlocked\n"; fi
+PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+if ! command -v claude >/dev/null 2>&1; then printf "claude\tmissing\n"
+else case "$(claude auth status 2>/dev/null | tr -d " \n")" in *\"loggedIn\":true*) printf "claude\tyes\n";; *) printf "claude\tno\n";; esac; fi' 2>/dev/null
+}
+
+_fleet_restart() {
+  { set +x; } 2>/dev/null   # a trace would print the password
+  local h="" yes=0 pwin=0 check=0 approved="" c fv user boot now rc t0 wait lwait every up=0 raw k cl con addr note a said
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --yes) yes=1;; --approved) approved="${2:-}"; [ $# -gt 1 ] && shift;; --password-stdin) pwin=1;; --check) check=1;; --json) RESTART_JSON=1;;
+      -*) h=""; break;;
+      *) [ -z "$h" ] || { h=""; break; }; h="$1";;
+    esac
+    shift
+  done
+  _fleet_valid_host "$h" && [ $# -eq 0 ] || { echo "usage: swap-guard fleet restart <mac> [--check] [--yes --approved <approval from --check>] [--json] [--password-stdin]" >&2; return 2; }
+  if ! _fleet_hosts | grep -Fxq -- "$h"; then
+    if [ "$check" = 1 ]; then jq -cn --arg h "$h" '{host:$h, ok:false, error:"unknown-mac", detail:($h + " is not one of your Macs (swap-guard fleet list).")}'
+    else _rs_say check failed "$h is not one of your Macs (swap-guard fleet list)." '{"error":"unknown-mac"}'; fi
+    return 1
+  fi
+  if [ "$check" = 1 ]; then _rs_check "$h"; return $?; fi
+  if [ "$pwin" = 0 ] && ! [ -t 0 ]; then
+    _rs_say check failed "No password: run it in Terminal, or use --password-stdin." '{"error":"no-password"}'; return 2
+  fi
+  if [ "$pwin" = 1 ]; then
+    [ "$yes" = 1 ] && [ -n "$approved" ] || { _rs_say check failed "--password-stdin needs --yes and --approved." '{"error":"not-confirmed"}'; return 2; }
+    IFS= read -rs RESTART_PW || [ -n "$RESTART_PW" ] || { _rs_say password failed "No password came in." '{"error":"no-password"}'; return 2; }
+  fi
+
+  # 1. check
+  _rs_say check running "Checking ${h}…"
+  if ! c="$(_rs_check "$h")"; then
+    _rs_say check failed "$(printf '%s' "$c" | jq -r .detail)" "$(printf '%s' "$c" | jq -c '{error}')"; return 1
+  fi
+  fv="$(printf '%s' "$c" | jq -r .filevault)"; user="$(printf '%s' "$c" | jq -r .user)"; boot="$(printf '%s' "$c" | jq -r .boot)"
+  # The yes was for what --check said then: the same Mac behind the name, the same user,
+  # and the same thing to confirm first.
+  if [ "$yes" = 1 ] && [ "$approved" != "$(printf '%s' "$c" | jq -r .approval)" ]; then
+    _rs_say check failed "Something about $h changed since you were asked (the Mac behind the name, its user, or what to confirm first). Nothing was restarted; look again." '{"error":"changed"}'; return 1
+  fi
+  # From here on only the Mac with the key that was checked.
+  RESTART_PIN="$(mktemp "${TMPDIR:-/tmp}/overclaude-pin.XXXXXX")" || return 1
+  trap 'rm -f "$RESTART_PIN"' EXIT
+  printf 'pinned %s\n' "$(printf '%s' "$c" | jq -r .hostPub)" > "$RESTART_PIN"
+  _rs_say check done "$h can be restarted$([ "$fv" = true ] && echo " and unlocks its own disk")." "$(printf '%s' "$c" | jq -c '{check:.}')"
+
+  # 2. the user's yes, then the password
+  if [ "$yes" = 0 ]; then
+    printf '%s' "$c" | jq -r '(if .busy > 0 then "! \(.busy) Claude session(s) are working there and will stop." else empty end),
+      (if .onBattery then "! It runs on battery." else empty end), (if .backup then empty else "! No other Mac answers, so there is no way in if it does not come back." end),
+      (if .ask then "! First: " + .ask else empty end)'
+    printf 'Restart %s now? Type its name to go on: ' "$h"
+    IFS= read -r a
+    [ "$a" = "$h" ] || { _rs_say check failed "Not restarted."; return 1; }
+  fi
+  if [ "$pwin" = 0 ]; then printf 'Password of %s on %s (not shown, not saved): ' "$user" "$h"; IFS= read -rs RESTART_PW; echo; fi
+  [ -n "$RESTART_PW" ] || { _rs_say password failed "No password was typed. Nothing was restarted." '{"error":"no-password"}'; return 1; }
+  _rs_say password running "Checking the password on ${h}…"
+  said="$(_rs_password_check "$h")"
+  case "$said" in
+    right) _rs_say password done "The password is right." '{"verified":true}';;
+    no-password-needed) _rs_say password done "sudo on $h asks for no password, so it was not checked." '{"verified":false}';;
+    no-admin) _rs_say password failed "$user may not restart $h (no admin rights there). Nothing was restarted." '{"error":"no-admin"}'; return 1;;
+    wrong) _rs_say password failed "That password is not right for $user on $h. Nothing was restarted." '{"error":"wrong-password"}'; return 1;;
+    logs-input) _rs_say password failed "sudo on $h records what is typed into it, so the password would be kept in a log. Nothing was restarted." '{"error":"sudo-logs-input"}'; return 1;;
+    *) _rs_say password failed "Could not check the password on $h. Nothing was restarted." '{"error":"password-check-failed"}'; return 1;;
+  esac
+
+  # What to confirm first may have been set while the password was being typed.
+  a="$(jq -r --arg h "$h" '[.hosts[]? | select(.name == $h) | .restartAsk // empty] | first // empty' "$FLEET_JSON" 2>/dev/null)"
+  if [ "$a" != "$(printf '%s' "$c" | jq -r '.ask // empty')" ]; then
+    _rs_say restart failed "What to confirm before restarting $h changed. Nothing was restarted; look again." '{"error":"changed"}'; return 1
+  fi
+
+  # 3. restart, then wait for a new start (another boot id, not just an answer)
+  _rs_say restart running "Restarting ${h}…"
+  _rs_restart "$h" "$user" "$fv"; rc=$?
+  # ssh ends with 255 when the Mac goes down under it; anything else that isn't 0 is a refusal.
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 255 ]; then
+    _rs_say restart failed "$h refused the restart (code $rc). Nothing was restarted." '{"error":"restart-refused"}'; return 1
+  fi
+  _rs_say restart done "The restart was sent."
+  wait="${SWAP_RESTART_WAIT:-600}"; every="${SWAP_RESTART_EVERY:-5}"; t0="$(date +%s)"
+  _rs_say wait running "Waiting for $h to come back (up to $((wait / 60)) minutes)…"
+  now=""
+  while [ $(($(date +%s) - t0)) -lt "$wait" ]; do
+    now="$(_rs_boot "$h")"
+    [ -n "$now" ] && [ "$now" != "$boot" ] && { up=1; break; }
+    sleep "$every"
+  done
+  if [ "$up" = 0 ]; then
+    if [ "$now" = "$boot" ]; then
+      _rs_say wait failed "$h still answers, but it did not restart. Look at its screen: an open app may be holding it." '{"error":"not-restarted"}'
+    else
+      note="$(_rs_rescue "$c")"
+      _rs_say wait failed "$h did not come back within $((wait / 60)) minutes. $note" "$(jq -cn --arg n "$note" '{error:"not-back", rescue:$n}')"
+    fi
+    return 1
+  fi
+  _rs_say wait done "$h is back after $(($(date +%s) - t0)) seconds."
+
+  # 4. Claude's login: open the keychain, ask Claude, forget the password
+  _rs_say claude running "Checking Claude's login…"
+  raw="$(_rs_keychain "$h")"
+  RESTART_PW=""
+  k="$(_rs_get "$raw" keychain)"; cl="$(_rs_get "$raw" claude)"
+  if [ "$k" != open ]; then
+    _rs_say claude needs-user "The keychain on $h is still locked. In a terminal there (T3's, if Claude runs in T3), run the unlock command." \
+      '{"error":"keychain-locked","copy":"security unlock-keychain ~/Library/Keychains/login.keychain-db && claude auth status"}'
+  elif [ "$cl" = yes ]; then
+    _rs_say claude done "Claude's login works on $h over SSH. T3 keeps its own lock: if Claude says it is logged out there, run the unlock command in T3's terminal." \
+      '{"copy":"security unlock-keychain ~/Library/Keychains/login.keychain-db && claude auth status"}'
+  elif [ "$cl" = missing ]; then _rs_say claude skipped "Claude Code was not found on $h over SSH."
+  else _rs_say claude needs-user "The keychain is open, but Claude is logged out on $h. Run /login in Claude Code there." '{"error":"logged-out"}'
+  fi
+
+  # 5. the screen: scheduled jobs and apps start with the login there
+  con="$(_rs_get "$(_rs_probe "$h")" console)"
+  if [ "$con" != "$user" ]; then
+    addr="$(ssh -G -- "$h" 2>/dev/null | awk '$1 == "hostname" {print $2; exit}')"
+    _fleet_valid_host "${addr:-}" || addr="${h##*@}"
+    lwait="${SWAP_RESTART_LOGIN_WAIT:-600}"
+    _rs_say login needs-user "Log in on the screen of ${h}: its scheduled jobs and apps start with that." \
+      "$(jq -cn --arg u "vnc://$user@$addr" '{open:$u}')"
+    t0="$(date +%s)"
+    while [ "$con" != "$user" ] && [ $(($(date +%s) - t0)) -lt "$lwait" ]; do
+      sleep "$every"
+      con="$(_rs_ssh "$h" 'stat -f %Su /dev/console' </dev/null 2>/dev/null | tail -n 1)"
+    done
+    # The jobs load one after the other once the desktop is up.
+    [ "$con" = "$user" ] && sleep "${SWAP_RESTART_SETTLE:-20}"
+  fi
+  if [ "$con" = "$user" ]; then _rs_say login done "$user is logged in on the screen."
+  else _rs_say login skipped "Nobody logged in on the screen yet: scheduled jobs on $h start when someone does." '{"error":"no-screen-login"}'; fi
+
+  # 6. what is back, against what ran before
+  raw="$(_rs_probe "$h")"
+  if [ "$(_rs_get "$raw" done)" != 1 ]; then
+    _rs_say summary failed "$h restarted, but stopped answering while its programs were being checked." '{"error":"no-answer"}'; return 1
+  fi
+  # Still the new start: not the one from before, nor a second restart in between.
+  if [ "$(_rs_get "$raw" boot)" != "$now" ]; then
+    _rs_say summary failed "$h started again while its programs were being checked. Look at it, or check again in a few minutes." '{"error":"started-again"}'; return 1
+  fi
+  k="$(printf '%s' "$c" | jq -c --arg t3 "$(_rs_get "$raw" t3)" --arg dk "$(_rs_get "$raw" docker)" --arg j "$(_rs_get "$raw" jobs)" --arg cl "$cl" '
+    ($j | tonumber? // 0) as $jn |
+    [ {name:"Claude login", ok:($cl == "yes")},
+      (if .before.t3 then {name:"T3", ok:($t3 == "yes")} else empty end),
+      (if .before.docker then {name:"Docker", ok:($dk == "yes")} else empty end),
+      (if .before.jobs > 0 then {name:"Scheduled jobs (\($jn) of \(.before.jobs))", ok:($jn >= .before.jobs)} else empty end) ]
+    | {back:[.[] | select(.ok) | .name], missing:[.[] | select(.ok | not) | .name]}')"
+  _rs_say summary done "$(printf '%s' "$k" | jq -r --arg h "$h" '$h + " restarted. Back: " + (if .back == [] then "nothing checked" else (.back | join(", ")) end) + "."
+    + (if .missing == [] then "" else " Not back yet: " + (.missing | join(", ")) + "." end)')" "$k"
+}
+
+# fleet restart-ask <mac> "<text>" | off: something the user must confirm before that Mac
+# is restarted (Huddle's card shows it as a checkbox).
+_fleet_restart_ask() {
+  local h="${1:-}" t="${2:-}" tmp
+  { _fleet_valid_host "$h" && [ -n "$t" ] && [ $# -eq 2 ]; } || { echo "usage: swap-guard fleet restart-ask <mac> \"<what must be true first>\" | off" >&2; return 2; }
+  _fleet_hosts | grep -Fxq -- "$h" || { jq -cn --arg h "$h" '{error:"unknown-mac", host:$h}'; return 1; }
+  [ "$t" = off ] && t=""
+  tmp="$(mktemp "$STATE_ROOT/fleet.XXXXXX")" || return 1
+  jq --arg h "$h" --arg t "$t" '.hosts |= map(if .name == $h then (if $t == "" then del(.restartAsk) else .restartAsk = $t end) else . end)' "$FLEET_JSON" > "$tmp" &&
+    mv "$tmp" "$FLEET_JSON" || { rm -f "$tmp"; return 1; }
+  jq -cn --arg h "$h" --arg t "$t" '{host:$h, restartAsk:(if $t == "" then null else $t end)}'
+}
+
 cmd_fleet() {
   local sub="${1:-status}"; [ $# -gt 0 ] && shift
   case "$sub" in
@@ -6752,6 +7160,8 @@ cmd_fleet() {
     swap)   _fleet_swap "$@"; exit $?;;
     follow) _fleet_follow "$@"; exit $?;;
     move)   _fleet_move "$@"; exit $?;;
+    restart) _fleet_restart "$@"; exit $?;;
+    restart-ask) _fleet_restart_ask "$@"; exit $?;;
     take)   _fleet_take "$@"; exit $?;;
     take-queue) _take_queue_run; exit $?;;
     agent)  _take_agent "$@"; exit $?;;
@@ -6770,7 +7180,7 @@ cmd_fleet() {
         *) echo "usage: swap-guard fleet auto on|off|status" >&2; exit 2;;
       esac
       jq -cn --argjson on "$([ -f "$FLEET_SWAP_OFF" ] && echo false || echo true)" '{fleetAuto:$on}'; exit 0;;
-    *) echo "usage: swap-guard fleet add <host> | rm <host> | list | status [--text] | swap [--from <email>] [--model M] [--dry-run] | move <mac> --to <account> [--expect <email>] [--by panel|undo] | auto on|off" >&2; exit 2;;
+    *) echo "usage: swap-guard fleet add <host> | rm <host> | list | status [--text] | swap [--from <email>] [--model M] [--dry-run] | move <mac> --to <account> [--expect <email>] [--by panel|undo] | restart <mac> [--check] | restart-ask <mac> \"<text>\"|off | auto on|off" >&2; exit 2;;
   esac
 }
 
